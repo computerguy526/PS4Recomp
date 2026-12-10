@@ -52,12 +52,16 @@ static std::string Missing(uint32_t caps) {
     return s;
 }
 
-// Metal 3 stays the default: in the Phase 6 A/B (docs/metal4-baseline.md, "Phase 6: performance,
-// Metal 4 against Metal 3") Metal 4 was worse beyond noise in fps (85.5 against 98.9, -13.4, noise
-// +-1.3) because of its GPU busy time (11.4 against 9.3 ms per frame); encoder and CP time were
-// equal or lower. The default changes only when Metal 4 at least equals Metal 3
-// (docs/metal4-backend.md, "Selection").
-bool DefaultPrefersMetal4() { return false; }
+// Metal 4 where the device and the backend allow it, for the picture. Guest memory is bound through
+// no-copy buffers that overlap, and what the GPU writes through one of them is not always seen
+// through another: each has its own GPU addresses. Metal 4's barriers make such aliases consistent
+// (MTL4VisibilityOptionResourceAlias, ps4_gnm_backend_metal4.mm); Metal 3 has no equivalent, and a
+// barrier, a fence or an event between the write and the read is not enough. Measured in plain
+// Metal on an M4 Pro, 40 tries each: stale in 40 (one encoder, a barrier), 33 (two encoders, a
+// fence), 29 and 25 (two command buffers, a fence, an event), 0 with a CPU wait; an M1 Pro did not
+// show it. In a game it is objects drawn with another object's data for one frame. PS4_GNM_METAL=3
+// keeps Metal 3, which upstream's A/B on one title found faster (98.9 against 85.5 fps).
+bool DefaultPrefersMetal4() { return true; }
 
 GnmBackendChoice ChooseBackend(const char* env, bool device_has_metal4, uint32_t metal4_caps, bool only_clears,
                                bool prefer_metal4) {
