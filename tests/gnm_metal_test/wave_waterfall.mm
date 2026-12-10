@@ -81,6 +81,32 @@ static uint32_t kLaneCounter[] = {
     0x87FE6A7Eu, 0xBF89FFFAu, 0xBEFE043Au, 0x34020082u, 0xE0701000u, 0x80000301u, 0xBF810000u,
 };
 
+// A search in nested EXEC scopes, as a fog kernel picks its shadow map: lanes 0..59 look for the first
+// of four steps that fits (step lane & 3), each step in the scope of the one before. The mask of lanes
+// that go on, s[58:59], was saved before the search; s_orn2 with EXEC and s_and keep the lanes that found
+// their step in it although they are outside EXEC by then. A lane's bit of a mask computed in an outer
+// scope is its own there, not 0. Lanes 60..63 never search.
+static uint32_t kSavedExec[] = {
+    0x7E060289u, // v_mov_b32 v3, 9
+    0xBEBC047Eu, // s_mov_b64 s[60:61], exec
+    0x360C0083u, // v_and_b32 v6, 3, v0
+    0x7DA800BCu, // v_cmpx_gt_u32 60, v0
+    0xBF88001Fu, // s_cbranch_execz end
+    0xBEBA047Eu, // s_mov_b64 s[58:59], exec
+    0x7E080280u, 0x7D840C80u, 0xD2000005u, 0x01A90881u, // v4 = 0; vcc = v6 == 0; v5 = the step found or not
+    0x7DAC0A81u, 0xBF880014u, // v_cmpx: the lanes that go on; s_cbranch_execz
+    0x7E080281u, 0x7D840C81u, 0xD2000005u, 0x01A90882u, // step 1
+    0xBEFE043Au, 0x7DAC0A82u, 0xBF88000Du, //
+    0x7E080282u, 0x7D840C82u, 0xD2000005u, 0x01A90883u, // step 2
+    0xBEFE043Au, 0x7DAC0A83u, 0xBF880006u, //
+    0x7E180500u, 0x7E08020Cu, 0x7D840C83u, 0x7E060284u, // step 3 (v_readfirstlane: needs the whole wave)
+    0x8BEA7E6Au, // s_orn2_b64 vcc, vcc, exec
+    0x87BA6A3Au, // s_and_b64 s[58:59], s[58:59], vcc
+    0xBEFE043Au, 0x7DAC0A84u, 0xBF880001u, 0x7E060304u, // the lanes with a step: v_mov_b32 v3, v4
+    0xBEFE043Cu, // end: s_mov_b64 exec, s[60:61]
+    0x34020082u, 0xE0701000u, 0x80000301u, 0xBF810000u,
+};
+
 // want_barriers: whether the translation exchanges values between the halves of the wave (-1: either)
 static int Run(uint32_t* code, size_t code_bytes, uint32_t first, uint32_t (*want)(uint32_t), const char* what,
                int want_barriers = -1) {
@@ -186,6 +212,9 @@ int main() {
     if (Run(kCounterInLoop, sizeof(kCounterInLoop), kCounterInLoop[0], in_loop, "counter read in its loop", 0)) return 1;
     if (Run(kCounterAfterLoop, sizeof(kCounterAfterLoop), kCounterAfterLoop[0], [](uint32_t) { return 4u; },
             "counter read after its loop", 1))
+        return 1;
+    if (Run(kSavedExec, sizeof(kSavedExec), kSavedExec[0], [](uint32_t i) { return i < 60 ? i & 3u : 9u; },
+            "search that keeps a mask saved before it"))
         return 1;
     return Run(kLaneCounter, sizeof(kLaneCounter), kLaneCounter[0], [](uint32_t i) { return i < 32 ? 6u : 1u; },
                "counter that differs between lanes", 1);

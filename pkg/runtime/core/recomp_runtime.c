@@ -3,6 +3,7 @@
 #include "ps4_sysmodule.h"
 #include "ps4_vfs.h"
 #include "ps4_log.h"
+#include "ps4_quit.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -379,6 +380,7 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
 
   g_current_ctx = ctx;
   recomp_install_crash_handler();
+  ps4_quit_on_term(ps4_host_quit);
 
   // Dynamic memory size calculation without hardcoded limits
   if (guest_mem_sz == 0) {
@@ -2103,6 +2105,9 @@ __attribute__((weak)) void ps4_gnm_capture_save_for_quit(double timeout_s) { (vo
 // Stops the guest's GPU work for good, so that the saves get the CPU; and takes the window away.
 __attribute__((weak)) void ps4_gnm_hold_for_quit(void) {}
 __attribute__((weak)) void ps4_metal_screen_hide_for_quit(void) {}
+// Whether the guest is writing a save, and how long ago it wrote the newest one (libSceSaveData).
+__attribute__((weak)) bool ps4_savedata_writing(void) { return false; }
+__attribute__((weak)) double ps4_savedata_write_age(void) { return -1.0; }
 
 // ---- Guest spin-wait throttle -------------------------------------------------------------
 // x86 PAUSE carries no architectural effect: the guest thread is telling the CPU that it is
@@ -2158,10 +2163,11 @@ static double quit_save_seconds(void) {
 
 static void host_save_for_quit(bool ends) {
   ps4_gnm_capture_save_for_quit(2.0); // needs the command processor: before it is held
-  if (ends) {
-    ps4_metal_screen_hide_for_quit();
-    ps4_gnm_hold_for_quit();
-  }
+  if (ends) ps4_metal_screen_hide_for_quit();
+  // the guest goes on until its save is written
+  static const ps4_quit_saves saves = {ps4_savedata_writing, ps4_savedata_write_age};
+  ps4_quit_wait_for_saves(&saves);
+  if (ends) ps4_gnm_hold_for_quit();
   ps4_gnm_pso_archive_save_for_quit(quit_save_seconds());
   fflush(NULL);
   ps4_log_drain_sync(1.0);

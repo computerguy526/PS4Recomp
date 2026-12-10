@@ -1222,12 +1222,24 @@ private:
         return IR::U1{ir.GetVirtualReg(wave)};
     }
 
+    // The lane's bit of the mask that `inst` (EXEC or a v_cmp) gave: its value if the lane was in EXEC
+    // there, else 0. Computed right behind `inst`, once, for any block it dominates.
+    IR::U1 MaskBitWhereComputed(IR::Inst* inst) {
+        if (const auto it = masks_where_computed.find(inst); it != masks_where_computed.end()) {
+            return it->second;
+        }
+        IR::IREmitter ir{*inst->GetParent(), std::next(IR::Block::InstructionList::s_iterator_to(*inst))};
+        const IR::U1 result{ir.LogicalAnd(IR::U1{IR::Value{inst}}, Predicate(ir))};
+        masks_where_computed.emplace(inst, result);
+        return result;
+    }
+
     // The bit that the scalar instruction which computed the 64-bit mask `bit` (the lane's bit of
     // it) gives a lane outside EXEC (ClassifyOutsideBit). Emitted before `ir`'s insertion point;
     // `outside_bits` holds the bits of the write being masked (a shared operand is computed
     // once). Unsupported() refused predication for a mask bit built from anything else
-    // (UnhandledMaskBit).
-    IR::U1 OutsideExecBit(IR::IREmitter& ir, const IR::U1& bit) {
+    // (UnhandledMaskBit). block: of the write.
+    IR::U1 OutsideExecBit(IR::IREmitter& ir, const IR::U1& bit, const IR::Block* block) {
         if (bit.IsImmediate()) {
             return bit;
         }
@@ -1235,11 +1247,16 @@ private:
         if (const auto it = outside_bits.find(inst); it != outside_bits.end()) {
             return it->second;
         }
-        const auto arg = [&](size_t i) { return OutsideExecBit(ir, IR::U1{inst->Arg(i)}); };
+        const auto arg = [&](size_t i) { return OutsideExecBit(ir, IR::U1{inst->Arg(i)}, block); };
         IR::U1 result{bit};
         switch (ClassifyOutsideBit(*inst, program.scalar_mask_vregs)) {
         case OutsideBit::Zero:
-            result = ir.Imm1(false);
+            // 0 for the lanes outside EXEC where it was computed. That is here if it was computed in
+            // the write's block (the predicate only changes between blocks); else the lanes may have
+            // left EXEC since (a mask saved before a scope, or before a break), and keep their bit.
+            result = inst->GetOpcode() == IR::Opcode::UndefU1 || inst->GetParent() == block
+                         ? ir.Imm1(false)
+                         : MaskBitWhereComputed(inst);
             break;
         case OutsideBit::Own:
             break;
@@ -1557,7 +1574,7 @@ private:
                     // bits, a lane outside EXEC included, for the whole wave
                     const IR::U1 bit{value};
                     outside_bits.clear();
-                    const IR::U1 outside{OutsideExecBit(ir, bit)};
+                    const IR::U1 outside{OutsideExecBit(ir, bit, block)};
                     const IR::U1 written{outside == bit ? bit
                                                         : IR::U1{ir.Select(Predicate(ir), bit, outside)}};
                     inst->SetArg(*operand, ir.Select(WavePredicate(ir), written,
@@ -2030,6 +2047,7 @@ private:
     std::unordered_set<u64> scalar_virtual;
     bool scalar_virtual_known = false;
     std::unordered_map<const IR::Inst*, IR::U1> outside_bits; // OutsideExecBit
+    std::unordered_map<const IR::Inst*, IR::U1> masks_where_computed; // MaskBitWhereComputed
     std::vector<LoopResult> loop_results; // FindMaskLoopResults
     std::unordered_map<const IR::Inst*, std::vector<std::pair<size_t, size_t>>> result_uses; // user: (operand, result)
     bool loop_results_known = false;

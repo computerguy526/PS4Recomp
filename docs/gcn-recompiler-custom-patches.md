@@ -517,3 +517,18 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
 - **Rationale**: NHL 24 (run dumpsetpc, 2026-12-07). Six compute kernels (0x720549000, 0x720d1e000, 0x720ded000, 0x721042000, 0x7210ab000, 0x72112a000) sample an MSAA array T#. They failed with `resource_patching_pass.cpp:2634 Unreachable code`, and older runs hit `spirv_emit_context.cpp ImageType: Invalid texture type Color2DMsaaArray`. Two vertex shaders (0x721d7c000, 0x7235c9800) read null V#s (base 0, `dword3` 0x06d50e80 and 0x33be4cc0, not real buffer words) whose bit 23 is set. They failed with `CalculateBufferAddress: Thread ID buffer addressing is not supported outside of compute`. Each failed shader's draws or dispatches were skipped. The renderer already creates `MTLTextureType2DMultisampleArray` textures for type 15 T#s.
 - **Test**: the dumped programs with `gcn_test --zero-mem` and a forced sharp. `GCN_TEST_FAKE_SHARP="00001000 00A00000 003FC0FF F0020FAC 001FE003 0 0 0"` gives every slot a 4-sample, 4-layer MSAA array. The old code fails all six kernels at 2634, as in the game. The new code emits `texture2d_ms_array` and `read(xy, slice, 0)`. The remaining Metal error there is the test's own: the forced sharp also makes the kernels' storage images multisampled, which Metal cannot write. `GCN_TEST_FAKE_SHARP="00000000 00000000 00000005 06d50e80 …"` (twice) fails both vertex shaders at 2330 with the old code and passes with the new one. All 8 pass `--zero-mem` without a forced sharp, as before.
 - **Limits**: A real `ADD_TID_ENABLE` buffer outside compute (base != 0) still asserts: the lane order of a vertex or pixel wave has no Metal equivalent.
+
+### 6.34 A lane's bit of a mask computed in an outer scope (`OutsideExecBit`)
+
+- **Files**: `src/shader_recompiler/ir/passes/predicate_wave64_pass.cpp` (`OutsideExecBit`, `MaskBitWhereComputed`).
+- **Rationale**: In predicated wave64 code a scalar instruction writes all 64 bits of its mask, those of lanes outside EXEC included. Such a lane got 0 for any bit that came from EXEC or a `v_cmp`. That is right where the mask is computed, not for one saved in an outer scope: `s_mov_b64 s[36:37], exec`, then nested `v_cmpx` scopes, then `s_orn2_b64 vcc, vcc, exec; s_and_b64 s[36:37], s[36:37], vcc`. A lane that had left the inner scopes lost its bit of the saved mask, and with it what it had found: a fog lighting kernel read shadow cascade 0 for cells that need 1 or 2.
+- **Change**: A bit that was computed in another block than the write is the value there AND the predicate there (emitted right behind the instruction that computed it). In the same block it stays 0: the predicate only changes between blocks.
+- **Test**: `TestGcnWaveWaterfall` (`tests/gnm_metal_test/wave_waterfall.mm`, "search that keeps a mask saved before it": lane 0 stored 9 instead of 0); `gcn_test --selftest`.
+- **Limits**: Changes the build id of the translator: every shader is translated again once.
+
+### 6.35 Quicker per-draw checks (`fit/gcn_fit.cpp`)
+
+- **Files**: `fit/gcn_fit.cpp` (`gcn_shader_sharps_fit`, `gcn_shader_build_flatbuf_simple`), `CMakeLists.txt`, `tests/sharps_fit.cpp`.
+- **Rationale**: The renderer asks for every draw whether the last permutation fits. The full check copies the shader's whole `Info`.
+- **Change**: The same answers from the draw's own resource words. Outside `src/`, so that the shader caches' key does not change. Used only with `PS4_GNM_FAST_FIT` / `PS4_GNM_FLAT_FAST`.
+- **Test**: `gcn_sharps_fit`, `TestGnmFastFit`.
