@@ -701,6 +701,7 @@ func (e *AsmEmitter) EmitMainRunner(path string) error {
 
 	content := fmt.Sprintf(`#include "recomp_runtime.h"
 #include "ps4_vfs.h"
+#include "ps4_guest_decode.h"
 #include "ps4_sysmodule.h"
 
 extern void recomp_init_dispatch_table(void);
@@ -753,6 +754,8 @@ static void *guest_main(void *p) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    // PS4_GUEST_DECODE=1: no game, the program decodes the title's data (tools/gnm_extract).
+    if (ps4_guest_decode_requested()) return ps4_guest_decode_main("guest_image.bin");
     static GuestMainArgs args;
     args.argc = argc;
     args.argv = argv;
