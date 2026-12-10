@@ -1,4 +1,6 @@
 #include "ps4_videoout.h"
+#include "ps4_game_fps.h"
+#include "ps4_game_res.h"
 #include "ps4_metal_screen.h"
 #include "ps4_vblank_clock.h"
 #include "ps4_kernel_sys.h"
@@ -19,6 +21,9 @@ void ps4_gnm_metal_flip_label_released(void) __attribute__((weak));
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 #define MAX_VIDEO_HANDLES 8
 #define MAX_FRAME_BUFFERS PS4_VIDEO_OUT_MAX_BUFFERS
@@ -492,6 +497,69 @@ int32_t sceVideoOutGetBufferLabelAddress(GuestContext *ctx, int32_t handle, uint
     return labels ? MAX_FRAME_BUFFERS : (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
 }
 
+// PS4_GAME_FPS (ps4_game_fps.h), at each flip under g_video_table_mutex.
+static bool game_fps_read(void *arg, uint64_t addr, void *out, size_t n) {
+    const GuestContext *proc = (const GuestContext *)arg;
+    if (addr < 0x1000 || addr >= proc->mem_size || n > proc->mem_size - addr) return false;
+#if defined(__APPLE__)
+    vm_size_t got = 0; // a copy that fails, rather than faults, where nothing is mapped
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)(proc->mem_base + addr), n, (vm_address_t)out, &got) ==
+               KERN_SUCCESS && got == n;
+#else
+    memcpy(out, proc->mem_base + addr, n);
+    return true;
+#endif
+}
+
+static void game_fps_write32(void *arg, uint64_t addr, uint32_t v) {
+    const GuestContext *proc = (const GuestContext *)arg;
+    __atomic_store_n((uint32_t *)(void *)(proc->mem_base + addr), v, __ATOMIC_RELEASE);
+}
+
+static void game_fps_flip_locked(GuestContext *ctx) {
+    static ps4_game_fps s_fps;
+    static int s_on = -1;
+    if (s_on < 0)
+        s_on = ps4_game_fps_init(&s_fps, getenv("PS4_GAME_FPS"), getenv("PS4_GAME_FPS_STEP"), getenv("PS4_GAME_FPS_AB"));
+    if (!s_on || !ctx) return;
+    GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
+    if (!proc->mem_base) return;
+    const ps4_game_fps_mem m = {game_fps_read, game_fps_write32, proc};
+    ps4_game_fps_flip(&s_fps, &m, kPs4GameFpsSites, sizeof(kPs4GameFpsSites) / sizeof(kPs4GameFpsSites[0]),
+                      ps4_vblank_now_ns());
+}
+
+// PS4_GAME_RES (ps4_game_res.h): at each sceKernelIsNeoMode and at each flip.
+static ps4_game_res s_res;
+static bool s_res_on;
+static pthread_mutex_t s_res_lock = PTHREAD_MUTEX_INITIALIZER;
+enum { kPs4GameResSiteCount = sizeof(kPs4GameResSites) / sizeof(kPs4GameResSites[0]) };
+
+static bool game_res_neo_call(GuestContext *ctx) {
+    GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
+    if (!proc->mem_base) return false;
+    const ps4_game_fps_mem m = {game_fps_read, game_fps_write32, proc};
+    pthread_mutex_lock(&s_res_lock);
+    const bool yes = ps4_game_res_pro_call(&s_res, &m, kPs4GameResSites, kPs4GameResSiteCount, ctx->rsp);
+    pthread_mutex_unlock(&s_res_lock);
+    return yes;
+}
+
+__attribute__((constructor)) static void game_res_start(void) {
+    s_res_on = ps4_game_res_init(&s_res, getenv("PS4_GAME_RES"), getenv("PS4_GAME_RES_AB"));
+    if (s_res_on) ps4_neo_mode_for_call = game_res_neo_call;
+}
+
+static void game_res_flip(GuestContext *ctx) {
+    if (!s_res_on || !ctx) return;
+    GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
+    if (!proc->mem_base) return;
+    const ps4_game_fps_mem m = {game_fps_read, game_fps_write32, proc};
+    pthread_mutex_lock(&s_res_lock);
+    ps4_game_res_flip(&s_res, &m, kPs4GameResSites, kPs4GameResSiteCount, ps4_vblank_now_ns());
+    pthread_mutex_unlock(&s_res_lock);
+}
+
 int32_t sceVideoOutSubmitFlip(GuestContext *ctx, int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg) {
     return ps4_videoout_submit_flip(ctx, handle, bufferIndex, flipMode, flipArg, 0);
 }
@@ -526,6 +594,8 @@ int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t buff
     const int set_buffers = bset ? bset->count : 0;
     uint64_t *lock = NULL;
     if (gpu_flip && bufferIndex >= 0 && flip_labels_locked(ctx, vh)) lock = &vh->labels[bufferIndex];
+    game_fps_flip_locked(ctx);
+    game_res_flip(ctx);
     vh->flipStatus.numFlipPending++;
     vh->flipStatus.numGpuFlipPending++;
     vh->flipStatus.submit_tsc = sceKernelReadTsc();

@@ -138,8 +138,10 @@ void shim_sceKernelGetCpumode(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
+bool (*ps4_neo_mode_for_call)(GuestContext *ctx);
+
 void shim_sceKernelIsNeoMode(GuestContext *ctx) {
-    ctx->rax = (uint64_t)sceKernelIsNeoMode();
+    ctx->rax = sceKernelIsNeoMode() || (ps4_neo_mode_for_call && ps4_neo_mode_for_call(ctx));
     SHIM_RETURN();
 }
 

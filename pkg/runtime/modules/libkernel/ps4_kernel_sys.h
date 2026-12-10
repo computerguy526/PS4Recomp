@@ -54,6 +54,8 @@ uint32_t ps4_compiled_sdk_version(const GuestContext *ctx);
 int32_t sceKernelGetCompiledSdkVersion(const GuestContext *ctx, int32_t *ver);
 void shim_sceKernelGetCompiledSdkVersion(GuestContext *ctx);
 int32_t sceKernelIsNeoMode(void);
+// Set by ps4_videoout.c (PS4_GAME_RES): should this one guest call be answered with yes on a base PS4?
+extern bool (*ps4_neo_mode_for_call)(GuestContext *ctx);
 int32_t sceKernelHasNeoMode(void);
 int32_t sceKernelIsAuthenticNeo(void);
 int32_t sceKernelGetSystemSwVersion(OrbisKernelSwVersion *version);
