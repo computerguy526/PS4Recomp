@@ -41,6 +41,7 @@ A macOS Apple Silicon ahead-of-time (AOT) static recompiler that translates Play
 | **inFamous First Light** | `CUSA00575` | in-house 3D engine | **In-Game** | Menus, sound and the first level. Other levels untested |
 | **inFamous Second Son** | `CUSA00004` | in-house 3D engine | **In-Game** | Menus, sound and the first level. Other levels untested |
 | **Killzone: Shadow Fall** | `CUSA00190` | Decima Engine | **In-Game** | Menus, sound and the first level. Other levels untested |
+| **Shadow of the Colossus** | `CUSA08034` | in-house | **In-Game** | US 1.00. Plays at the game's 30 fps mode on an M4 Pro, see [Fork additions](#fork-additions-cusa08034-bring-up). Other versions untested |
 ---
 
 ## Quick Start
@@ -259,6 +260,71 @@ The font glyph generation, deletion and outline shims are unsupported; they repo
 ```
 
 ---
+
+## Fork additions (CUSA08034 bring-up)
+
+This fork adds the work done to bring up one title (`CUSA08034`, US 1.00) on top of upstream. All of it is split into
+reviewable pull requests as well; the fork has it all in one place so that you can build and try it.
+
+### What is added
+
+- **GNM driver**: Metal 4 as default where the GPU supports it, a shader library store and pipeline archive that are filled
+  before play and by every session, a record of shaders and pipelines by what the game says they are, compute hazard barriers,
+  a CPU path for a title's replicate-fill compute kernel, fast clears by CP DMA, less CPU work per draw, a notice in the window
+  corner while shaders compile. Most of it is behind `PS4_GNM_*` switches that are off unless a profile turns them on.
+- **Translator fixes** (documented in `docs/gcn-recompiler-custom-patches.md`): a lane outside EXEC keeps its bit of a saved mask
+  (this one changes every title's translation), lanes a small workgroup leaves out, scalar loads through computed pointers, tables
+  of textures whose index nothing bounds (these three are off unless switched on).
+- **Video out**: frame pacing by the display or by the title's own step counter, the title's 60 fps and 900p modes (off), window
+  placement (`PS4_WINDOW_SCREEN`, `PS4_WINDOW_PERCENT`), frame rate in the window title.
+- **Audio**: VAG and HE-VAG waveforms, delay and submixer effects, reverb racks (`PS4_NGS2_REVERB=1`).
+- **Pad**: Switch Pro buttons by position, hot-plug, stick calibration; the pad is read without window focus.
+- **Quit**: a save that is being written is finished first; SIGTERM quits like the close button.
+- **Title profiles**: `profiles/<TITLE_ID>.env` holds the settings that make a title play well, `scripts/play.sh` starts a built
+  game with them. Your own environment variables win over the file.
+
+### What you need
+
+- A Mac with Apple silicon and Metal 4. We tested only on an M4 Pro with 24 GB under macOS 27.
+- The build tools of the Quick Start above.
+- Your own extracted game folder for `CUSA08034` (`eboot.bin` and assets, US 1.00). This project has no tool for opening game packages.
+
+### Build and run
+
+```bash
+git clone --recursive <this repository>
+cd PS4Recomp
+./scripts/build.sh
+./bin/ps4-recomp build path/to/CUSA08034 -o build
+./scripts/play.sh CUSA08034 build
+```
+
+Building the game (the `ps4-recomp build` step) took 19 min 52 s on an M4 Pro with 4 jobs at background priority; building the tool before it took about 25 min with 2 jobs. `./scripts/play.sh CUSA08034 build --dry-run` prints the settings and starts nothing. The first start has no prepared shaders:
+a "compiling shaders" notice shows in the window corner and the picture stutters while the game's shaders are built. The
+shader caches are written to the data folder and the next start is smooth. Close the window (or press Cmd+Q) to quit, so that the
+game finishes its save and the caches are written.
+
+### Numbers (one machine, one version)
+
+Measured on an M4 Pro laptop (24 GB, macOS 27), 1080p, the game's own 30 fps mode, with the shader caches already built:
+
+| Run | Result |
+|---|---|
+| 20 s of the camera turning in the first area | 29.6 fps, 0 shaders compiled while playing |
+| a jump to one of the later areas, 80 s | 30.0 fps, GPU 18 ms a frame, 0 shaders compiled while playing |
+| footprint (memory the process really uses), those two runs | 7.8 GB and 6.7 GB at the end |
+
+Heavy scenes are slower. With an earlier build of this work, scenes of about 5,400 draws and dispatches a frame ran at 31 fps
+and scenes of about 10,600 at 16.6 fps. Longer sessions use more memory than these short runs; plan for up to about 13 GB.
+These are single runs, not averages.
+
+### Known faults
+
+- The first run of a new area stutters until its shaders are built; a run without caches is the worst case.
+- A little more pop-in than on a console is possible in places not visited before.
+- Settings for other versions of the game will need other values: the pacing setting holds the address of one version's step counter.
+- Other titles are not changed by the profile, but `Metal 4 default` and the lane-mask translator fix apply to every title.
+- Tests that need a GPU (`tests/gnm_metal_test`, `tests/gnmdriver/gpu`) are run by hand, not by `go test`.
 
 ## Contributing Guidelines
 
