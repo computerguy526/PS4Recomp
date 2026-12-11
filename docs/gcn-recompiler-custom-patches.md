@@ -532,3 +532,32 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
 - **Rationale**: The renderer asks for every draw whether the last permutation fits. The full check copies the shader's whole `Info`.
 - **Change**: The same answers from the draw's own resource words. Outside `src/`, so that the shader caches' key does not change. Used only with `PS4_GNM_FAST_FIT` / `PS4_GNM_FLAT_FAST`.
 - **Test**: `gcn_sharps_fit`, `TestGnmFastFit`.
+
+### 6.34 Test only: reads of memory the GPU is still to write (`tests/known_reads.cpp`)
+
+- **Files**: `tests/known_reads.cpp`, `CMakeLists.txt`. No change in `src/`.
+- **Rationale**: `gcn_set_direct_guest_memory(read, ...)` makes the recompiler read guest memory by itself wherever it is given that `read` (`SrtRead`), without calling it. The renderer's `ReadGuest` also lays the results of queued fills over what it reads (`PS4_GNM_FILL_HLE`), and these were never seen: every draw was made from memory as it was before the fill. The renderer now hands out another reader while fills are pending (`GuestReader`).
+- **Test**: `gcn_known_reads` (or `tools/known_reads_unit.sh`): fill, draw, fill, draw, and a long stream of them. Each draw gets the fills before it and no other, memory is only written by the GPU, and the reader registered for direct reads is shown to miss the fills.
+
+### 6.35 Lanes a small compute workgroup leaves out (`AbsentLanesPass`, off)
+
+- **Files**: `ir/passes/absent_lanes_pass.cpp` (new), `ir_passes.h`, `recompiler.cpp`, `frontend/translate/translate.cpp` (`EmitPrologue`), `profile.h`; `gcn_profile::emulate_absent_lanes`. Renderer: `PS4_GNM_LANE_PAST_END=1`.
+- **Rationale**: A wave has 64 lanes. A workgroup of 32 threads leaves lanes 32..63 out of EXEC, but they are there: wave-wide minimum, maximum and sum, as the console's compiler writes them, make EXEC all ones, give those lanes the neutral value and read lane 32 (`v_readlane`). On Metal no thread has that lane and the subgroup broadcast gives 0: right for a sum, wrong for a minimum. A kernel that looks for the nearest light probe found distance 0, searched no further and lit moving objects only close to a probe.
+- **Change**: In a compute shader with fewer than 64 threads that reads such a lane (`v_readlane` of a constant lane at or past the threads, `ds_swizzle` across a power of two of them), EXEC starts as the expression `lane < threads`. After the SSA rewrite the value the lane has is worked out from it (constants, EXEC, selects, minimum / maximum / sum, swizzles, values that loops only carry) and replaces the read; an infinity goes out of the minimum or maximum, whose fast form is not defined for one. Where the value is not known the read stays as it is. Other shaders are translated as before, to the byte.
+- **Test**: `TestGcnAbsentLanes` (`tests/gnm_metal_test/absent_lanes.mm`; with an argument it prints the wrong values without the change).
+- **Limits**: The last wave of a workgroup of more than 64 threads that is not full, and pixel and vertex waves, are not covered.
+
+### 6.36 Scalar loads at an address computed in VGPRs (`SimplifyReadConstLaneAddress`, off)
+
+- **Files**: `ir/passes/flatten_extended_userdata_pass.cpp`, `profile.h`; `gcn_profile::lower_lane_pointers`. Renderer: `PS4_GNM_POINTER_READS=1`.
+- **Rationale**: An element of an array of constants behind an SRT pointer, its index in a VGPR: `v_add_i32 / v_addc_u32` on the pointer, `v_readfirstlane` of both halves, `s_load`. The pass left these reads alone, and without direct memory access they read user data dword 0, silently. Particle curves and reflection volumes read such arrays.
+- **Change**: The pointer is found among the terms of the sum; the read becomes one through the pointer itself at an offset only the shader knows, which `LowerDynamicReadConst` already does. 64 KiB behind the pointer can be read if all its reads are of this kind (1 MiB otherwise, as before). A read that still cannot be lowered is logged.
+- **Test**: GPU suite case `pointer_read` (`tests/gnmdriver/gpu/computed_reads_case.mm`).
+
+### 6.37 A table of textures whose index nothing bounds (`SrtOp::CopyOpenTable`, off)
+
+- **Files**: `ir/passes/resource_patching_pass.cpp` (`LowerDynamicImageTable`), `ir/passes/srt.h`, `ir/passes/flatten_extended_userdata_pass.cpp`, `profile.h`; `gcn_profile::open_table_entries`. Renderer: `PS4_GNM_IMAGE_TABLE_CAP=<n>`.
+- **Rationale**: A table behind a bare pointer, its index a number in a record in memory: the only bound was the 1 MiB that can be read behind the pointer, far over 128 entries, so every read gave the null image (reflection cubes: black).
+- **Change**: The first n entries are bound. The textures of one array are of one type: an entry of another type than entry 0, or none at all, is a placeholder; it is bound to entry 0's texture, so that the specialization does not change as textures stream in, and selected by no index (it reads 0, as before).
+- **Test**: `gcn_srt_reads` (`OpenTable`), GPU suite case `table_open`. 6.36 is needed for tables whose index is read that way.
+- **Limits**: An index of n or more reads 0. A table indexed by a loop counter that is not understood is still not bound.
