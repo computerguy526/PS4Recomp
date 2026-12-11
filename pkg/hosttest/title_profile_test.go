@@ -54,3 +54,73 @@ func TestTitleProfiles(t *testing.T) {
 		}
 	}
 }
+
+// TestPlayFirstRunExtract: on the first start play.sh runs gnm-extract once and puts its pack and pipeline list in
+// the title's cache; a second start, a missing tool and PS4_NO_FIRST_RUN_EXTRACT=1 do not run it. The tool and the
+// game are stand-ins.
+func TestPlayFirstRunExtract(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	build := filepath.Join(dir, "build")
+	game := filepath.Join(dir, "game")
+	for _, d := range []string{home, build, game} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := filepath.Join(dir, "count")
+	write := func(path, body string) {
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(build, "ps4_app"), "#!/bin/sh\nexit 0\n")
+	// gnm-extract <game> <out> --app FILE [--rules FILE]: writes <out>/T.pack and <out>/pipelines.rec
+	tool := filepath.Join(dir, "gnm-extract")
+	write(tool, "#!/bin/sh\necho x >> "+count+"\ntest \"$1\" = "+game+" || exit 1\nprintf pack > \"$2/T.pack\"\nprintf rec > \"$2/pipelines.rec\"\n")
+	run := func(env ...string) {
+		t.Helper()
+		cmd := exec.Command("bash", "../../scripts/play.sh", "CUSA08034", build)
+		cmd.Env = append(os.Environ(), append([]string{"HOME=" + home, "TMPDIR=" + dir, "PS4_APP_DIR=" + game, "PS4_GNM_EXTRACT=" + tool}, env...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("play.sh: %v\n%s", err, out)
+		}
+	}
+	runs := func() int {
+		b, _ := os.ReadFile(count)
+		return strings.Count(string(b), "x")
+	}
+	cache := filepath.Join(home, "Library", "Caches", "PS4Recomp", "CUSA08034")
+	run("PS4_NO_FIRST_RUN_EXTRACT=1")
+	if runs() != 0 {
+		t.Fatal("PS4_NO_FIRST_RUN_EXTRACT=1 ran the tool")
+	}
+	run()
+	if runs() != 1 {
+		t.Fatalf("first start ran the tool %d times", runs())
+	}
+	for f, want := range map[string]string{"prepare.pack": "pack", "msl/pipelines.rec": "rec"} {
+		b, err := os.ReadFile(filepath.Join(cache, f))
+		if err != nil || string(b) != want {
+			t.Errorf("%s: %q, %v", f, b, err)
+		}
+	}
+	run()
+	if runs() != 1 {
+		t.Fatal("second start ran the tool again")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "gnm-extract.*")); len(left) != 0 {
+		t.Errorf("temporary folders left: %v", left)
+	}
+	// a failing tool leaves no pack: the game starts anyway, and the next start tries again
+	os.RemoveAll(cache)
+	write(tool, "#!/bin/sh\necho x >> "+count+"\nexit 1\n")
+	run()
+	run()
+	if runs() != 3 {
+		t.Fatalf("a failing tool: %d runs, want 3 in all", runs())
+	}
+	if _, err := os.Stat(filepath.Join(cache, "prepare.pack")); err == nil {
+		t.Error("a pack after a failed extraction")
+	}
+}
