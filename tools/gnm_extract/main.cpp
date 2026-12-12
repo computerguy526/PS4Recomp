@@ -236,7 +236,7 @@ private:
         }
         untranslated += made.empty();
         for (gcn_shader* s : made) {
-            if (with.empty() || !plain.empty()) {
+            if (PlainVertexWanted(with.empty(), !plain.empty(), getenv("PS4_GNM_EXTRACT_PLAIN"))) {
                 const uint64_t v = Put(1, FinalText(s->msl, true));
                 if (with.empty()) States(j.cls, 'D', v, 0);
                 for (uint64_t p : plain) States(j.cls, 'V', v, p);

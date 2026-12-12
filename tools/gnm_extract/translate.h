@@ -339,4 +339,14 @@ inline std::vector<gcn_runtime_info> RuntimeInfos(const Rules& rules, const Head
     return out;
 }
 
+// Whether a vertex program also gets its plain text (not the capture/expansion pair of a per-vertex-parameter
+// draw). Play draws plain with programs whose predicted pixel partners all read per-vertex parameters: in a first
+// start run 177 of 215 plain vertex libraries compiled live were exactly the plain text of such a program. So all get
+// it (about 1,050 texts more, +9 %); PS4_GNM_EXTRACT_PLAIN=0 gives the earlier choice: only with a plain partner
+// (or no partner at all).
+inline bool PlainVertexWanted(bool no_partners, bool plain_partner, const char* env) {
+    if (env && env[0] == '0') return no_partners || plain_partner;
+    return true;
+}
+
 } // namespace gnm_extract

@@ -155,6 +155,14 @@ static void TestPrograms() {
     Check(!ParseHeader(cut.data(), 64).ok && !ParseHeader(cut.data() + 60, 4).ok, "an unknown stage, no header");
 }
 
+static void TestPlainVertex() {
+    Check(PlainVertexWanted(false, false, nullptr), "plain text for a program with only expanded partners");
+    Check(PlainVertexWanted(true, false, nullptr) && PlainVertexWanted(false, true, nullptr), "plain text otherwise");
+    Check(!PlainVertexWanted(false, false, "0"), "the earlier choice: not for expanded partners only");
+    Check(PlainVertexWanted(true, false, "0") && PlainVertexWanted(false, true, "0"), "the earlier choice: the others");
+    Check(PlainVertexWanted(false, false, "1"), "any other value: all");
+}
+
 static void TestStrides() {
     const uint32_t code[] = {
         0x18u << 27 | 1u << 22 | 2u << 15 | 0u << 9 | 1u << 8 | 4u,     // s_load_dwordx2 s[2:3], s[0:1], 0x10
@@ -291,6 +299,7 @@ int main(int argc, char** argv) {
     if (!mkdtemp(dir)) return 1;
     TestPsarc(dir);
     TestPrograms();
+    TestPlainVertex();
     TestStrides();
     TestMemory();
     TestRules(dir);
