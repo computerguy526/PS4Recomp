@@ -203,3 +203,79 @@ func mustEval(t *testing.T, p string) string {
 	}
 	return r
 }
+
+// TestPlayGameFPSAuto: PS4_GAME_FPS=auto (the profile's value) becomes 60 on a Mac with enough GPU cores and 30 on others or
+// when the count is unknown; a value set by the user wins; the line says which. Stand-in ioreg and system_profiler.
+func TestPlayGameFPSAuto(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script, err := filepath.Abs("../../scripts/play.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// /usr/sbin (the real tools) is left out of PATH
+	path := bin + ":/usr/bin:/bin"
+	run := func(env ...string) (string, string) {
+		t.Helper()
+		cmd := exec.Command("bash", script, "CUSA08034", ".", "--dry-run")
+		cmd.Dir = dir
+		cmd.Env = append([]string{"PATH=" + path, "HOME=" + dir, "TMPDIR=" + dir}, env...)
+		var so, se strings.Builder
+		cmd.Stdout, cmd.Stderr = &so, &se
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("play.sh: %v\n%s", err, se.String())
+		}
+		return so.String(), se.String()
+	}
+	ioreg := func(n string) { fake("ioreg", "echo '    | \"gpu-core-count\" = "+n+"'\n") }
+	for _, c := range []struct {
+		cores, fps string
+		env        []string
+	}{
+		{"10", "30", nil}, {"20", "30", nil}, {"32", "60", nil}, {"40", "60", nil},
+		{"20", "60", []string{"PS4_GAME_FPS_AUTO_MIN_CORES=16"}},
+		{"40", "30", []string{"PS4_GAME_FPS_AUTO_MIN_CORES=64"}},
+	} {
+		ioreg(c.cores)
+		out, errs := run(c.env...)
+		want := "PS4_GAME_FPS=" + c.fps + " (auto)"
+		if !strings.Contains(out, want) || !strings.Contains(errs, "PS4_GAME_FPS=auto: "+c.cores+" GPU cores") {
+			t.Errorf("%s cores %v: want %q\n%s%s", c.cores, c.env, want, out, errs)
+		}
+		if has := strings.Contains(out, "PS4_GAME_FPS_STEP=real"); has != (c.fps == "60") {
+			t.Errorf("%s cores: STEP=real listed = %v", c.cores, has)
+		}
+	}
+	// the user's value wins, whatever the core count
+	ioreg("10")
+	if out, errs := run("PS4_GAME_FPS=60"); !strings.Contains(out, "PS4_GAME_FPS=60 (yours)") || strings.Contains(errs, "auto") || !strings.Contains(out, "PS4_GAME_FPS_STEP=real") {
+		t.Errorf("explicit 60: %s%s", out, errs)
+	}
+	ioreg("40")
+	if out, _ := run("PS4_GAME_FPS=30"); !strings.Contains(out, "PS4_GAME_FPS=30 (yours)") || strings.Contains(out, "STEP") {
+		t.Errorf("explicit 30: %s", out)
+	}
+	// ioreg without a count: system_profiler; neither: 30
+	fake("ioreg", "exit 1\n")
+	fake("system_profiler", "echo '      Total Number of Cores: 40'\n")
+	if out, _ := run(); !strings.Contains(out, "PS4_GAME_FPS=60 (auto)") {
+		t.Errorf("system_profiler fallback: %s", out)
+	}
+	os.Remove(filepath.Join(bin, "ioreg"))
+	os.Remove(filepath.Join(bin, "system_profiler"))
+	if out, errs := run(); !strings.Contains(out, "PS4_GAME_FPS=30 (auto)") || !strings.Contains(errs, "unknown") {
+		t.Errorf("no tools: %s%s", out, errs)
+	}
+	// the override
+	if out, _ := run("PS4_GPU_CORES=48"); !strings.Contains(out, "PS4_GAME_FPS=60 (auto)") {
+		t.Errorf("PS4_GPU_CORES: %s", out)
+	}
+}

@@ -368,6 +368,14 @@ What you see in the terminal during the first start:
 Disk: about 2 GB for the shader caches in `~/Library/Caches/PS4Recomp/<TITLE_ID>`, about 1.3 GB for the game build folder and
 about 200 MB for the tool.
 
+### 30 or 60 fps
+
+The game has its own 60 fps mode (made for the PS4 Pro). `scripts/play.sh` picks it by itself: the profile sets
+`PS4_GAME_FPS=auto`, which means 60 fps on a Mac with 32 or more GPU cores (Max and Ultra chips) and the game's 30 fps mode
+on every other Mac. It prints one line saying which and why. `PS4_GAME_FPS=30` or `PS4_GAME_FPS=60` in your shell forces one,
+`PS4_GAME_FPS_AUTO_MIN_CORES=<n>` moves the limit. The game's physics follow the frames really reached, so a heavy scene below
+60 fps runs at normal speed, only less smoothly; if that looks uneven, force 30.
+
 ### Numbers (one machine, one version)
 
 Measured on an M4 Pro laptop (24 GB, macOS 27), 1080p, the game's own 30 fps mode, with the shader caches already built:

@@ -43,6 +43,46 @@ while IFS= read -r line; do
     fi
 done <"$PROFILE"
 
+# PS4_GAME_FPS=auto (the profile's default): the game's own 60 fps mode on a Mac with enough GPU cores (PS4_GAME_FPS_AUTO_MIN_CORES,
+# default 32: Max and Ultra chips), the 30 fps mode elsewhere. PS4_GAME_FPS=30 or 60 set by you is used as it is.
+# PS4_GPU_CORES=<n> replaces the detection. The frame pacing word stays the profile's: it follows the flip rate the game asks for.
+gpu_cores() {
+    local n=""
+    if [ -n "${PS4_GPU_CORES:-}" ]; then n="$PS4_GPU_CORES"
+    elif command -v ioreg >/dev/null 2>&1; then
+        n="$(ioreg -rc AGXAccelerator 2>/dev/null | sed -n 's/.*"gpu-core-count" = \([0-9][0-9]*\).*/\1/p' | head -1)"
+    fi
+    if [ -z "$n" ] && command -v system_profiler >/dev/null 2>&1; then
+        n="$(system_profiler SPDisplaysDataType 2>/dev/null | sed -n 's/.*Total Number of Cores: \([0-9][0-9]*\).*/\1/p' | head -1)"
+    fi
+    case "$n" in '' | *[!0-9]*) n="" ;; esac
+    echo "$n"
+}
+if [ "${PS4_GAME_FPS:-}" = auto ]; then
+    MINC="${PS4_GAME_FPS_AUTO_MIN_CORES:-32}"
+    case "$MINC" in '' | *[!0-9]*) MINC=32 ;; esac
+    CORES="$(gpu_cores)"
+    if [ -z "$CORES" ]; then
+        export PS4_GAME_FPS=30
+        AUTO_MSG="PS4_GAME_FPS=auto: GPU core count unknown, using the game's 30 fps mode"
+    elif [ "$CORES" -ge "$MINC" ]; then
+        export PS4_GAME_FPS=60
+        AUTO_MSG="PS4_GAME_FPS=auto: $CORES GPU cores (>= $MINC), using the game's 60 fps mode"
+    else
+        export PS4_GAME_FPS=30
+        AUTO_MSG="PS4_GAME_FPS=auto: $CORES GPU cores (< $MINC), using the game's 30 fps mode"
+    fi
+    echo "$AUTO_MSG" >&2
+    for i in "${!SETTINGS[@]}"; do
+        case "${SETTINGS[$i]}" in "PS4_GAME_FPS=auto") SETTINGS[$i]="PS4_GAME_FPS=$PS4_GAME_FPS (auto)" ;; esac
+    done
+fi
+# the 60 fps mode keeps the game's physics at the speed of the frames really reached
+if [ "${PS4_GAME_FPS:-}" = 60 ] && [ -z "${PS4_GAME_FPS_STEP+x}" ]; then
+    export PS4_GAME_FPS_STEP=real
+    SETTINGS+=("PS4_GAME_FPS_STEP=real")
+fi
+
 if [ "$DRY" = "--dry-run" ]; then
     printf '%s\n' "${SETTINGS[@]}"
     exit 0
@@ -61,7 +101,10 @@ fi
 # ones the game recorded (the game skips a pipeline listed twice).
 RULES_FILE="$ROOT/shaderlists/$TITLE.rules.tsv"
 STAMP=""
-[ -x "$EXTRACT" ] && STAMP="$(cat "$EXTRACT" "$PROFILE" "$([ -f "$RULES_FILE" ] && echo "$RULES_FILE" || echo /dev/null)" | shasum -a 256 | cut -c1-16)"
+# the stamp leaves out the profile's last section (from "the game's own 60 fps mode" on): it does not change the shaders
+PROFILE_PREP="$(mktemp "${TMPDIR:-/tmp}/play-profile.XXXXXX")"
+sed "/^# --- the game's own 60 fps mode/,\$d" "$PROFILE" >"$PROFILE_PREP"
+[ -x "$EXTRACT" ] && STAMP="$(cat "$EXTRACT" "$PROFILE_PREP" "$([ -f "$RULES_FILE" ] && echo "$RULES_FILE" || echo /dev/null)" | shasum -a 256 | cut -c1-16)"
 STALE=0
 [ -e "$CACHE/prepare.pack" ] && [ "$(cat "$CACHE/prepare.stamp" 2>/dev/null)" != "$STAMP" ] && STALE=1
 if [ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1 ] && { [ ! -e "$CACHE/prepare.pack" ] || [ "$STALE" = 1 ]; }; then
@@ -87,5 +130,6 @@ if [ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1
     fi
     rm -rf "$TMP"
 fi
+rm -f "$PROFILE_PREP"
 cd "$BUILD"
 exec "$BIN"
