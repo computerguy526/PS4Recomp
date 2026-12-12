@@ -16,6 +16,7 @@
  *   V <key> <0|1> ...            class of a vertex program -> clip_disable
  *   P <key> <hex> ...            "<class>|<X|C|V|D>" -> pipeline state (ps4_gnm_pipeline_state.h, after
  *                                 the two hashes)
+ *   S <key> <hex> ...            PixelOutputs of a pixel text -> pipeline states, most frequent first
  * A type is t<image type>[i][g]... for an image, s<stride>[m..][f<data>.<number>.<swizzle>] for a buffer.
  */
 #pragma once
@@ -26,6 +27,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -337,6 +339,78 @@ inline std::vector<gcn_runtime_info> RuntimeInfos(const Rules& rules, const Head
     }
     if (out.empty()) out.push_back(rt);
     return out;
+}
+
+// What a pixel text writes, as the pipeline must match it: "<n><f|u|i|h...>" per [[color(n)]] output in the order of
+// its output struct (the first letter of the Metal type), then "d" for a depth and "s" for a stencil output; "" for
+// a text without outputs. Recorded pipeline states are kept per such signature (rules 'S').
+inline std::string PixelOutputs(const std::string& msl) {
+    const size_t at = msl.find("struct main0_out");
+    if (at == std::string::npos) return "";
+    const size_t end = msl.find("};", at);
+    std::string out;
+    std::istringstream in(msl.substr(at, end == std::string::npos ? std::string::npos : end - at));
+    for (std::string l; std::getline(in, l);) {
+        const size_t t = l.find_first_not_of(" \t");
+        if (t == std::string::npos) continue;
+        if (const size_t c = l.find("[[color("); c != std::string::npos) out += std::to_string(atoi(l.c_str() + c + 8)) + l[t];
+        else if (l.find("[[depth(") != std::string::npos) out += 'd';
+        else if (l.find("[[stencil]]") != std::string::npos) out += 's';
+    }
+    return out;
+}
+
+// A text of a pixel program that has no vertex program in its file (an engine pass: its vertex program is in a file
+// of its own, often in the same folder).
+struct Loose {
+    std::string cls;     // ClassOf its file
+    uint64_t text;
+    std::string outputs; // PixelOutputs
+    uint64_t params = 0; // parameters it reads per vertex (gcn_shader_info), 0: a plain one
+    uint32_t barycentrics = 0;
+};
+
+// The pixel texts the vertex program of a file without a pixel program is drawn with: those of its own class; for a
+// class without loose pixel texts (a shared vertex program, as a full-screen one), those of the classes without loose
+// vertex programs. In a first-start run 97 of 165 render pipelines compiled in play paired a plain one with a plain
+// loose pixel text, 93 of them of these two kinds; 10 of 27 capture and expansion texts were made for loose pixel
+// texts of its class that read parameters per vertex.
+inline std::vector<const Loose*> LoosePartners(const std::string& cls, const std::set<std::string>& vertex_classes,
+                                               const std::vector<Loose>& loose) {
+    std::vector<const Loose*> own, other;
+    for (const Loose& p : loose) {
+        if (p.cls == cls) own.push_back(&p);
+        else if (!vertex_classes.count(p.cls)) other.push_back(&p);
+    }
+    return own.empty() ? other : own;
+}
+
+// Whether such a vertex program also gets the two texts of a RectList draw: when its class has no loose pixel texts
+// (a shared one; full-screen passes are RectLists).
+inline bool RectListWanted(const std::string& cls, const std::vector<Loose>& loose) {
+    for (const Loose& p : loose)
+        if (p.cls == cls) return false;
+    return true;
+}
+
+// The rules 'S' key of a pipeline without a pixel shader (a capture's).
+inline const std::string kNoPixel = "-";
+
+// The first n pipeline states (bytes after the two shader hashes) recorded with pixel texts of these outputs (rules 'S').
+inline std::vector<std::string> StatesFor(const Rules& rules, const std::string& outputs, size_t n) {
+    std::vector<std::string> out;
+    if (const auto* v = rules.Find('S', outputs))
+        for (size_t i = 0; i < v->size() && i < n; ++i) out.push_back(Unhex((*v)[i]));
+    return out;
+}
+
+// How many of the states of an output signature a loose pair gets (PS4_GNM_EXTRACT_STATES, 0 to 8; default 2, as the
+// per-class rules keep). Each pipeline costs about 30 ms of the first start (pipelines are built before the first
+// picture); in a first-start run the loose pairs met 41 of the render pipelines compiled in play with 1 state (+563
+// pipelines), 64 with 2 (+1,122), 77 with 3, 88 with 4 (+2,216).
+inline size_t SignatureStateCount(const char* env) {
+    if (!env || !*env || !isdigit((unsigned char)env[0])) return 2;
+    return std::min<size_t>(strtoul(env, nullptr, 10), 8);
 }
 
 // Whether a vertex program also gets its plain text (not the capture/expansion pair of a per-vertex-parameter

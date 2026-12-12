@@ -143,7 +143,8 @@ public:
                     gcn_shader* s = Translate(j, rules_, profile_, msl_, nullptr);
                     if (!s) continue;
                     any = true;
-                    const uint64_t text = Put(j.header.hw == GCN_HW_PS ? 2 : 3, FinalText(s->msl, false));
+                    const std::string final = FinalText(s->msl, false);
+                    const uint64_t text = Put(j.header.hw == GCN_HW_PS ? 2 : 3, final);
                     if (j.header.hw == GCN_HW_CS) {
                         const uint64_t key[2] = {text, ThreadsPerGroup(j.header)};
                         Pipeline(std::string((const char*)key, sizeof(key)));
@@ -151,6 +152,8 @@ public:
                         gcn_shader_info in;
                         gcn_shader_get_info(s, &in);
                         pixel_[hash].push_back({text, in.vertex_param_locations, in.barycentric_inputs});
+                        if (!vertex_of.count(hash))
+                            loose_.push_back({j.cls, text, PixelOutputs(final), in.vertex_param_locations, in.barycentric_inputs});
                     }
                     gcn_shader_destroy(s);
                 }
@@ -158,6 +161,8 @@ public:
             }
             if ((!j.header.ok || j.header.hw != GCN_HW_VS) && !tick()) return;
         }
+        for (const auto& [hash, with] : pairs)
+            if (with.empty()) loose_vertex_classes_.insert(ClassOf(files[known_.at(hash).file].path));
         for (const auto& [hash, with] : pairs) {
             Vertex(hash, with);
             if (!tick()) return;
@@ -221,6 +226,16 @@ private:
                 if (x.params || x.barycentrics) expanded[{x.params, x.barycentrics}].push_back(x.text);
                 else plain.push_back(x.text);
             }
+        // a program without a pixel program in its file: the loose pixel texts it is likely drawn with
+        std::vector<const Loose*> loose_plain;
+        std::map<std::pair<uint64_t, uint32_t>, std::vector<const Loose*>> loose_expanded;
+        const bool rectlist = with.empty() && RectListWanted(j.cls, loose_);
+        if (with.empty())
+            for (const Loose* p : LoosePartners(j.cls, loose_vertex_classes_, loose_)) {
+                if (p->params || p->barycentrics) loose_expanded[{p->params, p->barycentrics}].push_back(p);
+                else loose_plain.push_back(p);
+            }
+        for (const auto& [reads, pixels] : loose_expanded) expanded.try_emplace(reads);
         std::vector<gcn_shader*> made;
         for (const gcn_runtime_info& rt : RuntimeInfos(rules_, j.header, nullptr, j.cls, profile_)) {
             j.rt = rt;
@@ -240,6 +255,7 @@ private:
                 const uint64_t v = Put(1, FinalText(s->msl, true));
                 if (with.empty()) States(j.cls, 'D', v, 0);
                 for (uint64_t p : plain) States(j.cls, 'V', v, p);
+                for (const Loose* p : loose_plain) SignatureStates(v, p->text, p->outputs);
             }
             for (const auto& [reads, pixels] : expanded) {
                 gcn_rectlist_msl m{};
@@ -248,6 +264,17 @@ private:
                 gcn_rectlist_msl_free(&m);
                 States(j.cls, 'C', capture, 0);
                 for (uint64_t p : pixels) States(j.cls, 'X', expand, p);
+                if (const auto l = loose_expanded.find(reads); l != loose_expanded.end()) {
+                    SignatureStates(capture, 0, kNoPixel);
+                    for (const Loose* p : l->second) SignatureStates(expand, p->text, p->outputs);
+                }
+            }
+            // a shared vertex program (a full-screen one) also draws RectLists: their two texts, and the capture's pipelines
+            gcn_rectlist_msl m{};
+            if (rectlist && gcn_shader_rectlist_msl(s, &msl_, &m, nullptr, 0) == GCN_OK) {
+                SignatureStates(Put(4, VariantText(m.capture_msl, false)), 0, kNoPixel);
+                Put(5, VariantText(m.expand_msl, true));
+                gcn_rectlist_msl_free(&m);
             }
             gcn_shader_destroy(s);
         }
@@ -271,6 +298,13 @@ private:
         fwrite(key.data(), 1, n, rec_);
         ++pipelines;
     }
+    // The pipelines of a vertex text with a pixel text (0: none), in the states recorded pipelines with pixel texts that
+    // write the same outputs (kNoPixel: none) have most often (rules 'S', SignatureStateCount of them).
+    void SignatureStates(uint64_t vertex, uint64_t pixel, const std::string& outputs) {
+        const uint64_t shaders[2] = {vertex, pixel};
+        for (const std::string& state : StatesFor(rules_, outputs, signature_states_))
+            Pipeline(std::string((const char*)shaders, sizeof(shaders)) + state);
+    }
     // The pipelines of two texts, in the states recorded ones of this kind of program have.
     void States(const std::string& cls, char use, uint64_t vertex, uint64_t pixel) {
         const auto* states = rules_.Find('P', cls + "|" + use);
@@ -280,6 +314,7 @@ private:
     }
 
     static constexpr int kVertexTries = 5;
+    const size_t signature_states_ = SignatureStateCount(getenv("PS4_GNM_EXTRACT_STATES"));
     const Rules& rules_;
     FILE *pack_, *rec_;
     gcn_profile profile_;
@@ -287,6 +322,8 @@ private:
     std::map<uint64_t, Known> known_;
     std::map<uint64_t, std::map<std::string, uint32_t>> strides_;
     std::map<uint64_t, std::vector<Pixel>> pixel_;
+    std::vector<Loose> loose_;                   // texts of pixel programs without a vertex program in their file
+    std::set<std::string> loose_vertex_classes_; // classes of vertex programs without a pixel program in their file
     std::set<std::pair<uint32_t, uint64_t>> put_;
     std::set<std::string> keys_;
 };
