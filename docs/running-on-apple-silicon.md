@@ -1,0 +1,137 @@
+# Running a PS4 title natively on Apple silicon with this fork
+
+This page is for people who want to build and play a title with this fork, and for developers who want to know
+what happens on the first start. The fork was brought up with one title (`CUSA08034`, US 1.00). The steps are the
+same for other titles that have a profile in `profiles/`.
+
+All numbers on this page come from one machine: an Apple M4 Pro MacBook Pro, 24 GB, macOS 27. Each number is one
+run (n=1) unless the text says otherwise.
+
+## What you need
+
+- A Mac with Apple silicon and Metal 4. Only the M4 Pro above was tested end to end.
+- The build tools from the Quick Start in the main `README.md` (Go, clang, CMake, Ninja).
+- A dump of your own copy of the game: a folder with `eboot.bin` and the game files, as the README describes.
+  This project ships no game data and has no tool to open game packages.
+- About 3.5 GB of free disk (see "Disk" below).
+
+## Build and start
+
+```bash
+git clone --recursive https://github.com/computerguy526/PS4Recomp.git
+cd PS4Recomp
+./scripts/build.sh
+./bin/ps4-recomp build path/to/CUSA08034 -o build
+./scripts/play.sh CUSA08034 build
+```
+
+- `./scripts/play.sh <TITLE_ID> <build-dir> --dry-run` prints the settings it would use and starts nothing.
+- `scripts/play.sh` reads `profiles/<TITLE_ID>.env`. A variable you set yourself wins over the file.
+- Quit with the close button or Cmd+Q. The game then finishes a save that is being written, and the shader caches are
+  written to disk. SIGTERM takes the same path.
+
+### Build times
+
+| Step | Warm caches | Clean machine |
+|---|---|---|
+| `./scripts/build.sh` | 24 s | about 25 min |
+| `ps4-recomp build` of the game | 1 min 19 s | about 20 min at background priority |
+
+"Warm" means the Go and clang caches already held most of the work. `scripts/build.sh` uses every CPU core.
+
+## The first start (about 15 minutes)
+
+The first start prepares the title's shaders before the game draws anything. It is on by default. A test run
+that followed these steps from a fresh clone, as a new user would, measured:
+
+| Phase | Time | What it does |
+|---|---|---|
+| Read the shader programs | about 2 min | `scripts/play.sh` runs the shader reader (built by `scripts/build.sh`) once. It reads the shader programs in your game folder, translates them and writes a pack of Metal shader texts plus a list of pipeline states. |
+| Compile shader libraries | about 4.5 min | The game starts and compiles every text of the pack into its library store, behind a "PREPARING SHADERS ... ONE TIME ONLY" card in the window corner. |
+| Build pipelines | about 7 min | The game builds the listed pipeline states into its pipeline archive. |
+| In game | about 14 to 15 min after the start | |
+
+Counts from that run: 23,017 shader files read, 16,753 programs, 1 program the translator cannot handle, 12,760 Metal
+texts, 16,466 pipeline states, a pack of 397 MB. About 12,000 libraries (848 MB) were compiled.
+
+The shader reader decodes the game's own compressed archives with the decompression code that is already in the
+translated program. It works only on the plain files of your own dump, and nothing it reads leaves your machine.
+
+`PS4_NO_FIRST_RUN_EXTRACT=1 ./scripts/play.sh <TITLE_ID> build` skips this step. The game then compiles every shader
+the first time it is needed, which gives many hitches.
+
+### What the terminal shows on the first start
+
+- Progress lines while the shader programs are read (about 2 minutes).
+- One line `[gcn C] spirv_emit_context.cpp:...: Assertion Failed!` near the end of the reading. This is the one program
+  the translator cannot handle. It is skipped, and the reading ends normally.
+- Then about 11 minutes with no new terminal output. The progress card in the game window shows how far the compile is.
+  This is not a hang.
+- About 85 lines like `[gnm-prepare] pipeline ...: output of type uint4 is not compatible with a ... color attachment`.
+  These are predicted pipelines whose colour format does not fit the pixel shader. Metal refuses them; the game builds
+  the right one when it needs it. A later update removes them from the list (see the [shader page](metal-shader-pipeline.md)).
+- `[gnm-gate] ... verdict=FAIL` at the end of a session. This is a strict internal check: any shader compile during play
+  counts as a fail. It is not an error of the game.
+
+### The first session and later sessions
+
+The first-start pack does not predict everything. Measured in the same test run:
+
+| Session | Live compiles (libraries / render pipelines / compute pipelines) | Draws skipped while a pipeline compiled |
+|---|---|---|
+| First session after the first start, 20 min cap | 104 (38 / 47 / 19) | 537 |
+| Next start, 3 min cap | 110 (28 / 62 / 20) | 3,030 |
+
+The second session met new areas, so it compiled again. Each session adds what it compiled to the caches, so the same
+area is smooth the next time. The [shader page](metal-shader-pipeline.md) explains which compiles remain and why.
+
+Other numbers from the warm start: present interval p50 33.3 ms (the title's 30 fps mode), p95 33.3 to 41.7 ms; GPU
+frame p50 40 to 43 ms in a heavy spot; footprint 6,850 MiB at the end.
+
+## Settings you may need
+
+| Variable | Use |
+|---|---|
+| `PS4_LANG=en` | Skips the language and settings window on the first launch (needed for a start with nobody at the keyboard). |
+| `PS4_NO_DIALOGS=1` | No dialog windows at all. |
+| `PS4_APP_DIR=<path>` | The build records the absolute path of the game folder. Set this after you move the folder. |
+| `PS4_TITLE_FPS=1` | Frame rate and frame time in the window title. Off by default. |
+| `PS4_WINDOW_SCREEN=builtin` | Opens the window on the built-in display (`main`, or a display index, also work). |
+| `PS4_PAD_LAYOUT=label` | Nintendo pads (Switch Pro, Joy-Con): face buttons by their letter instead of by position. The default is `position`. |
+| `PS4_GNM_PREPARE_THREADS=n` | A fixed number of threads for the before-play shader work (see the [shader page](metal-shader-pipeline.md)). |
+
+## Disk
+
+| What | Size |
+|---|---|
+| Shader caches in `~/Library/Caches/PS4Recomp/<TITLE_ID>` | about 2.0 GB after one played session |
+| Game build folder | about 1.3 GB |
+| The `ps4-recomp` tool and its build | about 200 MB |
+
+Saves and settings live in `~/Library/Application Support/PS4Recomp`. Deleting the cache folder is safe: the next
+start runs the first-start preparation again.
+
+## Memory
+
+On the 24 GB laptop a short warm session ended at 6.7 to 7.8 GB footprint (two runs). A 7 minute session stayed at
+8.2 GB. Before the memory work described on the [GNM lessons page](gnm-on-metal-lessons.md), a long session reached 19.6 GB and the machine swapped. Plan
+for up to about 13 GB in long sessions. That figure is an estimate from the memory breakdown, not a measured long session.
+
+## Troubleshooting
+
+| You see | Cause and fix |
+|---|---|
+| Nothing happens for minutes on the first start | The compile phase is quiet in the terminal. Look at the card in the game window. |
+| A settings window blocks an unattended start | Set `PS4_LANG` or `PS4_NO_DIALOGS=1`. |
+| The first start fails after you moved the game folder | Set `PS4_APP_DIR` to the new path. |
+| Hitches in a new area | Shaders the pack did not predict. They are compiled once and kept. |
+| The game feels too fast or physics misbehave | Check that your profile does not unlock the frame rate; see "Pacing and video out" on the [GNM lessons page](gnm-on-metal-lessons.md). |
+| The window opens on the wrong display | `PS4_WINDOW_SCREEN` and `PS4_WINDOW_PERCENT`. |
+| `go test ./...` fails in `TestKernelThreads/create` and `/suspend` | Known: these also fail on unchanged upstream on macOS 27. |
+
+## Where to go next
+
+- [Shader pipeline on Metal](metal-shader-pipeline.md): how the first start works and why some compiles remain.
+- [GNM on Metal: lessons](gnm-on-metal-lessons.md): the driver problems we found and how they were fixed.
+- [Performance results and negative results](performance-and-negative-results.md).
+- [Process: testing, gates and reviews](process-and-testing.md).
