@@ -152,6 +152,10 @@ typedef struct gcn_profile {
                                                          table of T#s a shader reads, its first n are
                                                          bound (an index past them reads 0, as all
                                                          of them do with 0) */
+    bool dynamic_buffer_strides;                      /* false; true: a compute shader's indexed buffer
+                                                         accesses read the V# stride at run time
+                                                         (where the user data hold the V#), so its
+                                                         text is the same for every stride */
 } gcn_profile;
 
 /* supports_expanded_vertex_params: vertex k (0..2) of the primitive's per-vertex parameter at

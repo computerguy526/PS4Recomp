@@ -78,6 +78,7 @@
 #include "ps4_gnm_fast_fit.h"
 #include "ps4_gnm_pending_writes.h"
 #include "ps4_gnm_record_writes.h"
+#include "ps4_gnm_profile_env.h"
 #include "ps4_gnm_buffer_fill.h"
 #include "ps4_gnm_copy_shader.h"
 #include "ps4_gnm_fill_check.h"
@@ -12339,7 +12340,6 @@ bool Init(GuestContext* ctx) {
                                ps4_host_quit(0);
                            });
         }
-        if (getenv("PS4_GNM_NO_BOUNDS_EMIT")) S.profile.needs_buffer_bounds_checks = false; // debug A/B
         // These change what is translated (the profile is part of the shader caches' names and of GuestAbi).
         // PS4_GNM_LANE_PAST_END=1: a compute workgroup of fewer than 64 threads reads the lanes of its wave
         // that it leaves out as the console does (gcn_profile::emulate_absent_lanes).
@@ -12347,10 +12347,11 @@ bool Init(GuestContext* ctx) {
         // of constants) reads there, not user data dword 0 (gcn_profile::lower_lane_pointers).
         // PS4_GNM_IMAGE_TABLE_CAP=<n>: the first n textures of a table whose index nothing bounds are bound,
         // instead of none (gcn_profile::open_table_entries).
-        if (const char* e = getenv("PS4_GNM_LANE_PAST_END")) S.profile.emulate_absent_lanes = e[0] == '1';
-        if (const char* e = getenv("PS4_GNM_POINTER_READS")) S.profile.lower_lane_pointers = e[0] == '1';
-        if (const char* e = getenv("PS4_GNM_IMAGE_TABLE_CAP"); e && atoi(e) > 0)
-            S.profile.open_table_entries = (uint32_t)std::min(atoi(e), 64);
+        // PS4_GNM_DYNAMIC_STRIDES=1: a kernel reads its buffers' strides at run time, one text for every
+        // stride (gcn_profile::dynamic_buffer_strides): kernels made before play then match.
+        // PS4_GNM_NO_BOUNDS_EMIT: no buffer range checks (debug A/B).
+        // The first-start shader preparation reads the same settings (ps4_gnm_profile_env.h).
+        ps4gnm::ApplyProfileEnv(&S.profile);
         gcn_msl_options_default(&S.msl);
         StartShaderWarmup();
         if (!S.msl_cache_dir.empty()) {

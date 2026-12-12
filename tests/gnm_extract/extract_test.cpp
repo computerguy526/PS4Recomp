@@ -4,6 +4,7 @@
 //   extract_test make <folder>      writes a made-up game: an archive with a stored and a "compressed" shader file
 //   extract_test check <out> <n>    the pack and pipelines gnm-extract made of it: n compute programs
 //   extract_test decoder            speaks the decode protocol; its "compression" is XOR 0x5a
+//   extract_test record <file>      writes a made-up session record: one kernel and its pipeline
 #include <unistd.h>
 
 #include <cstdio>
@@ -14,6 +15,8 @@
 #include "decoder.h"
 #include "game_files.h"
 #include "gcn_file.h"
+#include "ps4_gnm_guest_record.h"
+#include "ps4_gnm_profile_env.h"
 namespace ps4gnm_prepare { enum { kCompute = 3 }; } // ps4_gnm_prepare.h, which is Objective-C++
 #include "translate.h"
 
@@ -31,7 +34,8 @@ static void AddBig(Bytes& b, uint64_t v, int n) {
 }
 
 // A shader file: a GNM header and v_mov v1, <k>; buffer_store_dword v0 at offset v1 of the descriptor in s[0:3]; s_endpgm.
-static Bytes ShaderFile(uint32_t k, uint32_t threads = 8) {
+// indexed: the store is at element v1 (idxen) instead, whose address the V#'s stride gives.
+static Bytes ShaderFile(uint32_t k, uint32_t threads = 8, bool indexed = false) {
     Bytes b(8, 0xff); // what an engine puts in front
     Add(b, "Shdr", 4);
     Add32(b, 0x00020007);
@@ -40,7 +44,7 @@ static Bytes ShaderFile(uint32_t k, uint32_t threads = 8) {
     Add32(b, 24);         // no input usage slots
     Add32(b, 0);
     for (uint32_t v : {0u, 0xffffffffu, 0x002c0000u, 4u << 1, threads, 4u, 1u, 0u}) Add32(b, v); // RSRC1, RSRC2 (4 user SGPRs), threads
-    for (uint32_t v : {0xBEEB03FFu, 2u, 0x7E020280u + k, 0xE0701000u, 0x80000001u, 0xBF810000u}) Add32(b, v);
+    for (uint32_t v : {0xBEEB03FFu, 2u, 0x7E020280u + k, indexed ? 0xE0702000u : 0xE0701000u, 0x80000001u, 0xBF810000u}) Add32(b, v);
     Add(b, "OrbShdr\x01", 8);
     Add32(b, 24u << 8);
     Add32(b, 0);
@@ -229,6 +233,63 @@ static void TestComputeChoice(const std::string& dir) {
     if (second) gcn_shader_destroy(second);
 }
 
+// The translation settings come from the environment, the same for the renderer and the extractor.
+static const char* const* g_env;
+static char* FakeEnv(const char* name) {
+    for (const char* const* e = g_env; e && *e; e += 2)
+        if (!strcmp(e[0], name)) return const_cast<char*>(e[1]);
+    return nullptr;
+}
+static void TestProfileEnv() {
+    gcn_profile p, d;
+    gcn_profile_default_metal(&d);
+    p = d;
+    g_env = nullptr;
+    ps4gnm::ApplyProfileEnv(&p, FakeEnv);
+    Check(!memcmp(&p, &d, sizeof(p)), "no settings: the profile as it was");
+    static const char* const all[] = {"PS4_GNM_LANE_PAST_END", "1", "PS4_GNM_POINTER_READS", "1", "PS4_GNM_IMAGE_TABLE_CAP", "99",
+                                      "PS4_GNM_DYNAMIC_STRIDES", "1", "PS4_GNM_NO_BOUNDS_EMIT", "", nullptr};
+    g_env = all;
+    ps4gnm::ApplyProfileEnv(&p, FakeEnv);
+    Check(p.emulate_absent_lanes && p.lower_lane_pointers && p.open_table_entries == 64 && p.dynamic_buffer_strides &&
+              !p.needs_buffer_bounds_checks, "every setting; the table cap at most 64");
+    static const char* const off[] = {"PS4_GNM_LANE_PAST_END", "0", "PS4_GNM_DYNAMIC_STRIDES", "0", "PS4_GNM_IMAGE_TABLE_CAP", "x", nullptr};
+    g_env = off;
+    ps4gnm::ApplyProfileEnv(&p, FakeEnv);
+    Check(!p.emulate_absent_lanes && !p.dynamic_buffer_strides && p.open_table_entries == 64 && p.lower_lane_pointers,
+          "0 turns a switch off; what is not set stays");
+    g_env = nullptr;
+}
+
+// A kernel that stores at element v1 of a buffer: its text holds the buffer's stride, unless the profile has it read
+// the stride at run time (gcn_profile::dynamic_buffer_strides): then strides 16 and 48 give one text.
+static std::string IndexedText(bool dynamic, uint32_t stride) {
+    const Bytes f = ShaderFile(5, 8, true);
+    const std::vector<Program> p = FindPrograms(f.data(), f.size());
+    if (p.size() != 1) return "";
+    gcn_profile profile;
+    gcn_profile_default_metal(&profile);
+    profile.dynamic_buffer_strides = dynamic;
+    gcn_msl_options msl;
+    gcn_msl_options_default(&msl);
+    Rules rules;
+    Job j{f.data() + p[0].code, f.size() - p[0].code, "eng:x", ParseHeader(f.data(), p[0].code), {}, {{"u0", stride}}, {}};
+    const std::vector<gcn_runtime_info> rts = RuntimeInfos(rules, j.header, nullptr, j.cls, profile);
+    if (rts.empty()) return "";
+    j.rt = rts[0];
+    gcn_shader* s = Translate(j, rules, profile, msl, nullptr);
+    const std::string t = s ? s->msl : "";
+    if (s) gcn_shader_destroy(s);
+    return t;
+}
+static void TestDynamicStrides() {
+    const std::string a = IndexedText(false, 16), b = IndexedText(false, 48), c = IndexedText(true, 16), d = IndexedText(true, 48);
+    Check(!a.empty() && !b.empty() && !c.empty() && !d.empty(), "indexed kernels translate");
+    Check(a != b, "the stride is in the text");
+    Check(c == d, "read at run time: one text for every stride");
+    Check(c != a && c.find("16u") != std::string::npos, "it reads the V# (stride bits 16..29)");
+}
+
 static void TestStrides() {
     const uint32_t code[] = {
         0x18u << 27 | 1u << 22 | 2u << 15 | 0u << 9 | 1u << 8 | 4u,     // s_load_dwordx2 s[2:3], s[0:1], 0x10
@@ -323,6 +384,41 @@ static int RunDecoder(bool has) {
     return 0;
 }
 
+// A session record (ps4_gnm_guest_record.h) of a kernel the game files do not have (indexed, stride 64 in user
+// SGPRs 0..3) and of its pipeline (32 threads), as the renderer writes them.
+static int MakeRecord(const std::string& file) {
+    namespace pg = ps4gnm_guest;
+    Bytes f = ShaderFile(16, 8, true);
+    const std::vector<Program> p = FindPrograms(f.data(), f.size());
+    if (p.size() != 1) return 1;
+    f.resize(f.size() + 64); // the recompiler reads the footer in one piece of its own size
+    gcn_profile profile;
+    gcn_profile_default_metal(&profile);
+    const std::vector<gcn_runtime_info> rts = RuntimeInfos(Rules(), ParseHeader(f.data(), p[0].code), nullptr, "", profile);
+    if (rts.empty()) return 1;
+    pg::Shader s;
+    s.code_hash[0] = 0x1111, s.code_hash[1] = 0x2222;
+    s.code_size = (uint32_t)(f.size() - p[0].code);
+    s.rt = rts[0];
+    s.rt.hw_stage = GCN_HW_CS, s.rt.sw_stage = GCN_SW_COMPUTE;
+    s.code_addr = 0x100000;
+    AmdGpu::Buffer v = MakeBuffer("s64", 0);
+    memcpy(s.ud, &v, sizeof(v));
+    s.id = pg::ShaderId(s.code_hash, s.code_size, s.rt, 0, 0);
+    pg::Pipeline k;
+    k.kind = 'c';
+    k.vs = s.id;
+    const uint64_t threads = 32;
+    k.rest.assign((const char*)&threads, sizeof(threads));
+    k.id = pg::PipelineId(k.kind, k.vs, k.ps, k.rest.data(), k.rest.size());
+    pg::Recorder r;
+    if (!r.Open(file, 1)) return 1;
+    r.Add(s, f.data() + p[0].code, s.code_size);
+    r.AddPipeline(k);
+    r.Close();
+    return 0;
+}
+
 static int Make(const std::string& dir) {
     const Bytes a = ShaderFile(4), b = ShaderFile(8), old = ShaderFile(12); // offsets 4, 8, 12
     mkdir((dir + "/CUSA00000").c_str(), 0755);
@@ -364,6 +460,7 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "make") return Make(argv[2]);
     if (mode == "check") return CheckOut(argv[2], (size_t)atoi(argv[3]));
+    if (mode == "record") return MakeRecord(argv[2]);
     char dir[] = "/tmp/gnm-extract-test.XXXXXX";
     if (!mkdtemp(dir)) return 1;
     TestPsarc(dir);
@@ -373,6 +470,8 @@ int main(int argc, char** argv) {
     TestLoosePartners();
     TestSignatureStateCount();
     TestComputeChoice(dir);
+    TestProfileEnv();
+    TestDynamicStrides();
     TestStrides();
     TestMemory();
     TestRules(dir);

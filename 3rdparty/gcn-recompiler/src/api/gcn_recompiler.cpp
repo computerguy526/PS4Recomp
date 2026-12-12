@@ -89,6 +89,7 @@ Profile ToProfile(const gcn_profile& p) {
     r.supports_shader_stencil_export = p.supports_shader_stencil_export;
     r.emulate_absent_lanes = p.emulate_absent_lanes;
     r.lower_lane_pointers = p.lower_lane_pointers;
+    r.dynamic_buffer_strides = p.dynamic_buffer_strides;
     r.open_table_entries = static_cast<u8>(std::min<u32>(p.open_table_entries, MaxImageTableEntries));
     r.needs_lds_barriers = p.needs_lds_barriers;
     r.needs_buffer_offsets = p.needs_buffer_offsets;

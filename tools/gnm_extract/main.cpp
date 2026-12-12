@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * gnm-extract <game folder> <out folder> [--app FILE] [--rules FILE] [--limit N]
+ * gnm-extract <game folder> <out folder> [--app FILE] [--rules FILE] [--limit N] [--record FILE]...
  *
  * Reads a title's shaders out of its (extracted) game files and writes what gnm-prepare compiles before
  * play: <out>/<title>.pack, the Metal texts the renderer will ask for, and <out>/pipelines.rec, the
@@ -11,6 +11,11 @@
  * default $PS4_GNM_APP, else "bin" of <out>/../title.json. Without it only uncompressed files are read.
  * --rules: what resources programs bind (translate.h); default shaderlists/<title>.rules.tsv beside the
  * tool or one or two folders above it. Without it the pack holds guesses, few of them right.
+ * --record: a record of the title's shaders that sessions on this machine wrote (<title cache>/guest.rec,
+ * ps4_gnm_guest_record.h): each recorded shader is translated again with the guest memory it read, and the
+ * recorded pipelines are listed with those texts: everything play has met is in the pack exactly. The
+ * report says how many of those texts the prediction from the game files had made already.
+ * The translation settings come from the environment as the renderer's do (ps4_gnm_profile_env.h).
  *
  * Exit status: 0 done, 1 an error, 2 usage, 3 no shader files found.
  */
@@ -25,7 +30,9 @@
 #include "decoder.h"
 #include "game_files.h"
 #include "gcn_file.h"
+#include "ps4_gnm_guest_record.h"
 #include "ps4_gnm_loop_budget.h"
+#include "ps4_gnm_profile_env.h"
 #include "translate.h"
 
 using namespace gnm_extract;
@@ -102,6 +109,7 @@ public:
     Extractor(const Rules& rules, FILE* pack, FILE* rec) : rules_(rules), pack_(pack), rec_(rec) {
         gcn_profile_default_metal(&profile_);
         profile_.supports_expanded_vertex_params = true; // as the renderer's (ps4_gnm_draw.mm Init)
+        ps4gnm::ApplyProfileEnv(&profile_);
         gcn_msl_options_default(&msl_);
     }
     std::vector<File> files;
@@ -177,6 +185,94 @@ public:
             Vertex(hash, with);
             if (!tick()) return;
         }
+    }
+
+    // The shaders of a session record, translated with the memory they read (as the renderer's PrepareGuestTexts),
+    // into the pack; its pipelines with those texts into the list. Counts what the prediction had made already.
+    struct RecordStats {
+        size_t shaders = 0, failed = 0, texts[6] = {}, predicted[6] = {}, pipelines = 0, new_pipelines = 0;
+        size_t programs = 0, programs_in_files = 0; // recorded programs; of them found in the game files
+    };
+    RecordStats Replay(const ps4gnm_guest::Contents& c) {
+        namespace pg = ps4gnm_guest;
+        RecordStats st;
+        std::map<pg::Id, std::vector<size_t>> by_program; // all permutations of a program, in order
+        for (size_t i = 0; i < c.shaders.size(); ++i)
+            if (c.shaders[i].code_addr && c.Code(c.shaders[i]))
+                by_program[pg::Id{c.shaders[i].code_hash[0], c.shaders[i].code_hash[1]}].push_back(i);
+        std::unordered_map<pg::Id, std::vector<const pg::Variant*>, pg::IdHash> variants;
+        for (const pg::Variant& v : c.variants) variants[v.base].push_back(&v);
+        std::unordered_map<pg::Id, pg::TextKey, pg::IdHash> texts;
+        const auto text = [&](const pg::Id& id, uint32_t kind, const std::string& msl) {
+            const bool had = put_.count({kind, Fnv(msl.data(), msl.size())});
+            st.texts[kind]++;
+            st.predicted[kind] += had;
+            texts[id] = {Put(kind, msl), 0, (uint32_t)msl.size(), kind == 2 ? 2u : kind == 3 ? 3u : 1u};
+        };
+        for (const auto& [prog, list] : by_program) {
+            ++st.programs;
+            if (code_.empty())
+                for (const File& f : files)
+                    for (const Program& p : f.programs) code_.insert(Fnv(f.data.data() + p.code, p.bytes));
+            if (const std::vector<uint8_t>* code = c.Code(c.shaders[list[0]]))
+                st.programs_in_files += code_.count(Fnv(code->data(), code->size()));
+            std::map<pg::Id, gcn_shader*> made;
+            for (size_t i : list) {
+                const pg::Shader& s = c.shaders[i];
+                ++st.shaders;
+                pg::Replay rp;
+                rp.s = &s;
+                rp.code = c.Code(s);
+                gcn_compile_desc d{};
+                d.hw_stage = (gcn_hw_stage)s.rt.hw_stage, d.sw_stage = (gcn_sw_stage)s.rt.sw_stage;
+                d.code_addr = s.code_addr;
+                memcpy(d.user_data, s.ud, sizeof(d.user_data));
+                d.runtime = &s.rt, d.profile = &profile_, d.msl = &msl_;
+                d.read_guest = pg::Replay::Fn, d.read_ctx = &rp;
+                d.flags = GCN_COMPILE_EMIT_MSL;
+                std::vector<const gcn_shader*> pool;
+                for (const pg::Id& p : s.pool)
+                    if (auto m = made.find(p); m != made.end()) pool.push_back(m->second);
+                d.pool = pool.data();
+                d.pool_count = (uint32_t)pool.size();
+                gcn_shader* sh = nullptr;
+                if (sigsetjmp(g_abort, 1)) { // the recompiler aborted: what it allocated is lost
+                    g_translating = 0;
+                    ++st.failed;
+                    continue;
+                }
+                g_translating = 1;
+                char err[256] = {0};
+                const gcn_status r = gcn_compile(&d, &sh, err, sizeof(err));
+                g_translating = 0;
+                if (r != GCN_OK || !sh) {
+                    if (sh) gcn_shader_destroy(sh);
+                    if (++st.failed <= 3) fprintf(stderr, "gnm-extract: record: a shader not translated (%d, %zu reads missing): %s\n", (int)r, rp.missing, err);
+                    continue;
+                }
+                made[s.id] = sh;
+                const uint32_t hw = s.rt.hw_stage;
+                text(s.id, hw == GCN_HW_PS ? 2 : hw == GCN_HW_CS ? 3 : 1, FinalText(sh->msl, hw == GCN_HW_VS));
+                if (const auto v = variants.find(s.id); v != variants.end())
+                    for (const pg::Variant* x : v->second) {
+                        gcn_rectlist_msl m{};
+                        const gcn_status vs = x->triangles ? gcn_shader_vertex_params_msl(sh, &msl_, x->locations, x->barycentrics, &m, nullptr, 0)
+                                                           : gcn_shader_rectlist_msl(sh, &msl_, &m, nullptr, 0);
+                        if (vs != GCN_OK) continue;
+                        text(x->id, x->expand ? 5 : 4, VariantText(x->expand ? m.expand_msl : m.capture_msl, x->expand));
+                        gcn_rectlist_msl_free(&m);
+                    }
+            }
+            for (auto& [id, sh] : made) gcn_shader_destroy(sh);
+        }
+        for (const pg::Pipeline& p : c.pipelines) {
+            const std::string state = pg::PipelineState(p, texts);
+            if (state.empty()) continue;
+            ++st.pipelines;
+            st.new_pipelines += !keys_.count(state);
+            Pipeline(state);
+        }
+        return st;
     }
 
 private:
@@ -335,6 +431,7 @@ private:
     std::vector<Loose> loose_;                   // texts of pixel programs without a vertex program in their file
     std::set<std::string> loose_vertex_classes_; // classes of vertex programs without a pixel program in their file
     std::set<std::pair<uint32_t, uint64_t>> put_;
+    std::set<uint64_t> code_; // hashes of the game files' programs' code (Replay)
     std::set<std::string> keys_;
 };
 
@@ -394,6 +491,7 @@ std::string AppOf(const std::string& out) {
 int main(int argc, char** argv) {
     std::vector<std::string> dirs;
     std::string app, rules_file;
+    std::vector<std::string> records;
     size_t limit = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -402,9 +500,11 @@ int main(int argc, char** argv) {
         else if (a == "--app") app = argv[++i];
         else if (a == "--rules") rules_file = argv[++i];
         else if (a == "--limit") limit = (size_t)atoll(argv[++i]);
+        else if (a == "--record") records.push_back(argv[++i]);
         else return fprintf(stderr, "gnm-extract: unknown option %s\n", argv[i]), 2;
     }
-    if (dirs.size() != 2) return fprintf(stderr, "usage: gnm-extract <game folder> <out folder> [--app FILE] [--rules FILE] [--limit N]\n"), 2;
+    if (dirs.size() != 2)
+        return fprintf(stderr, "usage: gnm-extract <game folder> <out folder> [--app FILE] [--rules FILE] [--limit N] [--record FILE]...\n"), 2;
     const std::string title = TitleOf(dirs[0]);
     if (app.empty()) app = AppOf(dirs[1]);
     if (rules_file.empty()) rules_file = FindRules(title);
@@ -456,6 +556,17 @@ int main(int argc, char** argv) {
     gcn_set_log_level(5);
     CatchAborts();
     x.Run(limit);
+    if (!records.empty()) {
+        ps4gnm_guest::Contents c;
+        for (const std::string& r : records)
+            if (!ps4gnm_guest::Load(r, &c)) fprintf(stderr, "gnm-extract: cannot read the record %s\n", r.c_str());
+        const auto st = x.Replay(c);
+        static const char* const kKind[6] = {"", "vertex", "pixel", "compute", "capture", "expansion"};
+        printf("gnm-extract: record: %zu shaders (%zu not translated) of %zu programs (%zu of them in the game files), %zu pipelines "
+               "(%zu not in the list before)\n", st.shaders, st.failed, st.programs, st.programs_in_files, st.pipelines, st.new_pipelines);
+        for (int k = 1; k < 6; ++k)
+            if (st.texts[k]) printf("gnm-extract: record: %s texts %zu, made from the game files already %zu\n", kKind[k], st.texts[k], st.predicted[k]);
+    }
     const bool ok = fclose(pf) == 0 && fclose(rf) == 0;
     printf("gnm-extract: %s: %zu shader files (%zu compressed ones not readable, %zu damaged), %zu programs, %zu not translated; "
            "%zu texts, %zu pipelines\n", title.c_str(), x.files.size(), refused, damaged, x.programs, x.untranslated, x.texts, x.pipelines);

@@ -2322,8 +2322,43 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
     }
 }
 
+// PS4Recomp (Profile::dynamic_buffer_strides): the stride of a compute shader's V# as the shader reads it
+// at run time, bits 16..29 of the V#'s dword 1 where the flattened user data hold that dword; nothing if
+// the dword is a constant of the program or the stride is changed on the way (then it stays the constant
+// of the translation). A text made this way is the same for every stride the game binds, so it can be
+// made before play without knowing the game's record sizes.
+std::optional<IR::U32> RuntimeStride(IR::IREmitter& ir, const BufferResource& r) {
+    using Fetch = SharpFetch<AmdGpu::Buffer>;
+    if (r.post_op != SharpFetchPostOp::None && r.post_op != SharpFetchPostOp::BitwiseOrDw1WithImm &&
+        r.post_op != SharpFetchPostOp::OffsetByProgramBase) {
+        return std::nullopt;
+    }
+    u32 at = UNKNOWN_LOCATION;
+    if (r.sharp_fetch.summary == Fetch::Summary::SingleLoad) {
+        at = r.sharp_fetch.offsets[0] + 1u;
+    } else if (r.sharp_fetch.summary == Fetch::Summary::MultiLoad && (r.sharp_fetch.load_mask & 2u)) {
+        at = r.sharp_fetch.offsets[1];
+    }
+    if (at == UNKNOWN_LOCATION || at == 0) {
+        return std::nullopt;
+    }
+    IR::U32 dw1;
+    if (at < 16u) { // user SGPRs: the first 16 dwords of the flattened user data
+        dw1 = ir.GetUserData(static_cast<IR::ScalarReg>(at));
+    } else {
+        // a flattened user data dword (EmitReadConst: flags = its index; the address is not used)
+        dw1 = ir.ReadConst(ir.CompositeConstruct(ir.Imm32(0u), ir.Imm32(0u)), ir.Imm32(0u));
+        dw1.Inst()->SetFlags(static_cast<u16>(at));
+    }
+    if (r.post_op == SharpFetchPostOp::BitwiseOrDw1WithImm) {
+        dw1 = ir.BitwiseOr(dw1, ir.Imm32(r.post_op_dw1_mask));
+    }
+    return ir.BitFieldExtract(dw1, ir.Imm32(16u), ir.Imm32(14u));
+}
+
 IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const Info& info,
-                               const AmdGpu::Buffer& buffer, u32 stride) {
+                               const AmdGpu::Buffer& buffer, u32 stride,
+                               std::optional<IR::U32> runtime_stride = std::nullopt) {
     const auto inst_info = inst.Flags<IR::BufferInstInfo>();
     const u32 inst_offset = inst_info.inst_offset.Value();
     const auto is_inst_typed = inst_info.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
@@ -2336,7 +2371,7 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
 
     // If address calculation is of the form "index * const_stride + offset" with offset constant
     // and both const_stride and offset are divisible with the element size, apply shift directly.
-    if (inst_info.index_enable && !inst_info.voffset_enable && soffset.IsImmediate() &&
+    if (!runtime_stride && inst_info.index_enable && !inst_info.voffset_enable && soffset.IsImmediate() &&
         !buffer.swizzle_enable && !buffer.add_tid_enable && (stride & mask) == 0) {
         const u32 total_offset = soffset.U32() + inst_offset;
         if ((total_offset & mask) == 0) {
@@ -2374,7 +2409,7 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
         const IR::U32 voffset = IR::GetBufferVOffsetArg(&inst);
         offset = ir.IAdd(offset, voffset);
     }
-    const IR::U32 const_stride = ir.Imm32(stride);
+    const IR::U32 const_stride = runtime_stride ? *runtime_stride : ir.Imm32(stride);
     IR::U32 buffer_offset;
     if (buffer.swizzle_enable) {
         const IR::U32 const_index_stride = ir.Imm32(buffer.GetIndexStride());
@@ -2406,7 +2441,7 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
     return buffer_offset;
 }
 
-void PatchBufferArgs(IR::Inst& inst, Info& info) {
+void PatchBufferArgs(IR::Inst& inst, Info& info, const Profile& profile) {
     const auto handle = inst.Arg(0);
     const auto buffer_res = info.buffers[handle.U32()];
     const auto buffer = buffer_res.GetSharp(info);
@@ -2417,8 +2452,13 @@ void PatchBufferArgs(IR::Inst& inst, Info& info) {
     }
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+    std::optional<IR::U32> runtime_stride;
+    if (profile.dynamic_buffer_strides && info.sw_stage == SwStage::Compute && !buffer.swizzle_enable &&
+        inst.Flags<IR::BufferInstInfo>().index_enable) {
+        runtime_stride = RuntimeStride(ir, buffer_res);
+    }
     inst.SetArg(IR::LoadBufferArgs::Address,
-                CalculateBufferAddress(ir, inst, info, buffer, buffer.stride));
+                CalculateBufferAddress(ir, inst, info, buffer, buffer.stride, runtime_stride));
 }
 
 // PS4Recomp: D16 results of float data are half floats: the translator gets the half bits and
@@ -3630,7 +3670,7 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
             continue;
         }
         if (IsBufferInstruction(inst)) {
-            PatchBufferArgs(inst, info);
+            PatchBufferArgs(inst, info, profile);
         } else if (IsImageInstruction(inst)) {
             PatchImageArgs(inst, info, profile, ta_bc_base);
         } else if (IsDataRingInstruction(inst)) {

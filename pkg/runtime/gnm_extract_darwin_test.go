@@ -64,7 +64,9 @@ func TestGnmExtract(t *testing.T) {
 		"-I" + filepath.Join(gcn, "include"), "-I" + filepath.Join(gcn, "src"), "-I" + gcn, "-I" + filepath.Join(ext, "fmt", "include"),
 		"-I" + filepath.Join(ext, "magic_enum", "include"), "-I" + filepath.Join(ext, "boost"),
 		"-I" + filepath.Join(root, "3rdparty", "spirv-cross"), "-I" + filepath.Join(root, "tools", "gnm_extract"),
-		filepath.Join(root, "tests", "gnm_extract", "extract_test.cpp")}
+		"-I" + filepath.Join(root, "pkg", "runtime", "modules", "libSceGnmDriver"),
+		filepath.Join(root, "tests", "gnm_extract", "extract_test.cpp"),
+		filepath.Join(root, "pkg", "runtime", "modules", "libSceGnmDriver", "ps4_gnm_guest_record.cpp")}
 	run(nil, "clang++", append(append(args, libs...), "-lz", "-o", test)...)
 	run(nil, test)
 
@@ -72,6 +74,15 @@ func TestGnmExtract(t *testing.T) {
 	run(nil, test, "make", tmp)
 	run([]string{"EXTRACT_TEST_DECODER=1"}, tool, game, out, "--app", test)
 	run(nil, test, "check", out, "2")
+	// a session record: its kernel (not in the game files) and its pipeline join the pack and the list
+	rec, recOut := filepath.Join(tmp, "guest.rec"), filepath.Join(tmp, "rec")
+	run(nil, test, "record", rec)
+	s := run([]string{"EXTRACT_TEST_DECODER=1"}, tool, game, recOut, "--app", test, "--record", rec)
+	if !strings.Contains(s, "record: 1 shaders (0 not translated) of 1 programs (0 of them in the game files), 1 pipelines (1 not in the list before)") ||
+		!strings.Contains(s, "record: compute texts 1, made from the game files already 0") {
+		t.Fatalf("the record's kernel:\n%s", s)
+	}
+	run(nil, test, "check", recOut, "3")
 	// without the title's decoder: the file that needs none
 	plain := filepath.Join(tmp, "plain")
 	if s := run(nil, tool, game, plain, "--app", "/nonexistent"); !strings.Contains(s, "1 compressed ones not readable") {

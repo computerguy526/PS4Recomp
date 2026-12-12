@@ -12,6 +12,7 @@
 # its own game files once (about 2 minutes) into ~/Library/Caches/PS4Recomp/<TITLE>/prepare.pack and msl/pipelines.rec.
 # The game then compiles them before it draws, behind the progress card in its window. About 15 minutes on an
 # M4 MacBook Pro in all; later starts are fast. Nothing of this leaves the machine, and no game data is shipped.
+# gnm-extract translates with the profile's settings (exported above it), as the game does.
 #   The game folder is PS4_APP_DIR, else the one the build was made from (read from <build-dir>/main.c).
 #   PS4_NO_FIRST_RUN_EXTRACT=1  skip it     PS4_GNM_EXTRACT=<file>  another gnm-extract
 set -euo pipefail
