@@ -197,6 +197,38 @@ static void TestSignatureStateCount() {
     Check(SignatureStateCount("0") == 0 && SignatureStateCount("4") == 4 && SignatureStateCount("99") == 8, "a number, at most 8");
 }
 
+// A kernel whose written buffer has two recorded types (aligned, and 2 bytes off): the translation names it as a
+// choice (with kComputeTries the extractor translates it again with the second), and each type gives a text.
+static void TestComputeChoice(const std::string& dir) {
+    const Bytes f = ShaderFile(4);
+    const std::vector<Program> p = FindPrograms(f.data(), f.size());
+    Check(p.size() == 1, "one kernel");
+    if (p.size() != 1) return;
+    char line[256];
+    const std::string k = "B|eng:x|u0|w";
+    snprintf(line, sizeof(line), "R\t%016llx\ts16:5 s16m2:2\n", (unsigned long long)Fnv(k.data(), k.size()));
+    Save(dir + "/cs.tsv", Bytes(line, line + strlen(line)));
+    Rules rules;
+    Check(rules.Load(dir + "/cs.tsv"), "rules load");
+    gcn_profile profile;
+    gcn_profile_default_metal(&profile);
+    gcn_msl_options msl;
+    gcn_msl_options_default(&msl);
+    Job j{f.data() + p[0].code, f.size() - p[0].code, "eng:x", ParseHeader(f.data(), p[0].code), {}, {}, {}};
+    const std::vector<gcn_runtime_info> rts = RuntimeInfos(rules, j.header, nullptr, j.cls, profile);
+    Check(j.header.ok && rts.size() == 1, "a kernel's state");
+    if (rts.empty()) return;
+    j.rt = rts[0];
+    std::vector<Choice> choices;
+    gcn_shader* first = Translate(j, rules, profile, msl, &choices);
+    Check(first && choices.size() == 1 && choices[0].resource == "B0" && choices[0].types == 2, "the buffer is a choice of two");
+    j.pick = {{"B0", 1}};
+    gcn_shader* second = Translate(j, rules, profile, msl, nullptr);
+    Check(second && first && std::string(first->msl) != std::string(second->msl), "the second type gives another text");
+    if (first) gcn_shader_destroy(first);
+    if (second) gcn_shader_destroy(second);
+}
+
 static void TestStrides() {
     const uint32_t code[] = {
         0x18u << 27 | 1u << 22 | 2u << 15 | 0u << 9 | 1u << 8 | 4u,     // s_load_dwordx2 s[2:3], s[0:1], 0x10
@@ -340,6 +372,7 @@ int main(int argc, char** argv) {
     TestPixelOutputs();
     TestLoosePartners();
     TestSignatureStateCount();
+    TestComputeChoice(dir);
     TestStrides();
     TestMemory();
     TestRules(dir);

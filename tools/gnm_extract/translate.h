@@ -413,6 +413,11 @@ inline size_t SignatureStateCount(const char* env) {
     return std::min<size_t>(strtoul(env, nullptr, 10), 8);
 }
 
+// How many other resource types a kernel is translated with besides the first of each rule: the next one of the first
+// resource that has several. In a first-start run 66 kernels compiled in play were permutations the first types missed;
+// the next type of one resource made 15 of them (+158 texts), two and three more only 5 more (+434 texts).
+constexpr int kComputeTries = 1;
+
 // Whether a vertex program also gets its plain text (not the capture/expansion pair of a per-vertex-parameter
 // draw). Play draws plain with programs whose predicted pixel partners all read per-vertex parameters: in a first
 // start run 177 of 215 plain vertex libraries compiled live were exactly the plain text of such a program. So all get
