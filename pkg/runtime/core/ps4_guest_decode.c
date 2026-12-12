@@ -89,6 +89,7 @@ static void run_constructor(uint64_t a) {
 // the process that ends with the try, and runs that one here. False if there is none.
 static bool find_tables(uint64_t fn, uint32_t comp, uint32_t raw) {
   static int tries;
+  if (!g_constructor_count) return false; // nothing to try: no try used up
   if (!guest_try_left(&tries, 3)) return false; // not the tables, then: no more forks
   for (int i = 0; i < g_constructor_count; i++) {
     const pid_t pid = fork();

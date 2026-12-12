@@ -4841,9 +4841,8 @@ ps4gnm::FastFitCounts g_fast_fit, g_flat_simple; // (g_flat_simple: PS4_GNM_FLAT
 const bool g_fast_fit_on = [] {
     const char* v = getenv("PS4_GNM_FAST_FIT");
     if (!v || v[0] != '1') return false;
-    const bool linked = gcn_shader_sharps_fit(nullptr, nullptr, 0) != -2;
-    fprintf(stderr, "[gnm-draw] PS4_GNM_FAST_FIT: %s\n", linked ? "on" : "not linked in (gcn_fit), off");
-    return linked;
+    fprintf(stderr, "[gnm-draw] PS4_GNM_FAST_FIT: on\n");
+    return true;
 }();
 const uint32_t g_fast_fit_check = [] {
     const char* v = getenv("PS4_GNM_FAST_FIT_CHECK");
