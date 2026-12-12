@@ -138,10 +138,7 @@ public:
                 if (const auto v = vertex_of.find(hash); v != vertex_of.end()) vh = HeaderOf(v->second);
                 ++programs;
                 bool any = false;
-                for (const gcn_runtime_info& rt : RuntimeInfos(rules_, j.header, vh.ok ? &vh : nullptr, j.cls, profile_)) {
-                    j.rt = rt;
-                    gcn_shader* s = Translate(j, rules_, profile_, msl_, nullptr);
-                    if (!s) continue;
+                const auto emit = [&](gcn_shader* s) {
                     any = true;
                     const std::string final = FinalText(s->msl, false);
                     const uint64_t text = Put(j.header.hw == GCN_HW_PS ? 2 : 3, final);
@@ -156,6 +153,19 @@ public:
                             loose_.push_back({j.cls, text, PixelOutputs(final), in.vertex_param_locations, in.barycentric_inputs});
                     }
                     gcn_shader_destroy(s);
+                };
+                for (const gcn_runtime_info& rt : RuntimeInfos(rules_, j.header, vh.ok ? &vh : nullptr, j.cls, profile_)) {
+                    j.rt = rt;
+                    j.pick.clear();
+                    std::vector<Choice> choices;
+                    const bool cs = j.header.hw == GCN_HW_CS;
+                    if (gcn_shader* s = Translate(j, rules_, profile_, msl_, cs ? &choices : nullptr)) emit(s);
+                    int tries = 0; // a kernel's next recorded resource type (ComputeTries)
+                    for (const Choice& c : choices)
+                        for (int t = 1; t < c.types && tries < kComputeTries; ++t, ++tries) {
+                            j.pick = {{c.resource, t}};
+                            if (gcn_shader* s = Translate(j, rules_, profile_, msl_, nullptr)) emit(s);
+                        }
                 }
                 untranslated += !any;
             }
