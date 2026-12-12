@@ -293,6 +293,8 @@ reviewable pull requests as well; the fork has it all in one place so that you c
 ### What you need
 
 - A Mac with Apple silicon and Metal 4. We tested only on an M4 Pro with 24 GB under macOS 27.
+- Memory: the game peaked at about 7.2 GB on the first start and 6.7 to 7.4 GB while playing (measured on that Mac). 16 GB
+  should be fine. 8 GB is untested and is likely to stutter, because macOS and the GPU share the same memory.
 - The build tools of the Quick Start above.
 - Your own extracted game folder for `CUSA08034` (`eboot.bin` and assets, US 1.00); see "Getting your game folder" below.
 

@@ -10,6 +10,8 @@ run (n=1) unless the text says otherwise.
 ## What you need
 
 - A Mac with Apple silicon and Metal 4. Only the M4 Pro above was tested end to end.
+- Memory: peak about 7.2 GB on the first start, 6.7 to 7.4 GB while playing (M4 Pro, 24 GB). 16 GB should be fine; 8 GB
+  is untested and likely to stutter.
 - The build tools from the Quick Start in the main `README.md` (Go, clang, CMake, Ninja).
 - A dump of your own copy of the game: a folder with `eboot.bin`, `sce_sys/param.sfo` and the game files.
   This project ships no game data and has no tool for game packages. The README section
