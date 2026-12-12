@@ -54,16 +54,32 @@ GAME="${PS4_APP_DIR:-}"
 if [ -z "$GAME" ] && [ -f "$BUILD/main.c" ]; then
     GAME="$(sed -n 's/.*ps4_vfs_init("\([^"]*\)".*/\1/p' "$BUILD/main.c" | head -1)"
 fi
-if [ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1 ] && [ ! -e "$CACHE/prepare.pack" ]; then
-    echo "First start: the game prepares its shaders from your own game files ($GAME)." >&2
-    echo "It takes about 15 minutes on an M4 MacBook Pro; later starts are fast. (Skip it: PS4_NO_FIRST_RUN_EXTRACT=1)" >&2
+# What the pack was made with (the tool, the title's settings, its rules): a pack made by another one is made again, so
+# that an update of the fork reaches the shaders prepared before play. The pipelines of the new list are added to the
+# ones the game recorded (the game skips a pipeline listed twice).
+RULES_FILE="$ROOT/shaderlists/$TITLE.rules.tsv"
+STAMP=""
+[ -x "$EXTRACT" ] && STAMP="$(cat "$EXTRACT" "$PROFILE" "$([ -f "$RULES_FILE" ] && echo "$RULES_FILE" || echo /dev/null)" | shasum -a 256 | cut -c1-16)"
+STALE=0
+[ -e "$CACHE/prepare.pack" ] && [ "$(cat "$CACHE/prepare.stamp" 2>/dev/null)" != "$STAMP" ] && STALE=1
+if [ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1 ] && { [ ! -e "$CACHE/prepare.pack" ] || [ "$STALE" = 1 ]; }; then
+    if [ "$STALE" = 1 ]; then
+        echo "The shader preparation changed since your last start: the game prepares its shaders again (a few minutes)." >&2
+    else
+        echo "First start: the game prepares its shaders from your own game files ($GAME)." >&2
+        echo "It takes about 15 minutes on an M4 MacBook Pro; later starts are fast. (Skip it: PS4_NO_FIRST_RUN_EXTRACT=1)" >&2
+    fi
     TMP="$(mktemp -d "${TMPDIR:-/tmp}/gnm-extract.XXXXXX")"
     RULES=()
-    [ -f "$ROOT/shaderlists/$TITLE.rules.tsv" ] && RULES=(--rules "$ROOT/shaderlists/$TITLE.rules.tsv")
+    [ -f "$RULES_FILE" ] && RULES=(--rules "$RULES_FILE")
     if "$EXTRACT" "$GAME" "$TMP" --app "$BIN" ${RULES[@]+"${RULES[@]}"} >&2 && PACK="$(ls "$TMP"/*.pack 2>/dev/null | head -1)" && [ -n "$PACK" ]; then
         mkdir -p "$CACHE/msl"
-        [ -f "$TMP/pipelines.rec" ] && [ ! -e "$CACHE/msl/pipelines.rec" ] && mv "$TMP/pipelines.rec" "$CACHE/msl/pipelines.rec"
+        if [ -f "$TMP/pipelines.rec" ]; then
+            if [ -e "$CACHE/msl/pipelines.rec" ]; then cat "$TMP/pipelines.rec" >> "$CACHE/msl/pipelines.rec"
+            else mv "$TMP/pipelines.rec" "$CACHE/msl/pipelines.rec"; fi
+        fi
         mv "$PACK" "$CACHE/prepare.pack"
+        printf '%s' "$STAMP" > "$CACHE/prepare.stamp"
     else
         echo "gnm-extract failed: starting without a shader list (shaders compile while you play)" >&2
     fi

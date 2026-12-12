@@ -111,6 +111,26 @@ func TestPlayFirstRunExtract(t *testing.T) {
 	if runs() != 1 {
 		t.Fatal("second start ran the tool again")
 	}
+	// an updated tool: the pack is made again once, its pipelines are added to the recorded ones
+	write(tool, "#!/bin/sh\necho x >> "+count+"\ntest \"$1\" = "+game+" || exit 1\nprintf pack2 > \"$2/T.pack\"\nprintf rec2 > \"$2/pipelines.rec\"\n")
+	run()
+	run()
+	if runs() != 2 {
+		t.Fatalf("an updated tool: %d runs, want 2 in all", runs())
+	}
+	for f, want := range map[string]string{"prepare.pack": "pack2", "msl/pipelines.rec": "recrec2"} {
+		b, err := os.ReadFile(filepath.Join(cache, f))
+		if err != nil || string(b) != want {
+			t.Errorf("after an update %s: %q, %v", f, b, err)
+		}
+	}
+	// a pack without a stamp (made by an earlier play.sh): made again once
+	os.Remove(filepath.Join(cache, "prepare.stamp"))
+	run()
+	run()
+	if runs() != 3 {
+		t.Fatalf("a pack without a stamp: %d runs, want 3 in all", runs())
+	}
 	if left, _ := filepath.Glob(filepath.Join(dir, "gnm-extract.*")); len(left) != 0 {
 		t.Errorf("temporary folders left: %v", left)
 	}
@@ -118,12 +138,12 @@ func TestPlayFirstRunExtract(t *testing.T) {
 	os.RemoveAll(cache)
 	os.Remove(filepath.Join(build, "main.c"))
 	run()
-	if runs() != 1 {
+	if runs() != 3 {
 		t.Fatalf("no main.c and no PS4_APP_DIR: %d runs", runs())
 	}
 	run("PS4_APP_DIR=" + game)
-	if runs() != 2 {
-		t.Fatalf("PS4_APP_DIR: %d runs, want 2 in all", runs())
+	if runs() != 4 {
+		t.Fatalf("PS4_APP_DIR: %d runs, want 4 in all", runs())
 	}
 	if out, _ := exec.Command("bash", "-c", "grep -c 'about 15 minutes' ../../scripts/play.sh").Output(); strings.TrimSpace(string(out)) == "0" {
 		t.Error("the first-start text is missing from play.sh")
@@ -133,8 +153,8 @@ func TestPlayFirstRunExtract(t *testing.T) {
 	write(tool, "#!/bin/sh\necho x >> "+count+"\nexit 1\n")
 	run("PS4_APP_DIR=" + game)
 	run("PS4_APP_DIR=" + game)
-	if runs() != 4 {
-		t.Fatalf("a failing tool: %d runs, want 4 in all", runs())
+	if runs() != 6 {
+		t.Fatalf("a failing tool: %d runs, want 6 in all", runs())
 	}
 	if _, err := os.Stat(filepath.Join(cache, "prepare.pack")); err == nil {
 		t.Error("a pack after a failed extraction")
