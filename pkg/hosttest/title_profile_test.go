@@ -55,7 +55,7 @@ func TestTitleProfiles(t *testing.T) {
 	}
 }
 
-// TestPlayFirstRunExtract: on the first start play.sh runs gnm-extract once and puts its pack and pipeline list in
+// TestPlayFirstRunExtract: on the first start (the default) play.sh runs gnm-extract once and puts its pack and pipeline list in
 // the title's cache; a second start, a missing tool and PS4_NO_FIRST_RUN_EXTRACT=1 do not run it. The tool and the
 // game are stand-ins.
 func TestPlayFirstRunExtract(t *testing.T) {
@@ -75,13 +75,15 @@ func TestPlayFirstRunExtract(t *testing.T) {
 		}
 	}
 	write(filepath.Join(build, "ps4_app"), "#!/bin/sh\nexit 0\n")
+	// the game folder the build was made from, as the generated main.c names it
+	write(filepath.Join(build, "main.c"), "int main(){\n    ps4_vfs_init(\""+game+"\", true);\n}\n")
 	// gnm-extract <game> <out> --app FILE [--rules FILE]: writes <out>/T.pack and <out>/pipelines.rec
 	tool := filepath.Join(dir, "gnm-extract")
 	write(tool, "#!/bin/sh\necho x >> "+count+"\ntest \"$1\" = "+game+" || exit 1\nprintf pack > \"$2/T.pack\"\nprintf rec > \"$2/pipelines.rec\"\n")
 	run := func(env ...string) {
 		t.Helper()
 		cmd := exec.Command("bash", "../../scripts/play.sh", "CUSA08034", build)
-		cmd.Env = append(os.Environ(), append([]string{"HOME=" + home, "TMPDIR=" + dir, "PS4_APP_DIR=" + game, "PS4_GNM_EXTRACT=" + tool}, env...)...)
+		cmd.Env = append(os.Environ(), append([]string{"HOME=" + home, "TMPDIR=" + dir, "PS4_APP_DIR=", "PS4_GNM_EXTRACT=" + tool}, env...)...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("play.sh: %v\n%s", err, out)
 		}
@@ -112,13 +114,27 @@ func TestPlayFirstRunExtract(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(dir, "gnm-extract.*")); len(left) != 0 {
 		t.Errorf("temporary folders left: %v", left)
 	}
+	// PS4_APP_DIR names the folder when main.c does not
+	os.RemoveAll(cache)
+	os.Remove(filepath.Join(build, "main.c"))
+	run()
+	if runs() != 1 {
+		t.Fatalf("no main.c and no PS4_APP_DIR: %d runs", runs())
+	}
+	run("PS4_APP_DIR=" + game)
+	if runs() != 2 {
+		t.Fatalf("PS4_APP_DIR: %d runs, want 2 in all", runs())
+	}
+	if out, _ := exec.Command("bash", "-c", "grep -c 'about 15 minutes' ../../scripts/play.sh").Output(); strings.TrimSpace(string(out)) == "0" {
+		t.Error("the first-start text is missing from play.sh")
+	}
 	// a failing tool leaves no pack: the game starts anyway, and the next start tries again
 	os.RemoveAll(cache)
 	write(tool, "#!/bin/sh\necho x >> "+count+"\nexit 1\n")
-	run()
-	run()
-	if runs() != 3 {
-		t.Fatalf("a failing tool: %d runs, want 3 in all", runs())
+	run("PS4_APP_DIR=" + game)
+	run("PS4_APP_DIR=" + game)
+	if runs() != 4 {
+		t.Fatalf("a failing tool: %d runs, want 4 in all", runs())
 	}
 	if _, err := os.Stat(filepath.Join(cache, "prepare.pack")); err == nil {
 		t.Error("a pack after a failed extraction")

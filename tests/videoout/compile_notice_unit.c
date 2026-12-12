@@ -85,6 +85,19 @@ int main(void) {
     CHECK(at(1800) == PS4_NOTICE_BADGE && v.extra[0] == '\0');
     CHECK(at(2700) == PS4_NOTICE_HIDDEN);
 
+    // the first start's preparation: thousands of items, the card says that it is one time
+    reset();
+    c.warm_total = 11000;
+    c.warm_done = 10;
+    CHECK(at(1000) == PS4_NOTICE_HIDDEN);
+    CHECK(at(1200) == PS4_NOTICE_CARD && strcmp(v.extra, "ONE TIME ONLY") == 0);
+    c.in_flight = 2;
+    CHECK(at(1300) == PS4_NOTICE_CARD && strcmp(v.extra, "+2 new") == 0);
+    reset();
+    c.warm_total = 4999;
+    c.warm_done = 1;
+    CHECK(at(1000) == PS4_NOTICE_HIDDEN);
+    CHECK(at(1200) == PS4_NOTICE_CARD && v.extra[0] == '\0');
     // the warm-up: a card that counts, full at the end, then hidden
     reset();
     c.warm_total = 340;

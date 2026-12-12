@@ -299,10 +299,17 @@ cd PS4Recomp
 ./scripts/play.sh CUSA08034 build
 ```
 
-Building the game (the `ps4-recomp build` step) took 19 min 52 s on an M4 Pro with 4 jobs at background priority; building the tool before it took about 25 min with 2 jobs. `./scripts/play.sh CUSA08034 build --dry-run` prints the settings and starts nothing. The first start has no prepared shaders:
-a "compiling shaders" notice shows in the window corner and the picture stutters while the game's shaders are built. The
-shader caches are written to the data folder and the next start is smooth. Close the window (or press Cmd+Q) to quit, so that the
+Building the game (the `ps4-recomp build` step) took 19 min 52 s on an M4 Pro with 4 jobs at background priority; building the tool before it took about 25 min with 2 jobs. `./scripts/play.sh CUSA08034 build --dry-run` prints the settings and starts nothing. Close the window (or press Cmd+Q) to quit, so that the
 game finishes its save and the caches are written.
+
+**The first start prepares shaders from your own game files; it takes about 15 minutes on an M4 MacBook Pro; later starts are fast.**
+This is on by default. `scripts/play.sh` runs `bin/gnm-extract` (built by `scripts/build.sh`) once: it reads the shader files in
+your game folder (the game's own compressed archives, decoded by the game's own decompression code in the translated program; no
+decryption, and no game data is shipped or leaves your machine), then the game compiles what it found before it draws, behind a
+"PREPARING SHADERS ... ONE TIME ONLY" card in the window's corner. Measured on an M4 Pro: reading 2 min, compiling 11,061 shaders
+4.5 min, building about 16,000 pipelines 7 min. It does not find everything: shaders it did not predict (about 500 in the first
+minutes of play in our run) still compile while you play, and the picture stutters there; every start after that is smoother.
+`PS4_NO_FIRST_RUN_EXTRACT=1 ./scripts/play.sh CUSA08034 build` skips it. Needs about 1.6 GB of disk for the caches.
 
 ### Numbers (one machine, one version)
 
@@ -320,7 +327,7 @@ These are single runs, not averages.
 
 ### Known faults
 
-- The first run of a new area stutters until its shaders are built; a run without caches is the worst case.
+- The first run of a new area stutters until its shaders are built; the first-start preparation covers most of the game but not all of it.
 - A little more pop-in than on a console is possible in places not visited before.
 - Settings for other versions of the game will need other values: the pacing setting holds the address of one version's step counter.
 - Other titles are not changed by the profile, but `Metal 4 default` and the lane-mask translator fix apply to every title.

@@ -110,5 +110,8 @@ echo "=== [ps4-recomp] 5/5: Cleaning temporary staging area ==="
 # Clean staged files, preserving .gitkeep
 find "$STAGING_DIR" -mindepth 1 -not -name ".gitkeep" -delete 2>/dev/null || true
 
+echo "=== [ps4-recomp] extra: bin/gnm-extract (first-start shader preparation, see scripts/play.sh) ==="
+bash tools/gnm_extract/build.sh || echo "gnm-extract not built: the first start will not prepare shaders (they compile while playing)"
+
 echo "=== [ps4-recomp] SUCCESS: Built standalone binary at $REPO_ROOT/bin/ps4-recomp ==="
 ls -lh "$REPO_ROOT/bin/ps4-recomp"

@@ -18,6 +18,7 @@
 enum {
     PS4_NOTICE_DELAY_MS = 150,
     PS4_NOTICE_HOLD_MS = 1000,
+    PS4_NOTICE_FIRST_START_TOTAL = 5000, // a card of this many items or more also says "ONE TIME ONLY"
     PS4_NOTICE_WAITING_MS = 500, // the second line stays this long after the last draw left out
 };
 
@@ -70,6 +71,8 @@ static inline void ps4_compile_notice_step(ps4_compile_notice *n, uint64_t now, 
         const unsigned total = n->warm_total, done = warm ? c->warm_done : total;
         snprintf(v->title, sizeof(v->title), "PREPARING SHADERS  %u / %u", done, total);
         snprintf(v->widest, sizeof(v->widest), "PREPARING SHADERS  %u / %u", total, total);
+        // a big preparation is the first start's: say that it happens once
+        if (total >= PS4_NOTICE_FIRST_START_TOTAL) snprintf(v->extra, sizeof(v->extra), "ONE TIME ONLY");
         if (live) snprintf(v->extra, sizeof(v->extra), "+%d new", live);
         v->bar = total ? (float)done / (float)total : 1.0f;
     } else {
