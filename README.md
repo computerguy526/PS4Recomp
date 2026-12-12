@@ -61,6 +61,8 @@ A macOS Apple Silicon ahead-of-time (AOT) static recompiler that translates Play
 ```bash
 # 1. Clone repository with submodules
 git clone --recursive https://github.com/wie-project/PS4Recomp.git
+# (this fork, with the additions described under "Fork additions" below:
+#  git clone --recursive https://github.com/computerguy526/PS4Recomp.git)
 cd PS4Recomp
 
 # 2. Build standalone ps4-recomp binary
@@ -105,6 +107,9 @@ Once built, launch the game by double-clicking `<GameName>.app` in Finder, or ru
 ```bash
 ./build/ps4_app
 ```
+
+In this fork, start a title that has a profile with `scripts/play.sh <TITLE_ID> <build-dir>` instead (see "Fork additions"):
+it applies the title's settings and prepares its shaders on the first start.
 
 ### Settings
 
@@ -276,10 +281,12 @@ reviewable pull requests as well; the fork has it all in one place so that you c
   (this one changes every title's translation), lanes a small workgroup leaves out, scalar loads through computed pointers, tables
   of textures whose index nothing bounds (these three are off unless switched on).
 - **Video out**: frame pacing by the display or by the title's own step counter, the title's 60 fps and 900p modes (off), window
-  placement (`PS4_WINDOW_SCREEN`, `PS4_WINDOW_PERCENT`), frame rate in the window title.
+  placement (`PS4_WINDOW_SCREEN`, `PS4_WINDOW_PERCENT`), frame rate in the window title (`PS4_TITLE_FPS=1`).
 - **Audio**: VAG and HE-VAG waveforms, delay and submixer effects, reverb racks (`PS4_NGS2_REVERB=1`).
 - **Pad**: Switch Pro buttons by position, hot-plug, stick calibration; the pad is read without window focus.
 - **Quit**: a save that is being written is finished first; SIGTERM quits like the close button.
+- Pad, window placement, audio, quit, the three switched translator fixes and pacing are in upstream now (pull requests
+  #129 to #134); the fork merges upstream to keep them the same.
 - **Title profiles**: `profiles/<TITLE_ID>.env` holds the settings that make a title play well, `scripts/play.sh` starts a built
   game with them. Your own environment variables win over the file.
 
@@ -292,14 +299,22 @@ reviewable pull requests as well; the fork has it all in one place so that you c
 ### Build and run
 
 ```bash
-git clone --recursive <this repository>
+git clone --recursive https://github.com/computerguy526/PS4Recomp.git
 cd PS4Recomp
 ./scripts/build.sh
 ./bin/ps4-recomp build path/to/CUSA08034 -o build
 ./scripts/play.sh CUSA08034 build
 ```
 
-Building the game (the `ps4-recomp build` step) took 19 min 52 s on an M4 Pro with 4 jobs at background priority; building the tool before it took about 25 min with 2 jobs. `./scripts/play.sh CUSA08034 build --dry-run` prints the settings and starts nothing. Close the window (or press Cmd+Q) to quit, so that the
+Build times depend on what your Mac has built before. On an M4 Pro, `./scripts/build.sh` takes under a minute when the Go and
+clang caches are warm and up to about 25 minutes on a clean machine; `ps4-recomp build` of the game took about 1.5 minutes warm
+and about 20 minutes cold at background priority. `scripts/build.sh` uses every CPU core. `./scripts/play.sh CUSA08034 build --dry-run`
+prints the settings and starts nothing.
+
+The first launch opens a settings window (language and other options) and waits for it. For a start without anyone at the
+keyboard, set the language beforehand: `PS4_LANG=en ./scripts/play.sh CUSA08034 build` (or `PS4_NO_DIALOGS=1` for no windows
+at all). The build records the absolute path of the game folder; if you move the folder, set `PS4_APP_DIR=<new path>` for
+`scripts/play.sh`. Close the window (or press Cmd+Q) to quit, so that the
 game finishes its save and the caches are written.
 
 **The first start prepares shaders from your own game files; it takes about 15 minutes on an M4 MacBook Pro; later starts are fast.**
@@ -307,9 +322,24 @@ This is on by default. `scripts/play.sh` runs `bin/gnm-extract` (built by `scrip
 your game folder (the game's own compressed archives, decoded by the game's own decompression code in the translated program; no
 decryption, and no game data is shipped or leaves your machine), then the game compiles what it found before it draws, behind a
 "PREPARING SHADERS ... ONE TIME ONLY" card in the window's corner. Measured on an M4 Pro: reading 2 min, compiling 11,061 shaders
-4.5 min, building about 16,000 pipelines 7 min. It does not find everything: shaders it did not predict (about 500 in the first
-minutes of play in our run) still compile while you play, and the picture stutters there; every start after that is smoother.
-`PS4_NO_FIRST_RUN_EXTRACT=1 ./scripts/play.sh CUSA08034 build` skips it. Needs about 1.6 GB of disk for the caches.
+4.5 min, building about 16,000 pipelines 7 min. It does not find everything: a few shaders it did not predict still compile while you
+play, so short hitches are possible in the first session; every start after that is smoother.
+`PS4_NO_FIRST_RUN_EXTRACT=1 ./scripts/play.sh CUSA08034 build` skips it.
+
+What you see in the terminal during the first start:
+- `extract N M ...` lines while `gnm-extract` reads the game files (about 2 minutes).
+- One line `[gcn C] spirv_emit_context.cpp:...: Assertion Failed!` near the end of the reading: one program the translator
+  cannot handle. It is skipped, and the reading goes on and ends normally.
+- Then the terminal stays quiet for about 11 minutes while the game compiles shaders and pipelines; the progress card in the
+  game window's corner shows how far it is. This is not a hang.
+- Lines such as `[gnm-prepare] pipeline ...: output of type uint4 is not compatible with a ... color attachment`: pipelines
+  predicted for a target format that does not fit the shader; that pipeline is not built ahead, and if the game ever needs
+  it, it compiles then.
+- `[gnm-gate] ... verdict=FAIL` at the end of a session: our internal check for shader compiles during play, which is strict
+  (any compile counts). It is not an error of the game.
+
+Disk: about 2 GB for the shader caches in `~/Library/Caches/PS4Recomp/<TITLE_ID>`, about 1.3 GB for the game build folder and
+about 200 MB for the tool.
 
 ### Numbers (one machine, one version)
 
@@ -317,8 +347,8 @@ Measured on an M4 Pro laptop (24 GB, macOS 27), 1080p, the game's own 30 fps mod
 
 | Run | Result |
 |---|---|
-| 20 s of the camera turning in the first area | 29.6 fps, 0 shaders compiled while playing |
-| a jump to one of the later areas, 80 s | 30.0 fps, GPU 18 ms a frame, 0 shaders compiled while playing |
+| 20 s of the camera turning in the first area | 29.6 fps, minimal shader compiles while playing |
+| a jump to one of the later areas, 80 s | 30.0 fps, GPU 18 ms a frame, minimal shader compiles while playing |
 | footprint (memory the process really uses), those two runs | 7.8 GB and 6.7 GB at the end |
 
 Heavy scenes are slower. With an earlier build of this work, scenes of about 5,400 draws and dispatches a frame ran at 31 fps
