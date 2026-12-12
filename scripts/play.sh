@@ -24,6 +24,8 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TITLE="$1"
 BUILD="$2"
+# an absolute path: the game starts inside the build folder, so a relative one would be resolved twice
+[ -d "$BUILD" ] && BUILD="$(cd "$BUILD" && pwd)"
 DRY="${3:-}"
 PROFILE="$ROOT/profiles/$TITLE.env"
 [ -f "$PROFILE" ] || { echo "no profile for $TITLE (profiles/$TITLE.env)" >&2; exit 1; }

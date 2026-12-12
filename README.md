@@ -318,7 +318,7 @@ Quick self-check before building:
 strings path/to/CUSA08034/sce_sys/param.sfo | grep -E 'CUSA08034|^0[0-9]\.[0-9]+$'
 ```
 
-It should print `CUSA08034` and `01.00`. Tested version: CUSA08034 (US), version 01.00, no update installed. Other
+Among its lines you should see `CUSA08034` and `01.00`. Tested version: CUSA08034 (US), version 01.00, no update installed. Other
 regions and versions are not tested; their profile settings and shader rules may not fit. If `ps4-recomp build` stops
 with an error reading `eboot.bin` or its SELF, the file is most likely still encrypted; extract the folder again.
 
@@ -354,7 +354,7 @@ first 20 minutes, about 80 on the next start in a new area), so short hitches ar
 `PS4_NO_FIRST_RUN_EXTRACT=1 ./scripts/play.sh CUSA08034 build` skips it.
 
 What you see in the terminal during the first start:
-- `extract N M ...` lines while `gnm-extract` reads the game files (about 2 minutes).
+- `extract <done> <total> ...` lines while `gnm-extract` reads the game files (about 2 minutes).
 - One line `[gcn C] spirv_emit_context.cpp:...: Assertion Failed!` near the end of the reading: one program the translator
   cannot handle. It is skipped, and the reading goes on and ends normally.
 - `[gnm-prepare] before play: 30520 shaders and pipelines to make ready ...`, then about every 10 seconds

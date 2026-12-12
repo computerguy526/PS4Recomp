@@ -160,3 +160,46 @@ func TestPlayFirstRunExtract(t *testing.T) {
 		t.Error("a pack after a failed extraction")
 	}
 }
+
+// TestPlayRelativeBuild: the README starts the game with a relative build folder (scripts/play.sh CUSA08034 build); play.sh
+// enters that folder before it starts the game, so the path must still find the game afterwards. The game is a stand-in.
+func TestPlayRelativeBuild(t *testing.T) {
+	dir := t.TempDir()
+	build := filepath.Join(dir, "build")
+	if err := os.MkdirAll(build, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ran := filepath.Join(dir, "ran")
+	if err := os.WriteFile(filepath.Join(build, "ps4_app"), []byte("#!/bin/sh\npwd > "+ran+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script, err := filepath.Abs("../../scripts/play.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range []string{"build", "./build", build} {
+		os.Remove(ran)
+		cmd := exec.Command("bash", script, "CUSA08034", arg)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "HOME="+dir, "TMPDIR="+dir, "PS4_APP_DIR=", "PS4_NO_FIRST_RUN_EXTRACT=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("play.sh with build folder %q: %v\n%s", arg, err, out)
+		}
+		b, err := os.ReadFile(ran)
+		if err != nil {
+			t.Fatalf("build folder %q: the game did not start", arg)
+		}
+		if got, _ := filepath.EvalSymlinks(strings.TrimSpace(string(b))); got != mustEval(t, build) {
+			t.Errorf("build folder %q: the game started in %q, want %q", arg, got, build)
+		}
+	}
+}
+
+func mustEval(t *testing.T, p string) string {
+	t.Helper()
+	r, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
