@@ -55,3 +55,11 @@ static inline void guest_each_constructor(const uint8_t *img, size_t n, uint64_t
     at = end > at ? end : at + 8;
   }
 }
+
+// A search that is tried at most `max` times in all: true while tries remain (and counts this one).
+// The count stops at max, so every later call stays false.
+static inline bool guest_try_left(int *tries, int max) {
+  if (*tries >= max) return false;
+  (*tries)++;
+  return true;
+}

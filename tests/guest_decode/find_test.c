@@ -46,5 +46,14 @@ int main(void) {
   uint64_t add = 1;
   guest_each_constructor(img, sizeof(img), 0x200, 0x600, is_fn, note, &add);
   check(count == 4 && got[0] == 0x201 && got[3] == 0x511, "the entries of the one table, in range");
+
+  // the decoder's table search: three tries in all, then never again
+  int tries = 0, allowed = 0;
+  for (int call = 0; call < 10; call++) allowed += guest_try_left(&tries, 3);
+  check(allowed == 3 && tries == 3, "three tries, then none");
+  // negative control: the old test `tries++ == 3` refused only the fourth call
+  int old = 0, old_allowed = 0;
+  for (int call = 0; call < 10; call++) old_allowed += !(old++ == 3);
+  check(old_allowed == 9, "the old test let later calls through");
   return failed;
 }
