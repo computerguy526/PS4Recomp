@@ -11,8 +11,10 @@ run (n=1) unless the text says otherwise.
 
 - A Mac with Apple silicon and Metal 4. Only the M4 Pro above was tested end to end.
 - The build tools from the Quick Start in the main `README.md` (Go, clang, CMake, Ninja).
-- A dump of your own copy of the game: a folder with `eboot.bin` and the game files, as the README describes.
-  This project ships no game data and has no tool to open game packages.
+- A dump of your own copy of the game: a folder with `eboot.bin`, `sce_sys/param.sfo` and the game files.
+  This project ships no game data and has no tool for game packages. The README section
+  "Getting your game folder" shows the folder layout, a one-line check of title ID and version, and the tested
+  version (CUSA08034, US, 01.00, no update).
 - About 3.5 GB of free disk (see "Disk" below).
 
 ## Build and start

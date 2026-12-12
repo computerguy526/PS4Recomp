@@ -294,7 +294,33 @@ reviewable pull requests as well; the fork has it all in one place so that you c
 
 - A Mac with Apple silicon and Metal 4. We tested only on an M4 Pro with 24 GB under macOS 27.
 - The build tools of the Quick Start above.
-- Your own extracted game folder for `CUSA08034` (`eboot.bin` and assets, US 1.00). This project has no tool for opening game packages.
+- Your own extracted game folder for `CUSA08034` (`eboot.bin` and assets, US 1.00); see "Getting your game folder" below.
+
+### Getting your game folder
+
+This project starts from a folder, not from a game package, and it has no tool for game packages.
+Make the folder from your own copy of the game; the note at the top of this README links a third-party tool for
+extracting packages on macOS. Use it at your own responsibility and only on games you own.
+
+What the folder must look like (names as on the disc or package, case as is):
+
+```
+CUSA08034/
+├── eboot.bin          the game program (plain ELF or fake-signed SELF; not encrypted)
+├── sce_sys/
+│   └── param.sfo      title ID and version
+└── ...                the game's data files, left as they came out of the package
+```
+
+Quick self-check before building:
+
+```bash
+strings path/to/CUSA08034/sce_sys/param.sfo | grep -E 'CUSA08034|^0[0-9]\.[0-9]+$'
+```
+
+It should print `CUSA08034` and `01.00`. Tested version: CUSA08034 (US), version 01.00, no update installed. Other
+regions and versions are not tested; their profile settings and shader rules may not fit. If `ps4-recomp build` stops
+with an error reading `eboot.bin` or its SELF, the file is most likely still encrypted; extract the folder again.
 
 ### Build and run
 
