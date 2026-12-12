@@ -8,7 +8,7 @@
  * in play as before.
  *
  * --app: the translated title, whose own code decodes compressed files (core/ps4_guest_decode.h);
- * default $NPS5_GNM_APP, else "bin" of <out>/../title.json. Without it only uncompressed files are read.
+ * default $PS4_GNM_APP, else "bin" of <out>/../title.json. Without it only uncompressed files are read.
  * --rules: what resources programs bind (translate.h); default shaderlists/<title>.rules.tsv beside the
  * tool or one or two folders above it. Without it the pack holds guesses, few of them right.
  *
@@ -334,7 +334,7 @@ std::string FindRules(const std::string& title) {
 }
 
 std::string AppOf(const std::string& out) {
-    if (const char* e = getenv("NPS5_GNM_APP")) return e;
+    if (const char* e = getenv("PS4_GNM_APP")) return e;
     std::ifstream f(out + "/../title.json");
     const std::string s((std::istreambuf_iterator<char>(f)), {});
     static const std::regex bin("\"bin\"\\s*:\\s*\"([^\"]+)\"");
