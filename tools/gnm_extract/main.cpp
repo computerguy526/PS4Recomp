@@ -157,6 +157,7 @@ public:
                         gcn_shader_info in;
                         gcn_shader_get_info(s, &in);
                         pixel_[hash].push_back({text, in.vertex_param_locations, in.barycentric_inputs});
+                        outputs_.try_emplace(text, PixelOutputs(final));
                         if (!vertex_of.count(hash))
                             loose_.push_back({j.cls, text, PixelOutputs(final), in.vertex_param_locations, in.barycentric_inputs});
                     }
@@ -409,14 +410,18 @@ private:
     void SignatureStates(uint64_t vertex, uint64_t pixel, const std::string& outputs) {
         const uint64_t shaders[2] = {vertex, pixel};
         for (const std::string& state : StatesFor(rules_, outputs, signature_states_))
-            Pipeline(std::string((const char*)shaders, sizeof(shaders)) + state);
+            if (outputs == kNoPixel || StateFits(state, outputs)) Pipeline(std::string((const char*)shaders, sizeof(shaders)) + state);
     }
-    // The pipelines of two texts, in the states recorded ones of this kind of program have.
+    // The pipelines of two texts, in the states recorded ones of this kind of program have that fit the pixel text's
+    // outputs (FittingStates).
     void States(const std::string& cls, char use, uint64_t vertex, uint64_t pixel) {
         const auto* states = rules_.Find('P', cls + "|" + use);
+        std::vector<std::string> bytes;
+        for (const std::string& hex : states ? *states : std::vector<std::string>{}) bytes.push_back(Unhex(hex));
+        const auto o = pixel ? outputs_.find(pixel) : outputs_.end();
         const uint64_t shaders[2] = {vertex, pixel};
-        for (const std::string& hex : states ? *states : std::vector<std::string>{})
-            Pipeline(std::string((const char*)shaders, sizeof(shaders)) + Unhex(hex));
+        for (const std::string& state : FittingStates(rules_, bytes, o == outputs_.end() ? std::string() : o->second))
+            Pipeline(std::string((const char*)shaders, sizeof(shaders)) + state);
     }
 
     static constexpr int kVertexTries = 5;
@@ -428,6 +433,7 @@ private:
     std::map<uint64_t, Known> known_;
     std::map<uint64_t, std::map<std::string, uint32_t>> strides_;
     std::map<uint64_t, std::vector<Pixel>> pixel_;
+    std::unordered_map<uint64_t, std::string> outputs_; // PixelOutputs of each pixel text
     std::vector<Loose> loose_;                   // texts of pixel programs without a vertex program in their file
     std::set<std::string> loose_vertex_classes_; // classes of vertex programs without a pixel program in their file
     std::set<std::pair<uint32_t, uint64_t>> put_;

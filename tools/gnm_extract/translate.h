@@ -21,6 +21,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <csetjmp>
 #include <csignal>
 #include <cstdlib>
@@ -401,6 +402,67 @@ inline std::vector<std::string> StatesFor(const Rules& rules, const std::string&
     std::vector<std::string> out;
     if (const auto* v = rules.Find('S', outputs))
         for (size_t i = 0; i < v->size() && i < n; ++i) out.push_back(Unhex((*v)[i]));
+    return out;
+}
+
+// What a fragment output must be for a Metal colour format (MTLPixelFormat numbers): 'u' unsigned integer, 'i' signed
+// integer, 'f' float (also unorm, snorm and half).
+inline char ColorFormatKind(uint32_t format) {
+    switch (format) {
+    case 13: case 23: case 33: case 53: case 63: case 73: case 91: case 103: case 113: case 123: return 'u';
+    case 14: case 24: case 34: case 54: case 64: case 74: case 104: case 114: case 124: return 'i';
+    default: return 'f';
+    }
+}
+
+// The colour formats of a pipeline state (bytes after the two shader hashes, ps4_gnm_pipeline_state.h); false if the
+// bytes are cut short.
+inline bool StateFormats(const std::string& state, uint32_t formats[8]) {
+    size_t at = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (at + 4 > state.size()) return false;
+        memcpy(&formats[i], state.data() + at, 4);
+        at += formats[i] ? 4 + 4 + 7 * 4 : 4;
+    }
+    return true;
+}
+
+// Whether a pipeline state fits a pixel text's outputs (PixelOutputs): every colour target the text writes, when the
+// state has it, has a format of the output's kind. Metal refuses the pipeline otherwise ("output of type uint4 is not
+// compatible with a MTLPixelFormatRGBA16Float color attachment"), at every start.
+inline bool StateFits(const std::string& state, const std::string& outputs) {
+    uint32_t formats[8];
+    if (!StateFormats(state, formats)) return false;
+    for (size_t i = 0; i + 1 < outputs.size(); ++i) {
+        if (!isdigit((unsigned char)outputs[i])) continue;
+        const int slot = outputs[i] - '0';
+        const char type = outputs[i + 1];
+        if (slot > 7 || !formats[slot] || !isalpha((unsigned char)type)) continue;
+        if (ColorFormatKind(formats[slot]) != (type == 'u' || type == 'i' ? type : 'f')) return false;
+        ++i;
+    }
+    return true;
+}
+
+// The states a pair of texts gets from the rules of its class (P): those that fit the pixel text. When some do not (a
+// class whose programs write integer targets in one pass and float ones in another), the states recorded with pixel
+// texts of the same outputs (S) that fit take their place, as many as were left out. outputs empty: no pixel text, or
+// its outputs are unknown: all class states, as before.
+inline std::vector<std::string> FittingStates(const Rules& rules, const std::vector<std::string>& class_states,
+                                              const std::string& outputs) {
+    std::vector<std::string> out;
+    size_t left_out = 0;
+    for (const std::string& s : class_states) {
+        if (outputs.empty() || StateFits(s, outputs)) out.push_back(s);
+        else ++left_out;
+    }
+    if (left_out)
+        for (const std::string& s : StatesFor(rules, outputs, SIZE_MAX)) {
+            if (!left_out) break;
+            if (!StateFits(s, outputs) || std::find(out.begin(), out.end(), s) != out.end()) continue;
+            out.push_back(s);
+            --left_out;
+        }
     return out;
 }
 

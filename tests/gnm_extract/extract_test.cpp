@@ -201,6 +201,51 @@ static void TestSignatureStateCount() {
     Check(SignatureStateCount("0") == 0 && SignatureStateCount("4") == 4 && SignatureStateCount("99") == 8, "a number, at most 8");
 }
 
+// A state as ps4_gnm_pipeline_state.h has it after the two hashes: colour formats (write mask 15, no blending), depth.
+static std::string StateOf(std::initializer_list<uint32_t> formats, uint32_t depth) {
+    Bytes b;
+    int n = 0;
+    for (uint32_t f : formats) {
+        Add32(b, f), ++n;
+        if (f) {
+            Add32(b, 15);
+            for (int i = 0; i < 7; ++i) Add32(b, 0);
+        }
+    }
+    for (; n < 8; ++n) Add32(b, 0);
+    for (uint32_t v : {depth, 1u, 0u, 0u}) Add32(b, v);
+    return std::string(b.begin(), b.end());
+}
+
+// A class whose programs write float targets in one pass and integer ones in another: its float state does not fit an
+// integer text (Metal refuses such a pipeline at every start); the recorded state of the same outputs takes its place.
+static void TestFittingStates(const std::string& dir) {
+    const std::string rgba16f = StateOf({115}, 260), r32u = StateOf({53, 53}, 260), mixed = StateOf({115, 53}, 260);
+    Check(ColorFormatKind(115) == 'f' && ColorFormatKind(53) == 'u' && ColorFormatKind(54) == 'i' && ColorFormatKind(10) == 'f',
+          "format kinds");
+    Check(StateFits(rgba16f, "0f") && StateFits(rgba16f, "0h") && !StateFits(rgba16f, "0u") && !StateFits(r32u, "0f1u"),
+          "an output fits a format of its kind only");
+    Check(StateFits(mixed, "0f1u") && !StateFits(mixed, "0f1i") && StateFits(rgba16f, "0f1u") && StateFits(r32u, "d"),
+          "targets the state does not have, depth outputs");
+    Check(!StateFits(rgba16f.substr(0, 10), "0f"), "a cut-off state");
+    const std::string sig = "0u1u";
+    char line[512];
+    std::string hex;
+    for (const std::string& s : {rgba16f, r32u})
+        for (unsigned char c : s) snprintf(line, 3, "%02x", c), hex += line;
+    // S: a float state first (made from a damaged record, say), then the fitting one
+    const std::string l = "S\t" + [&] { char k[17]; snprintf(k, 17, "%016llx", (unsigned long long)Fnv(sig.data(), sig.size())); return std::string(k); }() +
+                          "\t" + hex.substr(0, rgba16f.size() * 2) + " " + hex.substr(rgba16f.size() * 2) + "\n";
+    Save(dir + "/fit.tsv", Bytes(l.begin(), l.end()));
+    Rules rules;
+    Check(rules.Load(dir + "/fit.tsv"), "rules load");
+    Check(FittingStates(rules, {rgba16f}, sig) == std::vector<std::string>{r32u}, "a state that does not fit: the fitting S state");
+    Check(FittingStates(rules, {rgba16f}, "0f") == std::vector<std::string>{rgba16f}, "negative control: a fitting state stays");
+    Check(FittingStates(rules, {rgba16f, r32u}, sig) == std::vector<std::string>{r32u}, "no state twice");
+    Check(FittingStates(rules, {rgba16f}, "").size() == 1, "unknown outputs: the class states as before");
+    Check(FittingStates(rules, {rgba16f}, "0i").empty(), "nothing fits: no pipeline");
+}
+
 // A kernel whose written buffer has two recorded types (aligned, and 2 bytes off): the translation names it as a
 // choice (with kComputeTries the extractor translates it again with the second), and each type gives a text.
 static void TestComputeChoice(const std::string& dir) {
@@ -469,6 +514,7 @@ int main(int argc, char** argv) {
     TestPixelOutputs();
     TestLoosePartners();
     TestSignatureStateCount();
+    TestFittingStates(dir);
     TestComputeChoice(dir);
     TestProfileEnv();
     TestDynamicStrides();
