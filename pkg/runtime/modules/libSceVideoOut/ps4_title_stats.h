@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // Frame rate and frame time for the window title ("<title> - 29.9 fps  33.4 ms (max 41.2)").
-// Pure C, one owner thread (the presenter); times are seconds of any monotonic clock.
+// Pure C, not thread-safe (the caller serialises); times are seconds of any monotonic clock.
 #ifndef PS4_TITLE_STATS_H
 #define PS4_TITLE_STATS_H
 

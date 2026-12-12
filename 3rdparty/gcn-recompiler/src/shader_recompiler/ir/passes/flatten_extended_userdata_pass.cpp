@@ -13,6 +13,7 @@
 // that pointer as its base.
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -623,8 +624,11 @@ void FlattenExtendedUserdataPass(IR::Program& program, const Profile& profile) {
         IR::Inst* base = inst->Arg(0).Inst();
         if (auto* inst = base->Arg(0).TryInst();
             inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
-            LOG_WARNING(Render_Recompiler,
-                        "a read through a pointer the shader computes reads user data dword 0");
+            static std::atomic_bool warned{false}; // once per process, not per shader
+            if (!warned.exchange(true)) {
+                LOG_WARNING(Render_Recompiler, "a read through a pointer the shader computes reads user "
+                                               "data dword 0 (PS4_GNM_POINTER_READS=1 reads through it)");
+            }
             continue;
         }
         for (size_t k = 0; k < 2; ++k) {
@@ -970,6 +974,9 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
             const u32* v = &flat_dst[a[0]];
             const u64 base = u64(v[0]) | (u64(v[1] & 0xFFFu) << 32);
             const u64 size = SrtBufferBytes(v, a[1]);
+            // An image T# (type 8 or above) with an address.
+            const auto valid = [](const u32* t) { return (t[3] >> 28) >= 8 && (t[0] != 0 || (t[1] & 0xFFu) != 0); };
+            u32 of_type[16] = {};
             for (u32 k = 0; k < n; ++k) {
                 const u32 at = first + stride * k;
                 u32* const t = &flat_dst[dst + count * k];
@@ -978,11 +985,27 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
                     t[i] = base != 0 && off + 4 <= size ? read32(base + off) : 0u;
                 }
                 flat_dst[cmp + k] = at;
-                const bool valid = (t[3] >> 28) >= 8 && (t[0] != 0 || (t[1] & 0xFFu) != 0);
-                if (k != 0 && (!valid || t[3] >> 28 != flat_dst[dst + 3] >> 28)) {
-                    std::copy_n(&flat_dst[dst], count, t);
-                    flat_dst[cmp + k] = ~0u;
+                if (valid(t)) ++of_type[t[3] >> 28];
+            }
+            // The table's type is the one most of its valid entries have (an empty slot or a placeholder
+            // of another type at entry 0 does not decide it); its first entry stands in for the others.
+            u32 type = 16;
+            for (u32 ty = 8; ty < 16; ++ty) {
+                if (of_type[ty] != 0 && (type == 16 || of_type[ty] > of_type[type])) type = ty;
+            }
+            u32 ref = 0;
+            for (u32 k = 0; type != 16 && k < n; ++k) {
+                const u32* t = &flat_dst[dst + count * k];
+                if (valid(t) && t[3] >> 28 == type) {
+                    ref = k;
+                    break;
                 }
+            }
+            for (u32 k = 0; k < n; ++k) {
+                u32* const t = &flat_dst[dst + count * k];
+                if (k == ref || (valid(t) && t[3] >> 28 == type)) continue;
+                std::copy_n(&flat_dst[dst + count * ref], count, t);
+                flat_dst[cmp + k] = ~0u;
             }
             break;
         }

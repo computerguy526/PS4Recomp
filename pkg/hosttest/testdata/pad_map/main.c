@@ -137,7 +137,7 @@ static void case_triggers(void) {
     CHECK(m.l2 == 128 && (m.buttons & PS4_PADMAP_L2), "analog half: %d", m.l2);
     in.l2 = 0.04f;
     m = run(PS4_PAD_KIND_GENERIC, PS4_PAD_LAYOUT_POSITION, in);
-    CHECK(!(m.buttons & PS4_PADMAP_L2), "below the threshold: no bit");
+    CHECK(!(m.buttons & PS4_PADMAP_L2) && m.l2 == 0, "below the threshold: no bit, value 0: %d", m.l2);
     in.l2 = 1.0f;
     m = run(PS4_PAD_KIND_GENERIC, PS4_PAD_LAYOUT_POSITION, in);
     CHECK(m.l2 == 255, "analog full");
@@ -198,6 +198,19 @@ static void case_sticks(void) {
     ps4_pad_mapped m;
     ps4_pad_map(PS4_PAD_KIND_NINTENDO, PS4_PAD_LAYOUT_POSITION, &in, &c2, &m);
     CHECK(m.lx == 255 && m.ly == 128 && m.rx == 128 && m.ry == 255, "map sticks: %d %d %d %d", m.lx, m.ly, m.rx, m.ry);
+    // a DualSense or Xbox stick pushed slowly to 0.85 is not a full push (no range learning there)
+    memset(&in, 0, sizeof(in));
+    memset(&c2, 0, sizeof(c2));
+    in.lx = 0.85f;
+    ps4_pad_map(PS4_PAD_KIND_GENERIC, PS4_PAD_LAYOUT_POSITION, &in, &c2, &m);
+    CHECK(m.lx > 128 && m.lx < 245, "generic 0.85: %d", m.lx);
+    memset(&c2, 0, sizeof(c2));
+    ps4_pad_map(PS4_PAD_KIND_NINTENDO, PS4_PAD_LAYOUT_POSITION, &in, &c2, &m);
+    CHECK(m.lx == 255, "nintendo 0.85 seen as its range: %d", m.lx);
+    memset(&in, 0, sizeof(in));
+    in.lx = 1;
+    in.ry = -1;
+    ps4_pad_map(PS4_PAD_KIND_NINTENDO, PS4_PAD_LAYOUT_POSITION, &in, &c2, &m);
     // active: a stick pushed far = a person, noise at rest is not
     CHECK(ps4_pad_mapped_active(&m), "stick pushed");
     memset(&in, 0, sizeof(in));
@@ -237,6 +250,26 @@ static void case_select(void) {
     CHECK(ps4_pad_select(replug, 2, 0) == 0, "replugged idle one does not steal");
     replug[1] = 11;
     CHECK(ps4_pad_select(replug, 2, 0) == 1, "replugged one used: read");
+    // a new use is an edge: a held button or a drifting stick does not keep taking the pad
+    {
+        ps4_pad_mapped rest, held, drift, both;
+        memset(&rest, 0, sizeof(rest));
+        rest.lx = rest.ly = rest.rx = rest.ry = 128;
+        held = rest;
+        held.buttons = PS4_PADMAP_CROSS;
+        drift = rest;
+        drift.lx = 200;
+        both = held;
+        both.buttons |= PS4_PADMAP_CIRCLE;
+        CHECK(!ps4_pad_fresh_use(NULL, &rest), "connected at rest: no use");
+        CHECK(ps4_pad_fresh_use(NULL, &held), "connected with a button down: use");
+        CHECK(ps4_pad_fresh_use(&rest, &held), "button pressed: use");
+        CHECK(!ps4_pad_fresh_use(&held, &held), "button held: no new use");
+        CHECK(ps4_pad_fresh_use(&held, &both), "another button pressed: use");
+        CHECK(ps4_pad_fresh_use(&rest, &drift), "stick pushed: use");
+        CHECK(!ps4_pad_fresh_use(&drift, &drift), "stick stays off centre: no new use");
+        CHECK(!ps4_pad_fresh_use(&held, &rest), "released: no use");
+    }
     // three controllers
     last[0] = 4; last[1] = 12; last[2] = 8;
     CHECK(ps4_pad_select(last, 3, 0) == 1, "three");

@@ -76,12 +76,16 @@ void ps4_pad_map(ps4_pad_kind kind, ps4_pad_layout layout, const ps4_pad_gc_inpu
         float v = t[i] < 0 ? 0 : t[i] > 1 ? 1 : t[i];
         if (kind != PS4_PAD_KIND_GENERIC) v = pressed[i] || v > PS4_PAD_TRIGGER_THRESHOLD ? 1.0f : 0.0f; // digital ZL/ZR
         else if (pressed[i] && v <= PS4_PAD_TRIGGER_THRESHOLD) v = 1.0f;
+        if (v <= PS4_PAD_TRIGGER_THRESHOLD) v = 0; // a trigger at rest reads 0, as without this mapping
         tb[i] = (uint8_t)lroundf(v * 255.0f);
-        if (v > PS4_PAD_TRIGGER_THRESHOLD) b |= i ? PS4_PADMAP_R2 : PS4_PADMAP_L2;
+        if (v > 0) b |= i ? PS4_PADMAP_R2 : PS4_PADMAP_L2;
     }
     out->l2 = tb[0];
     out->r2 = tb[1];
     out->buttons = b;
+    // Only Nintendo pads learn their sticks' range (theirs stop short of 1.0); on other pads a slow
+    // push must not read as a full one, so their range is the full 1.0.
+    if (kind == PS4_PAD_KIND_GENERIC) cal->max_radius[0] = cal->max_radius[1] = 1.0f;
     ps4_pad_stick(cal, 0, in->lx, in->ly, &out->lx, &out->ly);
     ps4_pad_stick(cal, 1, in->rx, in->ry, &out->rx, &out->ry);
 }
@@ -93,6 +97,12 @@ bool ps4_pad_mapped_active(const ps4_pad_mapped *m) {
     for (int i = 0; i < 4; i++)
         if (s[i] < 128 - 40 || s[i] > 128 + 40) return true;
     return false;
+}
+
+bool ps4_pad_fresh_use(const ps4_pad_mapped *prev, const ps4_pad_mapped *now) {
+    if (!ps4_pad_mapped_active(now)) return false;
+    if (!prev || !ps4_pad_mapped_active(prev)) return true;
+    return (now->buttons & ~prev->buttons) != 0;
 }
 
 int ps4_pad_select(const uint64_t *last_active, int n, int current) {

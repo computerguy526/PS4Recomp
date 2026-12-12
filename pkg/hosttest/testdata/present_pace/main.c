@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 // Host test of the presenter's pacing policies (ps4_present_queue.c, PS4_PRESENT_PACE) with a fake
-// clock; run by tools/present_pace_unit.sh. No window, no GPU.
+// clock; run by TestPresentPace (present_pace_test.go). No window, no GPU.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

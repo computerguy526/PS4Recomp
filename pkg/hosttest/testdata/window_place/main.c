@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 // Host test of the presenter window's placement helpers (pkg/runtime/modules/libSceVideoOut/ps4_window_place.h):
 // PS4_WINDOW_SCREEN (which display, which corner), PS4_WINDOW_PERCENT (size) and PS4_BACKGROUND_WINDOW (focus).
-// Pure arithmetic: no AppKit, no window. Build and run: tools/window_place_unit.sh.
+// Pure arithmetic: no AppKit, no window. Run by TestWindowPlace (window_place_test.go).
 #include <assert.h>
 #include <stdio.h>
 
@@ -37,7 +39,7 @@ int main(void) {
     assert(Parse("main:br", 1).corner == PS4_WCORNER_BR);
     assert(Parse("main:corner", 1).corner == PS4_WCORNER_BR);
     assert(Parse("main:center", 1).corner == PS4_WCORNER_CENTER);
-    assert(Parse("main:sideways", 1).corner == PS4_WCORNER_CENTER); // as on PS5: unknown place -> centred
+    assert(Parse("main:sideways", 1).corner == PS4_WCORNER_CENTER); // an unknown place -> centred
     s = Parse("2:tl", 1);
     assert(s.screen == PS4_WSCREEN_INDEX && s.index == 2 && s.corner == PS4_WCORNER_TL);
     Parse("left", -1);
@@ -67,17 +69,20 @@ int main(void) {
     for (int i = 0; i < (int)(sizeof(percents) / sizeof(percents[0])); i++)
         for (int c = PS4_WCORNER_CENTER; c <= PS4_WCORNER_BR; c++) {
             const Ps4WindowSpec sp = {.screen = PS4_WSCREEN_BUILTIN, .corner = c};
-            CheckInside(ps4_window_place(&sp, lid, 1920, 1080, percents[i]), lid, 1920, 1080);
+            CheckInside(ps4_window_place(&sp, lid, 1920, 1080, percents[i], 28), lid, 1920, 1080);
         }
-    Ps4WindowRect r = ps4_window_place(&(Ps4WindowSpec){.corner = PS4_WCORNER_CENTER}, lid, 1920, 1080, 50);
+    Ps4WindowRect r = ps4_window_place(&(Ps4WindowSpec){.corner = PS4_WCORNER_CENTER}, lid, 1920, 1080, 50, 28);
     assert(r.w == 756 && r.h == 425); // 50% of 1512 wide, the picture's aspect
     assert(r.x == -1512 + 378 && r.y == (949 - 28 - 425) / 2);
-    r = ps4_window_place(&(Ps4WindowSpec){.corner = PS4_WCORNER_TL}, lid, 1920, 1080, 50);
+    r = ps4_window_place(&(Ps4WindowSpec){.corner = PS4_WCORNER_TL}, lid, 1920, 1080, 50, 28);
     assert(r.x == -1512 && r.y + r.h + 28 == 949); // title bar against the top of the usable area
-    r = ps4_window_place(&(Ps4WindowSpec){.corner = PS4_WCORNER_BR}, lid, 1920, 1080, 50);
+    r = ps4_window_place(&(Ps4WindowSpec){.corner = PS4_WCORNER_BR}, lid, 1920, 1080, 50, 28);
     assert(r.x + r.w == 0 && r.y == 0);
-    r = ps4_window_place(&(Ps4WindowSpec){.corner = PS4_WCORNER_CENTER}, lid, 0, 0, 30);
+    r = ps4_window_place(&(Ps4WindowSpec){.corner = PS4_WCORNER_CENTER}, lid, 0, 0, 30, 28);
     CheckInside(r, lid, 1920, 1080); // no picture size yet: 16:9
+    // a taller title bar (another macOS version or style) is kept inside the usable area as well
+    r = ps4_window_place(&(Ps4WindowSpec){.corner = PS4_WCORNER_TL}, lid, 1920, 1080, 100, 52);
+    assert(r.y >= 0 && r.y + r.h + 52 == 949 && r.h <= 949 - 52);
     printf("[+] placement: inside the usable area with the title bar, the picture's aspect, each corner\n");
 
     // PS4_BACKGROUND_WINDOW

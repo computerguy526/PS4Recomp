@@ -374,6 +374,35 @@ void TestDelay() {
             const float want = i == 0 ? 0.5f : i == 480 ? 0.25f : i == 1200 ? 0.125f : 0.0f;
             CHECK(Near(x[i * 2], want) && Near(x[i * 2 + 1], want));
         }
+        // A voice that is stopped and set up again does not play the echoes of what it got before.
+        PlayConstant(g.voices[0], d.rack, 2, 1, 16384);
+        RenderMany(g, 1); // kGrain frames: the echoes at 480 and 1200 frames are still in the line
+        {
+            Params p;
+            Event(p, ORBIS_NGS2_VOICE_EVENT_KILL);
+            CHECK(p.Send(d.voice) == 0);
+            Params again;
+            OrbisNgs2CustomSubmixerVoiceSetupParam setup{};
+            setup.numInputChannels = setup.numOutputChannels = 2;
+            again.Add(ORBIS_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, setup);
+            Event(again, ORBIS_NGS2_VOICE_EVENT_PLAY);
+            CHECK(again.Send(d.voice) == 0);
+        }
+        x = RenderMany(g, 8);
+        for (float y : x) CHECK(y == 0.0f);
+        // Values that print long (a title's garbage) do not overrun the log line.
+        {
+            std::vector<OrbisNgs2CustomDelayTap> wide(ORBIS_NGS2_CUSTOM_DELAY_MAX_TAPS, {-1e30f, 10.0f});
+            SetDelay(d.voice, DelayParam(-1e30f, -1e30f, -1e30f, wide));
+        }
+        // A tap moved further out makes the line longer: the echo already on its way still comes.
+        CHECK(SetDelay(d.voice, DelayParam(1.0f, 1.0f, 0.0f, {two[0]})) == 0);
+        RenderMany(g, 8);
+        PlayConstant(g.voices[0], d.rack, 2, 1, 16384);
+        RenderMany(g, 1);
+        CHECK(SetDelay(d.voice, DelayParam(1.0f, 1.0f, 0.0f, {two[0], {0.5f, 60.0f}})) == 0); // 2880 frames
+        x = RenderMany(g, 2);
+        for (uint32_t i = 0; i < x.size() / 2; ++i) CHECK(Near(x[i * 2], i == 480 - kGrain ? 0.25f : 0.0f));
         // Wet only, at half the input level, through a feedback: echoes of echoes.
         OrbisNgs2CustomVoiceDelayParam q = DelayParam(0.0f, 1.0f, 0.5f, {{1.0f, 10.0f}});
         q.inputLevel = 0.5f;

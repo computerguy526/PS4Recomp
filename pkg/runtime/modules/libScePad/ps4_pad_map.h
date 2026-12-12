@@ -9,7 +9,7 @@
 //   ("B"), buttonX the top one ("X"), buttonY the left one ("Y") (SDL's MFi backend, zlib licence,
 //   src/joystick/apple/SDL_mfijoystick.m, swaps A/B and X/Y for them to get its positional
 //   gamepad). On an Xbox, DualShock 4 and DualSense pad buttonA is the bottom button.
-// - Layout "position" (default, PS4_PAD_LAYOUT=position, as the PS5 builds with SDL): the bottom
+// - Layout "position" (default, PS4_PAD_LAYOUT=position, as SDL maps such pads): the bottom
 //   button is Cross, right Circle, left Square, top Triangle, whatever the pad's labels say.
 //   Layout "label" (PS4_PAD_LAYOUT=label): buttonA = Cross, buttonB = Circle, buttonX = Square,
 //   buttonY = Triangle, by GameController's name, which puts a Nintendo pad's A on the PS4's Cross
@@ -101,6 +101,11 @@ void ps4_pad_stick(ps4_pad_cal *cal, int i, float x, float y_up, uint8_t *ox, ui
 // True when the read shows a person using the pad: a button down, a trigger pulled, a stick well
 // off centre.
 bool ps4_pad_mapped_active(const ps4_pad_mapped *m);
+
+// True when `now` is a new use of the pad compared with the read before it (`prev`, NULL for a
+// controller just connected): it became active, or a button went down. A button held or a stick
+// that stays off centre (drift) is not a new use, so it cannot keep taking the pad from another one.
+bool ps4_pad_fresh_use(const ps4_pad_mapped *prev, const ps4_pad_mapped *now);
 
 // Which of n connected controllers to read: the one used last. last_active[i] is a counter that
 // grows with every use (0 = never used); current is the index in use (-1 = none). A tie keeps

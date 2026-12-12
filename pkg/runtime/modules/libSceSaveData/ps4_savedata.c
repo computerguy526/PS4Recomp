@@ -1650,13 +1650,13 @@ void shim_sceSaveDataClearProgress(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
-// For a quit (ps4_quit.h): a save is mounted for writing, or a call is writing one.
+// For a quit (ps4_quit.h): a save data call is under way right now. A save that is only mounted
+// does not count (a title may keep it mounted all the time); its files tell whether they are
+// being written (ps4_savedata_write_age).
 bool ps4_savedata_writing(void) {
     if (pthread_mutex_trylock(&g_savedata_mutex) != 0) return true;
-    bool writing = false;
-    for (int i = 0; i < SD_MAX_MOUNTS && !writing; i++) writing = g_sd_mounts[i].active && !g_sd_mounts[i].read_only;
     pthread_mutex_unlock(&g_savedata_mutex);
-    return writing;
+    return false;
 }
 
 double ps4_savedata_write_age(void) {

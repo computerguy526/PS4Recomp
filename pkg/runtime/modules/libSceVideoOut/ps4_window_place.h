@@ -1,8 +1,10 @@
-// Where the PS4 presenter's window goes and whether it takes focus, from the environment. The pure part, no AppKit
-// (ps4_metal_screen.m gathers the screens and applies the result; host test tests/videoout/window_place_unit.c).
+// SPDX-License-Identifier: GPL-2.0-or-later
 //
-// PS4_WINDOW_SCREEN=<builtin|main|index>[:tl|:tr|:bl|:br|:corner|:center], as for PS5 titles (AnyPS5
-// DisplayWindow.cpp windowPlacement): which display and which corner of its usable area; a bare display name
+// Where the PS4 presenter's window goes and whether it takes focus, from the environment. The pure part, no AppKit
+// (ps4_metal_screen.m gathers the screens and applies the result; host test pkg/hosttest/testdata/window_place).
+//
+// PS4_WINDOW_SCREEN=<builtin|main|index>[:tl|:tr|:bl|:br|:corner|:center]: which display and which corner of its
+// usable area; a bare display name
 // centres the window; builtin is the laptop panel, falling back to the main display. Unset: the presenter's own
 // place (100,100 on the main display), as before.
 // PS4_WINDOW_PERCENT=1..100 (default 30): with PS4_WINDOW_SCREEN, the picture takes the largest size of its own
@@ -56,7 +58,7 @@ static inline int ps4_window_spec_parse(const char *spec, Ps4WindowSpec *out) {
         else if (!strcmp(w, "tr")) out->corner = PS4_WCORNER_TR;
         else if (!strcmp(w, "bl")) out->corner = PS4_WCORNER_BL;
         else if (!strcmp(w, "br") || !strcmp(w, "corner")) out->corner = PS4_WCORNER_BR;
-        // anything else (center, ...): centred, as on PS5
+        // anything else (center, ...): centred
     }
     return 1;
 }
@@ -79,10 +81,10 @@ static inline int ps4_window_percent(const char *env) {
 }
 
 // The content rectangle for a src_w x src_h picture in the display's usable area `vis`. The title bar above the
-// content stays inside `vis` too.
+// content (title_bar points high, from the window's style) stays inside `vis` too.
 static inline Ps4WindowRect ps4_window_place(const Ps4WindowSpec *s, Ps4WindowRect vis, int src_w, int src_h,
-                                             int percent) {
-    const double title_bar = 28;
+                                             int percent, double title_bar) {
+    if (title_bar < 0) title_bar = 0;
     double bw = floor(vis.w * percent / 100), bh = floor(vis.h * percent / 100);
     if (bw < 320) bw = 320;
     if (bh < 180) bh = 180;

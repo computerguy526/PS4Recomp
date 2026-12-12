@@ -1902,7 +1902,9 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
 int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                           uint32_t tiling_mode, uint32_t pixel_format, void (*on_reached)(void *),
                           void (*on_done)(void *), void *arg) {
-    const uint64_t pace_word = ps4_metal_screen_pace_word(ctx ? ctx->mem_base : nullptr); // as the title flips
+    const GuestContext *mem_ctx = ctx && ctx->process_ctx ? ctx->process_ctx : ctx;
+    const uint64_t pace_word = // as the title flips
+        ps4_metal_screen_pace_word(mem_ctx ? mem_ctx->mem_base : nullptr, mem_ctx ? mem_ctx->mem_size : 0);
     std::scoped_lock lock(g_state.mutex);
     std::function<void()> fn;
     if (on_done) fn = [on_done, arg]() { on_done(arg); };

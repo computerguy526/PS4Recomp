@@ -82,7 +82,11 @@ static void files(void) {
   put("TITLE/older", 300);
   CHECK(fabs(age() - 5) < 2);
   put("TITLE/future", -60);
-  CHECK(age() < 0);
+  CHECK(fabs(age() - 5) < 2); // a file from the future does not hide the newest real one
+  put("TITLE/user/save/now", -1);
+  CHECK(age() >= 0 && age() < 0.5); // a second ahead (a slewed clock): just written
+  put("TITLE/user/save/now", 0);
+  CHECK(age() < 2);
 }
 
 static void *unmount_soon(void *arg) {

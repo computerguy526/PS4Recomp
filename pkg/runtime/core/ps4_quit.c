@@ -19,7 +19,7 @@ bool ps4_quit_may_end(double waited, bool writing, double age) {
   return !(age >= 0.0 && age < PS4_QUIT_SAVE_QUIET_S);
 }
 
-static void newest_file(const char *dir, int depth, struct timespec *newest, bool *any) {
+static void newest_file(const char *dir, int depth, const struct timespec *now, struct timespec *newest, bool *any) {
   DIR *d = opendir(dir);
   if (!d) return;
   struct dirent *e;
@@ -30,9 +30,11 @@ static void newest_file(const char *dir, int depth, struct timespec *newest, boo
     struct stat st;
     if (n <= 0 || (size_t)n >= sizeof(path) || lstat(path, &st) != 0) continue;
     if (S_ISDIR(st.st_mode)) {
-      if (depth > 0) newest_file(path, depth - 1, newest, any);
+      if (depth > 0) newest_file(path, depth - 1, now, newest, any);
     } else if (S_ISREG(st.st_mode)) {
       const struct timespec t = st.st_mtimespec;
+      // a file from the future (copied with its time, a clock set back) would hide a fresh one
+      if (t.tv_sec > now->tv_sec + 2) continue;
       if (!*any || t.tv_sec > newest->tv_sec || (t.tv_sec == newest->tv_sec && t.tv_nsec > newest->tv_nsec)) *newest = t;
       *any = true;
     }
@@ -44,10 +46,11 @@ double ps4_quit_newest_file_age(const char *dir) {
   struct timespec newest = {0, 0}, now;
   bool any = false;
   if (!dir || !*dir) return -1.0;
-  newest_file(dir, 6, &newest, &any);
-  if (!any) return -1.0;
   clock_gettime(CLOCK_REALTIME, &now);
-  return (double)(now.tv_sec - newest.tv_sec) + (double)(now.tv_nsec - newest.tv_nsec) / 1e9;
+  newest_file(dir, 6, &now, &newest, &any);
+  if (!any) return -1.0;
+  const double age = (double)(now.tv_sec - newest.tv_sec) + (double)(now.tv_nsec - newest.tv_nsec) / 1e9;
+  return age < 0.0 ? 0.0 : age; // up to 2 s ahead: just written (a clock that was slewed)
 }
 
 static double mono_s(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
@@ -69,6 +72,8 @@ double ps4_quit_wait_for_saves(const ps4_quit_saves *saves) {
 }
 
 static void (*g_term_quit)(int code);
+
+static void term_noop(int sig) { (void)sig; }
 
 static void *term_thread(void *arg) {
   (void)arg;
@@ -93,12 +98,22 @@ static void term_event(void *source) {
 }
 
 void ps4_quit_on_term(void (*quit)(int code)) {
+  static bool installed;
+  if (installed) return; // one source: a second one would see the first SIGTERM as the second
+  installed = true;
   g_term_quit = quit;
   dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0,
                                                dispatch_queue_create("ps4-quit", DISPATCH_QUEUE_SERIAL));
   if (!s) return; // then SIGTERM ends the process as before
-  signal(SIGTERM, SIG_IGN); // the source sees it all the same
   dispatch_set_context(s, s);
   dispatch_source_set_event_handler_f(s, term_event);
   dispatch_resume(s);
+  // The source sees the signal all the same. A handler that does nothing, not SIG_IGN: a handler is
+  // reset to the default in a program this process starts, an ignored signal would stay ignored there.
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = term_noop;
+  sa.sa_flags = SA_RESTART; // a guest thread in a system call (writing its save) is not interrupted
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGTERM, &sa, NULL);
 }

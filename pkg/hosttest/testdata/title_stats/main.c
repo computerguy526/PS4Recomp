@@ -1,4 +1,6 @@
-// Host test of ps4_title_stats.h (run by tools/title_stats_unit.sh).
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Host test of ps4_title_stats.h, run by TestTitleStats (window_place_test.go). Pure arithmetic: no window, no GPU.
 #include <stdio.h>
 #include <string.h>
 #include "ps4_title_stats.h"

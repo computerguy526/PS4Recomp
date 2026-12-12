@@ -31,8 +31,10 @@ A submixer's user effect (parameter `0x20000004`) is guest code that runs on the
 render. `PS4_NGS2_USERFX=1` enables it, and makes a submixer's second input its side chain instead
 of part of its mix. The handler receives 16 channel pointers: 8 of the bus and 8 of the side chain.
 Unlike FX2 callbacks it runs with the NGS2 lock held, so that other threads' voice controls wait
-rather than fail; a handler that calls NGS2 back gets an error. Output that is not finite is
-dropped. The perf line counts the calls and their cost.
+rather than fail; a handler that calls NGS2 back gets an error. A handler that waits for a lock of
+the title's own, held by a thread that waits for the NGS2 lock, stops both threads: this is why the
+switch is off by default. Output that is not finite is dropped. The perf line counts the calls and
+their cost.
 
 To hear a change without playing it, capture two runs with `PS4_AUDIO_NULL=1` and
 `PS4_AUDIO_DUMP=<file.wav>`.

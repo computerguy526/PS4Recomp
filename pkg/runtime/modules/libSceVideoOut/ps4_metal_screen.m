@@ -4,6 +4,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <ImageIO/ImageIO.h>
 #import <MetalFX/MetalFX.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <pthread.h>
 #include <strings.h>
@@ -33,26 +34,29 @@ void ps4_metal_screen_hide_for_quit(void);
 @implementation PS4ScreenDelegate
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
-    (void)sender;
-    ps4_host_quit(0);
-    return YES;
+    // The window is hidden, not closed: the game may still present a frame while it finishes a save.
+    ps4_host_quit_user(0);
+    [sender orderOut:nil];
+    return NO;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
-    ps4_host_quit(0);
+    ps4_host_quit_user(0);
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
     (void)sender;
-    ps4_host_quit(0);
+    ps4_host_quit_user(0);
     return YES;
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    ps4_host_quit(0);
-    return NSTerminateNow;
+    ps4_host_quit_user(0);
+    for (NSWindow *w in NSApp.windows) [w orderOut:nil];
+    // the quit thread ends the process once the save is written; AppKit must not exit before
+    return NSTerminateCancel;
 }
 
 - (void)openSettings:(id)sender {
@@ -76,12 +80,13 @@ static PS4ScreenDelegate *g_screenDelegate = nil;
 static NSWindow *g_window = nil;
 static NSString *g_window_title = nil; // without the fps text; main thread
 static NSRect g_window_want;           // where PS4_WINDOW_SCREEN puts the window (frame rectangle); main thread
-static bool g_window_placed = false;   // g_window_want is set
+static NSScreen *g_window_want_screen = nil; // the display of g_window_want; nil: PS4_WINDOW_SCREEN unset
 
-// macOS can open the window of an app that is not active on another display than asked, so the place is
-// checked again shortly after the start (not later: from then on the user may move the window).
+// macOS can open the window of an app that is not active on another display than asked, so the display is
+// checked again shortly after the start (not later: from then on the user may move the window). Only a window on
+// the wrong display is moved back; a move or resize on the asked display is left alone.
 static void window_place_check(void) {
-    if (!g_window || !g_window_placed || NSEqualRects(g_window.frame, g_window_want)) return;
+    if (!g_window || !g_window_want_screen || g_window.screen == g_window_want_screen) return;
     const NSRect f = g_window.frame;
     fprintf(stderr, "[metal-screen] window was at %.0f,%.0f (%.0fx%.0f): moved back to %.0f,%.0f\n", f.origin.x, f.origin.y,
             f.size.width, f.size.height, g_window_want.origin.x, g_window_want.origin.y);
@@ -270,8 +275,12 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         g_commandQueue = [g_device newCommandQueue];
 
         NSRect frame = NSMakeRect(100, 100, g_width / 1.5, g_height / 1.5);
-        // PS4_WINDOW_SCREEN / PS4_WINDOW_PERCENT (ps4_window_place.h): the window's display and place, as for PS5
-        // titles. Screen rectangles are global coordinates with screens[0] the main display.
+        NSUInteger styleMask = NSWindowStyleMaskTitled |
+                               NSWindowStyleMaskClosable |
+                               NSWindowStyleMaskMiniaturizable |
+                               NSWindowStyleMaskResizable;
+        // PS4_WINDOW_SCREEN / PS4_WINDOW_PERCENT (ps4_window_place.h): the window's display and place. Screen
+        // rectangles are global coordinates with screens[0] the main display.
         Ps4WindowSpec spec;
         const char *screen_env = getenv("PS4_WINDOW_SCREEN");
         const int spec_ok = ps4_window_spec_parse(screen_env, &spec);
@@ -288,19 +297,16 @@ static int metal_screen_init_main(int width, int height, const char *title) {
             if (k >= 0) {
                 const NSRect vf = screens[k].visibleFrame;
                 const Ps4WindowRect vis = {vf.origin.x, vf.origin.y, vf.size.width, vf.size.height};
+                const NSRect probe = NSMakeRect(0, 0, 100, 100);
+                const double title_bar = [NSWindow frameRectForContentRect:probe styleMask:styleMask].size.height - probe.size.height;
                 const Ps4WindowRect r = ps4_window_place(&spec, vis, g_width, g_height,
-                                                         ps4_window_percent(getenv("PS4_WINDOW_PERCENT")));
+                                                         ps4_window_percent(getenv("PS4_WINDOW_PERCENT")), title_bar);
                 frame = NSMakeRect(r.x, r.y, r.w, r.h);
-                g_window_placed = true;
+                g_window_want_screen = screens[k];
                 fprintf(stderr, "[metal-screen] window on display %d of %d%s: %.0fx%.0f at %.0f,%.0f (PS4_WINDOW_SCREEN=%s)\n",
                         k, n, builtin[k] ? " (built-in)" : "", r.w, r.h, r.x, r.y, screen_env);
             }
         }
-        NSUInteger styleMask = NSWindowStyleMaskTitled |
-                               NSWindowStyleMaskClosable |
-                               NSWindowStyleMaskMiniaturizable |
-                               NSWindowStyleMaskResizable;
-
         g_window = [[NSWindow alloc] initWithContentRect:frame
                                                styleMask:styleMask
                                                  backing:NSBackingStoreBuffered
@@ -354,7 +360,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
             [g_window orderBack:nil];
         } else if (bg_mode == PS4_BG_VISIBLE) {
             // an automated run the user watches: the normal level, in front, without activating the
-            // app (the pad and keyboard ignore the user, as in every PS4_BACKGROUND_WINDOW run)
+            // app (the user's pad, keys and mouse do not drive it: automated_run)
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
             [g_window orderFrontRegardless];
         } else {
@@ -1270,16 +1276,32 @@ static const ps4_pace_spec *pace_spec(void) {
     return &g_pace.spec;
 }
 
-uint64_t ps4_metal_screen_pace_word(const uint8_t *guest_mem) {
+uint64_t ps4_metal_screen_pace_word(const uint8_t *guest_mem, uint64_t guest_size) {
     const ps4_pace_spec *spec = pace_spec();
     if (spec->kind != PS4_PACE_TICKS || !guest_mem) return PS4_PACE_NO_WORD;
-    return __atomic_load_n((const uint32_t *)(const void *)(guest_mem + spec->addr), __ATOMIC_ACQUIRE);
+    // The address comes from the user: a copy that fails, rather than faults, where nothing is mapped.
+    uint32_t word = 0;
+    vm_size_t got = 0;
+    if (guest_size < sizeof(word) || spec->addr > guest_size - sizeof(word) ||
+        vm_read_overwrite(mach_task_self(), (vm_address_t)(guest_mem + spec->addr), sizeof(word), (vm_address_t)&word,
+                          &got) != KERN_SUCCESS || got != sizeof(word)) {
+        static atomic_bool warned;
+        if (!atomic_exchange(&warned, true))
+            fprintf(stderr, "[metal-screen] PS4_PRESENT_PACE=ticks: 0x%llx cannot be read; frames are paced by vblank\n",
+                    (unsigned long long)spec->addr);
+        return PS4_PACE_NO_WORD;
+    }
+    return word;
 }
 
 void ps4_metal_screen_next_frame(uint64_t seq, uint64_t pace_word) {
     const ps4_pace_spec *spec = pace_spec();
     g_pace.next = (FrameStamp){.seq = seq, .render_ns = ps4_vblank_now_ns()};
-    if (pace_word == PS4_PACE_NO_WORD) return;
+    if (pace_word == PS4_PACE_NO_WORD) {
+        // a flip without a count: the next ones count afresh (steps 0 until the history is there)
+        memset(&g_pace.counter, 0, sizeof(g_pace.counter));
+        return;
+    }
     g_pace.next.word = (uint32_t)pace_word;
     g_pace.next.steps = ps4_step_counter_next(&g_pace.counter, (uint32_t)pace_word, spec->lag);
 }
@@ -1291,15 +1313,21 @@ static double pace_frame(const FrameStamp *st, id<MTLSharedEvent> ev, uint64_t r
     const ps4_pace_spec *spec = pace_spec();
     const ps4_pace_kind kind = spec->kind;
     double min_duration = 0;
-    if (kind == PS4_PACE_TICKS && st->steps && g_pr.mode == PS4_PRESENT_VSYNC) {
+    // only flips the title wants on a vblank: an immediate flip (HSYNC) is never held
+    if (kind == PS4_PACE_TICKS && st->steps && g_pr.mode == PS4_PRESENT_VSYNC &&
+        atomic_load(&g_guest_flip_mode) == PS4_FLIP_MODE_VSYNC) {
         // when it is really ready: a frame still on the GPU when it is due would miss its refresh
         // (the timeout: a GPU that hangs must not stop the presenter)
-        [ev waitUntilSignaledValue:ready timeoutMS:100];
+        const BOOL in_time = [ev waitUntilSignaledValue:ready timeoutMS:100];
         const uint64_t done = ps4_vblank_now_ns();
         const ps4_step_pacer before = g_pr.step_pacer;
         uint64_t due = ps4_step_pacer_plan(&g_pr.step_pacer, st->steps, done);
         due = ps4_step_pacer_cap(&g_pr.step_pacer, &before, due, atomic_load(&g_guest_flip_rate),
                                  atomic_load(&g_guest_flip_mode));
+        if (!in_time) { // a GPU that is that late: shown as soon as it is there, not held as well
+            due = done;
+            g_pr.step_pacer.last_ns = due;
+        }
         if (due > done) ps4_vblank_wait_until_ns(due);
         // a frame without a step count goes on from here
         g_pr.pacer.last_ns = due;
@@ -1386,16 +1414,22 @@ static void present_slot(int s, id<CAMetalDrawable> drawable) {
     presented_one();
 }
 
-// Frame rate and frame time in the window title, about twice a second (PS4_TITLE_FPS=0: off).
+// Frame rate and frame time in the window title, about twice a second (PS4_TITLE_FPS=1; off by default).
 static void title_stats_frame(void) {
-    static ps4_title_stats stats; // presenter thread only
-    static int on = -1;
-    if (on < 0) {
+    static ps4_title_stats stats; // under lock: frames are presented from more than one thread
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static dispatch_once_t once;
+    static bool on;
+    dispatch_once(&once, ^{
         const char *e = getenv("PS4_TITLE_FPS");
-        on = !(e && strcmp(e, "0") == 0);
-    }
+        on = e && *e && strcmp(e, "0") != 0;
+    });
+    if (!on) return;
     char text[96];
-    if (!on || !ps4_title_stats_present(&stats, CACurrentMediaTime(), text, sizeof(text))) return;
+    pthread_mutex_lock(&lock);
+    const bool ready = ps4_title_stats_present(&stats, CACurrentMediaTime(), text, sizeof(text));
+    pthread_mutex_unlock(&lock);
+    if (!ready) return;
     NSString *suffix = @(text);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_window && g_window_title) [g_window setTitle:[NSString stringWithFormat:@"%@  -  %@", suffix, g_window_title]]; // the numbers first: a small window cuts the end
@@ -2040,16 +2074,18 @@ static void metal_screen_forward_mouse_event(NSEvent *event) {
     }
 }
 
-// PS4_BACKGROUND_WINDOW is set: an automated run, whose input comes from its scripts only (ps4_pad.m).
+// PS4_BACKGROUND_WINDOW=visible: an automated run the user watches in front. Its input comes from its scripts
+// only (ps4_pad.m), so the user's keys and mouse, which can reach this window, are not forwarded to the title.
 static bool automated_run(void) {
     static int on = -1;
-    if (on < 0) on = ps4_background_mode(getenv("PS4_BACKGROUND_WINDOW")) != PS4_BG_NONE;
+    if (on < 0) on = ps4_background_mode(getenv("PS4_BACKGROUND_WINDOW")) == PS4_BG_VISIBLE;
     return on != 0;
 }
 
 static void metal_screen_pump_events_main(void) {
     @autoreleasepool {
-        if (!g_window.attachedSheet && ps4_mouse_take_capture_request() && !g_pointer_captured) {
+        // a watched automated run never takes the user's pointer (its request is used up all the same)
+        if (!g_window.attachedSheet && ps4_mouse_take_capture_request() && !g_pointer_captured && !automated_run()) {
             g_pointer_captured = g_window != nil;
             metal_screen_capture_pointer();
         }
@@ -2069,7 +2105,9 @@ static void metal_screen_pump_events_main(void) {
             if (event.type == NSEventTypeKeyDown) {
                 // Cmd+Q quits; Escape is the pad's Options button (pause menu).
                 if ((event.modifierFlags & NSEventModifierFlagCommand) && event.keyCode == 12) {
-                    ps4_host_quit(0);
+                    ps4_host_quit_user(0);
+                    [g_window orderOut:nil];
+                    continue;
                 }
                 if ((event.modifierFlags & NSEventModifierFlagCommand) &&
                     [event.charactersIgnoringModifiers isEqualToString:@","]) {
@@ -2109,7 +2147,7 @@ static void metal_screen_pump_events_main(void) {
                 ps4_pad_handle_flags(event.keyCode, event.modifierFlags);
                 extern void ps4_keyboard_handle_flags(NSUInteger modifierFlags);
                 ps4_keyboard_handle_flags(event.modifierFlags);
-            } else if (ps4_mouse_host_enabled() && !g_window.attachedSheet) {
+            } else if (ps4_mouse_host_enabled() && !g_window.attachedSheet && !automated_run()) {
                 metal_screen_forward_mouse_event(event);
             }
             [NSApp sendEvent:event];
@@ -2128,7 +2166,7 @@ static void metal_screen_pump_events_main(void) {
 
         // Failsafe: if window was closed or hidden and not minimized, exit cleanly
         if (g_inited && g_window && ![g_window isVisible] && ![g_window isMiniaturized]) {
-            ps4_host_quit(0);
+            ps4_host_quit_user(0);
         }
     }
 }
