@@ -321,20 +321,19 @@ game finishes its save and the caches are written.
 This is on by default. `scripts/play.sh` runs `bin/gnm-extract` (built by `scripts/build.sh`) once: it reads the shader files in
 your game folder (the game's own compressed archives, decoded by the game's own decompression code in the translated program; no
 decryption, and no game data is shipped or leaves your machine), then the game compiles what it found before it draws, behind a
-"PREPARING SHADERS ... ONE TIME ONLY" card in the window's corner. Measured on an M4 Pro: reading 2 min, compiling 11,061 shaders
-4.5 min, building about 16,000 pipelines 7 min. It does not find everything: a few shaders it did not predict still compile while you
-play, so short hitches are possible in the first session; every start after that is smoother.
+"PREPARING SHADERS ... ONE TIME ONLY" card in the window's corner. Measured on an M4 Pro: reading 2 min, then 30,520 shaders and
+pipelines (12,861 shaders, 17,659 pipelines), about 12 minutes; the card and the terminal count them down against that one total.
+It does not find everything: a few shaders and pipelines it could not predict still compile while you play (about 180 over the
+first 20 minutes, about 80 on the next start in a new area), so short hitches are possible; each one compiles only once.
 `PS4_NO_FIRST_RUN_EXTRACT=1 ./scripts/play.sh CUSA08034 build` skips it.
 
 What you see in the terminal during the first start:
 - `extract N M ...` lines while `gnm-extract` reads the game files (about 2 minutes).
 - One line `[gcn C] spirv_emit_context.cpp:...: Assertion Failed!` near the end of the reading: one program the translator
   cannot handle. It is skipped, and the reading goes on and ends normally.
-- Then the terminal stays quiet for about 11 minutes while the game compiles shaders and pipelines; the progress card in the
-  game window's corner shows how far it is. This is not a hang.
-- Lines such as `[gnm-prepare] pipeline ...: output of type uint4 is not compatible with a ... color attachment`: pipelines
-  predicted for a target format that does not fit the shader; that pipeline is not built ahead, and if the game ever needs
-  it, it compiles then.
+- `[gnm-prepare] before play: 30520 shaders and pipelines to make ready ...`, then about every 10 seconds
+  `[gnm-prepare] N of 30520 shaders and pipelines ready (P %)` for about 12 minutes; the progress card in the game window's
+  corner shows the same count. This is not a hang.
 - `[gnm-gate] ... verdict=FAIL` at the end of a session: our internal check for shader compiles during play, which is strict
   (any compile counts). It is not an error of the game.
 

@@ -48,11 +48,12 @@ that followed these steps from a fresh clone, as a new user would, measured:
 |---|---|---|
 | Read the shader programs | about 2 min | `scripts/play.sh` runs the shader reader (built by `scripts/build.sh`) once. It reads the shader programs in your game folder, translates them and writes a pack of Metal shader texts plus a list of pipeline states. |
 | Compile shader libraries | about 4.5 min | The game starts and compiles every text of the pack into its library store, behind a "PREPARING SHADERS ... ONE TIME ONLY" card in the window corner. |
-| Build pipelines | about 7 min | The game builds the listed pipeline states into its pipeline archive. |
+| Build pipelines | about 8 min | The game builds the listed pipeline states into its pipeline archive. |
 | In game | about 14 to 15 min after the start | |
 
-Counts from that run: 23,017 shader files read, 16,753 programs, 1 program the translator cannot handle, 12,760 Metal
-texts, 16,466 pipeline states, a pack of 397 MB. About 12,000 libraries (848 MB) were compiled.
+Counts on an M4 Pro (one cold first start): 23,017 shader files read, 16,753 programs, 1 program the translator cannot
+handle, 12,861 Metal texts and 17,659 pipeline states, so 30,520 items to make ready. About 12,200 libraries were stored
+(the rest compiled to a library another text had already made) and about 16,600 pipelines were built.
 
 The shader reader decodes the game's own compressed archives with the decompression code that is already in the
 translated program. It works only on the plain files of your own dump, and nothing it reads leaves your machine.
@@ -65,11 +66,10 @@ the first time it is needed, which gives many hitches.
 - Progress lines while the shader programs are read (about 2 minutes).
 - One line `[gcn C] spirv_emit_context.cpp:...: Assertion Failed!` near the end of the reading. This is the one program
   the translator cannot handle. It is skipped, and the reading ends normally.
-- Then about 11 minutes with no new terminal output. The progress card in the game window shows how far the compile is.
-  This is not a hang.
-- About 85 lines like `[gnm-prepare] pipeline ...: output of type uint4 is not compatible with a ... color attachment`.
-  These are predicted pipelines whose colour format does not fit the pixel shader. Metal refuses them; the game builds
-  the right one when it needs it. A later update removes them from the list (see the [shader page](metal-shader-pipeline.md)).
+- One line with the total, printed before any compile starts: `[gnm-prepare] before play: 30520 shaders and pipelines
+  to make ready ...` (12,861 shaders and 17,659 pipelines on an M4 Pro, measured). The total does not grow during the start.
+- Then about every 10 seconds `[gnm-prepare] N of 30520 shaders and pipelines ready (P %)`, for about 12 minutes. The
+  progress card in the game window shows the same count. This is not a hang.
 - `[gnm-gate] ... verdict=FAIL` at the end of a session. This is a strict internal check: any shader compile during play
   counts as a fail. It is not an error of the game.
 

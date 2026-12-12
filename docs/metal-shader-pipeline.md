@@ -70,8 +70,8 @@ or float image, depth-compare sampling, image write swizzle, buffer element form
 
 A fix that reads the stride from the V# at run time (one text serves every stride) raised compute recall from 79 % to
 92 % and all kinds from 90 % to 94 % (offline, 2,131 texts the game used in three laptop sessions). It also cut live
-compiles in laptop runs from 246 to 184 (cold), 107 to 82 and 155 to 52 (two warm test paths through the game). That change is not in this
-version yet; it comes in a later update.
+compiles in laptop runs from 246 to 184 (cold), 107 to 82 and 155 to 52 (two warm test paths through the game). It is in this
+version; with it, a cold first start measured 181 live compiles over 20 minutes (one run, M4 Pro).
 
 A second bug of the same kind: the reader translated without the title profile's translation switches, so every
 kernel those switches change missed. The fix is one header that both the renderer and the reader use for those
@@ -121,8 +121,8 @@ timing of the adaptive count against the old fixed count yet.
 | Triangle-expansion shader pairs (driver-made) were never stored | Compiled again in every session. | Stored like any other library. |
 | Driver-made expansion texts rebuilt on the command thread | About 1.2 ms per pair; half of a scene-load freeze. | `PS4_GNM_EXPANSIONS=1` keeps them. One scene-load frame went from 597 to 260 ms (laptop, n=1). |
 | Quit lost new libraries | 127 compiled, 45 written: one low-priority writer at about 690 ms per entry. | Fixed in the store's save path. |
-| Predicted pipelines with a colour format the pixel shader cannot write | Metal refuses about 85 to 88 at every start. | Later update: state choice filtered by the pixel shader's outputs. |
-| A pack made by an older reader or profile | Kept for ever, so updates never improve it. | Later update: a stamp of reader, profile and rules beside the pack. |
+| Predicted pipelines with a colour format the pixel shader cannot write | Metal refused about 85 to 88 at every start. | Fixed: the state choice follows the pixel shader's outputs; 0 refused of this kind (one cold start, M4 Pro). |
+| A pack made by an older reader or profile | Kept for ever, so updates never improve it. | Fixed: a stamp of reader, profile and rules beside the pack; the pack is made again once when one changes. |
 
 ## 7. What still compiles live, and why
 
@@ -134,7 +134,7 @@ Classified from 136 render pipelines that play built and the list lacked (laptop
 | Pixel text missing from the pack | 28 (+7 with the vertex text missing too) | Partly. |
 | States the rules know but past the two kept per output signature | 20 | Yes, at about 30 ms per extra pipeline, and a list about 5 times larger. |
 | Vertex text missing | 14 | Partly (vertex format choices). |
-| Integer G-buffer targets paired with float formats | 3 | Yes (fixed in a later update). |
+| Integer G-buffer targets paired with float formats | 3 | Yes (fixed in this version). |
 
 57 of the 63 differ only in the colour part, for example a third 8-bit target with write mask 0 added to a two-target
 pass. Making write-masked targets' blend canonical merges only 11 of 136 (tried offline, not kept).
