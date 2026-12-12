@@ -163,6 +163,40 @@ static void TestPlainVertex() {
     Check(PlainVertexWanted(false, false, "1"), "any other value: all");
 }
 
+static void TestPixelOutputs() {
+    const std::string gbuffer = "struct main0_in\n{\n    float4 m0 [[user(locn0)]];\n};\n\nstruct main0_out\n{\n"
+                                "    float4 frag_color0 [[color(0)]];\n    float4 frag_color1 [[color(1)]];\n"
+                                "    uint4 frag_color2 [[color(2)]];\n    float gl_FragDepth [[depth(any)]];\n};\n"
+                                "fragment main0_out main0(main0_in in [[stage_in]])\n{\n    main0_out out = {};\n    return out;\n}\n";
+    Check(PixelOutputs(gbuffer) == "0f1f2ud", "colour outputs, their types, depth");
+    Check(PixelOutputs("struct main0_out\n{\n    half4 c [[color(3)]];\n    uint s [[stencil]];\n};\n") == "3hs", "a stencil output");
+    Check(PixelOutputs("fragment void main0()\n{\n}\n").empty(), "no outputs");
+    Check(PixelOutputs("struct main0_out\n{\n    float4 c [[color(0)]];\n};\nstruct other\n{\n    float4 x [[color(1)]];\n};\n") == "0f",
+          "only the output struct counts");
+}
+
+static void TestLoosePartners() {
+    const std::vector<Loose> loose = {{"eng:light", 1, "0f"}, {"eng:light", 2, "0f1f"}, {"eng:blur", 3, "0f"}, {"eng:fur", 4, "0f"}};
+    const std::set<std::string> vertex = {"eng:light", "eng:fur", "eng:fullscreen"};
+    const auto texts = [](const std::vector<const Loose*>& v) {
+        std::vector<uint64_t> t;
+        for (const Loose* p : v) t.push_back(p->text);
+        return t;
+    };
+    Check(texts(LoosePartners("eng:light", vertex, loose)) == std::vector<uint64_t>{1, 2}, "the pixel texts of its own class");
+    Check(texts(LoosePartners("eng:fullscreen", vertex, loose)) == std::vector<uint64_t>{3},
+          "a class without pixel texts: those of classes without vertex programs");
+    Check(LoosePartners("eng:none", vertex, {}).empty(), "none");
+    const std::vector<Loose> particles = {{"eng:spark", 5, "0f", 0x58, 0}, {"eng:spark", 6, "0f", 0, 0}};
+    Check(texts(LoosePartners("eng:spark", {"eng:spark"}, particles)) == std::vector<uint64_t>{5, 6}, "plain and per-vertex ones alike");
+    Check(RectListWanted("eng:fullscreen", loose) && !RectListWanted("eng:light", loose), "RectList texts for a shared vertex program only");
+}
+
+static void TestSignatureStateCount() {
+    Check(SignatureStateCount(nullptr) == 2 && SignatureStateCount("") == 2 && SignatureStateCount("x") == 2, "default 2");
+    Check(SignatureStateCount("0") == 0 && SignatureStateCount("4") == 4 && SignatureStateCount("99") == 8, "a number, at most 8");
+}
+
 static void TestStrides() {
     const uint32_t code[] = {
         0x18u << 27 | 1u << 22 | 2u << 15 | 0u << 9 | 1u << 8 | 4u,     // s_load_dwordx2 s[2:3], s[0:1], 0x10
@@ -201,12 +235,15 @@ static void TestRules(const std::string& dir) {
     snprintf(line, sizeof(line), "R\t%s\ts8f12.7.4567:3 s4f10.0.4567:2\n", key("B|mat:x:y|u0>10|f")), s += line;
     snprintf(line, sizeof(line), "R\t%s\tt11:1\n", key("I|hw0|u0>18|")), s += line;
     snprintf(line, sizeof(line), "R\t%s\tt9:9\nnonsense\n", key("I|")), s += line;
+    snprintf(line, sizeof(line), "S\t%s\t0a0b 0c 0d\n", key("0f1f")), s += line;
     Save(dir + "/r.tsv", Bytes(s.begin(), s.end()));
     Rules r;
     Check(r.Load(dir + "/r.tsv") && !Rules().Load(dir + "/none"), "rules load");
     const auto t = r.Types('B', "mat:x:y", 1, "u0>10", "f");
     Check(t.size() == 2 && t[0] == "s8f12.7.4567" && t[1] == "s4f10.0.4567", "the kind's own rule");
     Check(r.Types('I', "other", 0, "u0>18", "") == std::vector<std::string>{"t11"}, "the stage's rule");
+    Check(StatesFor(r, "0f1f", 2) == std::vector<std::string>{"\x0a\x0b", "\x0c"}, "the first states of an output signature");
+    Check(StatesFor(r, "0f1f", 9).size() == 3 && StatesFor(r, "0f", 4).empty(), "all of them; an unknown signature");
     Check(r.Types('I', "other", 0, "elsewhere", "") == std::vector<std::string>{"t9"}, "the general rule");
     Check(r.Types('I', "other", 0, "elsewhere", "W").empty(), "none");
     const AmdGpu::Buffer b = MakeBuffer("s8m2f12.7.4501", 0);
@@ -300,6 +337,9 @@ int main(int argc, char** argv) {
     TestPsarc(dir);
     TestPrograms();
     TestPlainVertex();
+    TestPixelOutputs();
+    TestLoosePartners();
+    TestSignatureStateCount();
     TestStrides();
     TestMemory();
     TestRules(dir);
