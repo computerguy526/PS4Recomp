@@ -93,4 +93,9 @@ func TestGnmExtract(t *testing.T) {
 	if err := exec.Command(tool, t.TempDir(), plain).Run(); err == nil || err.(*exec.ExitError).ExitCode() != 3 {
 		t.Fatalf("no shader files: %v", err)
 	}
+	// ... and leaves the pack and list an earlier run made in that folder as they were, with no .tmp files
+	run(nil, test, "check", plain, "1")
+	if left, _ := filepath.Glob(filepath.Join(plain, "*.tmp")); len(left) != 0 {
+		t.Fatalf("temporary files left: %v", left)
+	}
 }

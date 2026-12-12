@@ -576,7 +576,12 @@ int main(int argc, char** argv) {
     const bool ok = fclose(pf) == 0 && fclose(rf) == 0;
     printf("gnm-extract: %s: %zu shader files (%zu compressed ones not readable, %zu damaged), %zu programs, %zu not translated; "
            "%zu texts, %zu pipelines\n", title.c_str(), x.files.size(), refused, damaged, x.programs, x.untranslated, x.texts, x.pipelines);
-    if (!ok || rename((pack + ".tmp").c_str(), pack.c_str()) != 0 || rename((rec + ".tmp").c_str(), rec.c_str()) != 0)
+    if (!ok || !x.texts) { // nothing made: a pack and list of an earlier run stay as they are
+        remove((pack + ".tmp").c_str());
+        remove((rec + ".tmp").c_str());
+        return ok ? 3 : (perror(pack.c_str()), 1);
+    }
+    if (rename((pack + ".tmp").c_str(), pack.c_str()) != 0 || rename((rec + ".tmp").c_str(), rec.c_str()) != 0)
         return perror(pack.c_str()), 1;
-    return x.texts ? 0 : 3;
+    return 0;
 }
