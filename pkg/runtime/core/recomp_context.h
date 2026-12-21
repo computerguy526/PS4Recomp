@@ -97,6 +97,11 @@ typedef struct GuestContext {
   // Guest virtual memory extent manager
   struct GuestVMExtent *vm_extents;
   pthread_mutex_t vm_mutex;
+  // Address-sorted index of vm_extents (recomp_vm_index.h), guarded by vm_mutex; built on first lookup:
+  // vm_index_n blocks of up to RECOMP_VM_IDX_BLOCK extent pointers each (vm_index_cap = room in vm_index).
+  struct RecompVmIdxBlock **vm_index;
+  size_t vm_index_n, vm_index_cap;
+  bool vm_index_valid;
 
   // Threading and TLS
   uint64_t thread_id;
@@ -126,6 +131,11 @@ typedef struct GuestContext {
   // Lives here rather than in a C thread-local because the hot path must not call into the C
   // library to reach it.
   uint32_t spin_pause_streak;
+  // PS4_SPIN_GRACE_US (recomp_spin_pause_impl): low 32 bits of the counter tick of this thread's last
+  // PAUSE, and the tick its current spin began. Both sit in what was the struct's tail padding, so
+  // sizeof(GuestContext) stays 4096 (asserted below).
+  uint32_t spin_last_tick;
+  uint64_t spin_start_tick;
 } GuestContext;
 
 #define RECOMP_MAX_JMP_RECORDS 64
@@ -198,10 +208,12 @@ RECOMP_CTX_OFFSET(fpu_sw, 0x2e6);
 RECOMP_CTX_OFFSET(mxcsr, 0x2e8);
 RECOMP_CTX_OFFSET(mem_base, 0x330);
 #ifdef __cplusplus
+static_assert(sizeof(GuestContext) == 4096, "GuestContext size changed: guest code and runtime objects must all be rebuilt");
 static_assert(sizeof(xmm_reg_t) == 16 && sizeof(((GuestContext *)0)->fpu_stack[0]) == 8 &&
                   sizeof(((GuestContext *)0)->fpu_top) == 4,
               "element sizes the assembly assumes");
 #else
+_Static_assert(sizeof(GuestContext) == 4096, "GuestContext size changed: guest code and runtime objects must all be rebuilt");
 _Static_assert(sizeof(xmm_reg_t) == 16 && sizeof(((GuestContext *)0)->fpu_stack[0]) == 8 &&
                    sizeof(((GuestContext *)0)->fpu_top) == 4,
                "element sizes the assembly assumes");

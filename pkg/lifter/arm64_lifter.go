@@ -1748,6 +1748,9 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 	case x86asm.DPPS, x86asm.VDPPS:
 		return l.liftDpps(inst, nextPC, lines)
 
+	case x86asm.DPPD, x86asm.VDPPD:
+		return l.liftDppd(inst, nextPC, lines)
+
 	case x86asm.ADDPS, x86asm.VADDPS:
 		return l.liftAvx3Op(inst, nextPC, "fadd", false, lines)
 
@@ -1958,6 +1961,7 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 		return l.liftSSE4A(inst, lines)
 
 	case x86asm.MOVNTPS, x86asm.VMOVNTPS,
+		x86asm.MOVNTPD, x86asm.VMOVNTPD,
 		x86asm.MOVNTDQ, x86asm.VMOVNTDQ,
 		x86asm.MOVNTDQA, x86asm.VMOVNTDQA:
 		return l.liftMovnt(inst, nextPC, lines)

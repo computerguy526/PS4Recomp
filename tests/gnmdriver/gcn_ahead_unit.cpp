@@ -176,6 +176,20 @@ static void TestQos() {
     CHECK(ps4_guest_thread_qos("SceFiosIO", nullptr, "") == PS4_QOS_UNCHANGED);
     CHECK(ps4_guest_thread_qos("Game Render", "interactive", "interactive") == PS4_QOS_UNCHANGED);
     CHECK(ps4_guest_thread_qos("SceFio", nullptr, "interactive") == PS4_QOS_UNCHANGED);
+    // extra prefixes (PS4_GUEST_WORKER_NAMES / PS4_GUEST_LOADER_NAMES)
+    const char* w = "Job Thread,HavokWorkerThread";
+    CHECK(ps4_guest_thread_qos_named("Job Thread Hi 0", nullptr, nullptr, w, nullptr) == PS4_QOS_INITIATED);
+    CHECK(ps4_guest_thread_qos_named("HavokWorkerThread", "interactive", nullptr, w, nullptr) == PS4_QOS_INTERACTIVE);
+    CHECK(ps4_guest_thread_qos_named("Job Thread Lo 3", "default", nullptr, w, nullptr) == PS4_QOS_UNCHANGED);
+    CHECK(ps4_guest_thread_qos_named("Render Thread", nullptr, nullptr, w, nullptr) == PS4_QOS_UNCHANGED);
+    CHECK(ps4_guest_thread_qos_named("Job Threa", nullptr, nullptr, w, nullptr) == PS4_QOS_UNCHANGED);
+    CHECK(ps4_guest_thread_qos_named("Job Thread Hi 0", nullptr, nullptr, nullptr, nullptr) == PS4_QOS_UNCHANGED);
+    CHECK(ps4_guest_thread_qos_named("Job Thread Hi 0", nullptr, nullptr, "", nullptr) == PS4_QOS_UNCHANGED);
+    CHECK(ps4_guest_thread_qos_named("Job Thread Hi 0", nullptr, nullptr, ",,", nullptr) == PS4_QOS_UNCHANGED);
+    CHECK(ps4_guest_thread_qos_named("Archive Asset IO", nullptr, "utility", w, "Archive,Asset Load") == PS4_QOS_UTILITY);
+    CHECK(ps4_guest_thread_qos_named("Asset Load Thread", nullptr, "utility", w, "Archive,Asset Load") == PS4_QOS_UTILITY);
+    CHECK(ps4_guest_thread_qos_named("Archive Asset IO", nullptr, nullptr, w, "Archive") == PS4_QOS_UNCHANGED); // loader class unset
+    CHECK(ps4_guest_thread_qos_named("NdJobWorkerThread1", nullptr, nullptr, w, nullptr) == PS4_QOS_INITIATED); // built-in kept
 }
 
 int main() {

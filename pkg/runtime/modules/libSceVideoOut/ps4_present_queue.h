@@ -51,6 +51,13 @@ typedef struct ps4_display_info {
 // tolerance for 59.94 Hz panels): each frame is then shown for the same number of refreshes.
 bool ps4_display_paces_guest(ps4_display_info d, int guest_flip_rate);
 
+// PS4_FLIP_RATE_MIN=<0|1|2>: a floor on the guest's flip rate (sceVideoOutSetFlipRate: 0 = 60 Hz, 1 = 30 Hz,
+// 2 = 20 Hz) for a title that asks for 60 Hz but was made for less. Unset or not 0-2: 0 (no floor).
+int ps4_flip_rate_min_parse(const char *s);
+// The flip rate the presenter paces by: the slower of the guest's and the floor. Only the flips are
+// slower: the guest vblank timeline (ps4_vblank_clock.h) stays at 60 Hz, as on the console at flip rate 1.
+int ps4_flip_rate_effective(int guest_flip_rate, int min_rate);
+
 // Guest flip pacing of the presenter thread (one thread: no lock).
 typedef struct ps4_flip_pacer {
     uint64_t epoch_ns;  // the guest vblank timeline (ps4_vblank_clock.h)
@@ -58,7 +65,16 @@ typedef struct ps4_flip_pacer {
     bool has_last;
     bool late_now;      // PS4_PRESENT_PACE=late: a frame that missed its vblank is shown at once
     uint64_t last_ns;   // when the previous flip paced on the timeline was due
+    // PS4_PRESENT_EVEN (ps4_present_even_parse): on a display that does not pace the guest rate
+    // (adaptive, 72/144 Hz), also give Metal the least time each frame stays up (the guest interval
+    // less half a refresh), so a frame that reaches the display early is held to the cadence
+    // instead of showing after a short interval (the 25/42 ms pairs of a 30 fps title on 120 Hz).
+    // 1 = timeline wait + least time; 2 = least time only (no timeline wait: the display spaces).
+    int even;
 } ps4_flip_pacer;
+
+// PS4_PRESENT_EVEN=0|1|2 (NULL/"" = 0); -1 for anything else.
+int ps4_present_even_parse(const char *s);
 
 void ps4_flip_pacer_init(ps4_flip_pacer *p, uint64_t epoch_ns);
 

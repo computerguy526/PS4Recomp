@@ -14,6 +14,12 @@ ps4_pad_kind ps4_pad_kind_from_category(const char *c) {
     return PS4_PAD_KIND_GENERIC;
 }
 
+int ps4_pad_host_enabled(const char *bg, const char *host_pad) {
+    if (host_pad && !strcmp(host_pad, "0")) return 0;
+    if (host_pad && !strcmp(host_pad, "1")) return 1;
+    return !bg || !strcmp(bg, "visible");
+}
+
 ps4_pad_layout ps4_pad_layout_from_string(const char *s) {
     return s && !strcmp(s, "label") ? PS4_PAD_LAYOUT_LABEL : PS4_PAD_LAYOUT_POSITION;
 }

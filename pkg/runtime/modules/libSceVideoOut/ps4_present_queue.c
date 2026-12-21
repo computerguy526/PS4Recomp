@@ -37,6 +37,15 @@ static int flip_divider(int guest_flip_rate) {
     return (guest_flip_rate >= 0 && guest_flip_rate <= 2) ? guest_flip_rate + 1 : 1;
 }
 
+int ps4_flip_rate_min_parse(const char *s) {
+    return (s && (s[0] == '0' || s[0] == '1' || s[0] == '2') && !s[1]) ? s[0] - '0' : 0;
+}
+
+int ps4_flip_rate_effective(int guest_flip_rate, int min_rate) {
+    const int g = flip_divider(guest_flip_rate), m = flip_divider(min_rate);
+    return (g > m ? g : m) - 1;
+}
+
 // n 1/60 s steps (vblanks) in nanoseconds
 static uint64_t steps_ns(uint32_t n) {
     return (uint64_t)n * 1000000000ull / PS4_VBLANK_HZ;
@@ -59,6 +68,13 @@ void ps4_flip_pacer_init(ps4_flip_pacer *p, uint64_t epoch_ns) {
     p->last_ns = 0;
     p->has_last = false;
     p->late_now = false;
+    p->even = 0;
+}
+
+int ps4_present_even_parse(const char *s) {
+    if (!s || !*s) return 0;
+    if (s[1] == 0 && s[0] >= '0' && s[0] <= '2') return s[0] - '0';
+    return -1;
 }
 
 ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, int guest_flip_rate,
@@ -73,6 +89,10 @@ ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, i
         if (guest > refresh * 1.05) plan.min_duration = guest - refresh * 0.5;
         return plan;
     }
+    // PS4_PRESENT_EVEN: the least time on screen, half a refresh short of the guest interval
+    const double guest_s = (double)divider / PS4_VBLANK_HZ, refresh_s = 1.0 / display_hz(d);
+    if (p->even && guest_s > refresh_s * 1.05) plan.min_duration = guest_s - refresh_s * 0.5;
+    if (p->even == 2) return plan;
     if (p->late_now) {
         const uint64_t due = p->has_last ? p->last_ns + steps_ns((uint32_t)divider) : 0;
         if (due > now_ns) plan.not_before_ns = due;

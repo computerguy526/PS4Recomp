@@ -14,7 +14,7 @@ func TestVideoOutPacing(t *testing.T) {
 		"../runtime/modules/libSceVideoOut/ps4_vblank_clock.c")
 	runHostCases(t, bin, []string{
 		"vblank-timeline", "paces-guest", "60hz", "120hz", "72hz", "144hz", "promotion",
-		"flip-rate-30", "no-drift", "late-frame", "unpaced", "wait-until",
+		"flip-rate-30", "flip-rate-min", "no-drift", "late-frame", "unpaced", "wait-until",
 		"guest-waits-for-flip", "realtime-wait", "step-cap",
 	})
 }

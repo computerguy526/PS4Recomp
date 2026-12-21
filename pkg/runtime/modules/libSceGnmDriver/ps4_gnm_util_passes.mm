@@ -101,13 +101,18 @@ fragment float4 depth2color_fs(VOut in [[stage_in]], depth2d<float> src [[textur
     uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
     return float4(src.read(p), 0.0, 0.0, 1.0);
 }
-// GPU texture upload: linear element i <- tiled element at byte offset map[i]
+// GPU texture upload: linear element i <- tiled element at byte offset map[i]. p.w 1: 16-bit unorm
+// guest depth into a 32-bit float host depth plane (element i at byte i * 4).
 kernel void detile_gather(device const uchar* src [[buffer(0)]], device uchar* dst [[buffer(1)]],
                           device const uint* map [[buffer(2)]], constant uint4& p [[buffer(3)]],
                           uint i [[thread_position_in_grid]]) {
     if (i >= p.y) return;
     const uint o = map[i];
     if (o == 0xffffffffu) return;
+    if (p.w == 1u) {
+        *(device float*)(dst + ulong(i) * 4) = float(*(device const ushort*)(src + o)) * (1.0f / 65535.0f);
+        return;
+    }
     const uint bpe = p.x;
     const ulong d = ulong(i) * bpe;
     switch (bpe) {

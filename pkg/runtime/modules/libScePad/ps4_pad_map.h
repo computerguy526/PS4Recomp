@@ -66,6 +66,10 @@ typedef enum { PS4_PAD_LAYOUT_POSITION = 0, PS4_PAD_LAYOUT_LABEL } ps4_pad_layou
 
 // GCController.productCategory -> kind (NULL = generic).
 ps4_pad_kind ps4_pad_kind_from_category(const char *category);
+// Whether host gamepads (GameController) are read. bg = PS4_BACKGROUND_WINDOW, host_pad = PS4_HOST_PAD (NULL = unset).
+// PS4_HOST_PAD=0 always turns them off (scripted-input runs), PS4_HOST_PAD=1 always on. Otherwise a hidden
+// desktop-level automated window (any bg value except "visible") takes script input only; unset or "visible" reads them.
+int ps4_pad_host_enabled(const char *bg, const char *host_pad);
 // PS4_PAD_LAYOUT value ("label" or "position"; anything else, NULL included = position).
 ps4_pad_layout ps4_pad_layout_from_string(const char *s);
 

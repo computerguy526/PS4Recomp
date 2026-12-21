@@ -14,10 +14,11 @@
 namespace pg = ps4gnm_guest;
 
 static void Stat(const char* name, const pg::Contents& c) {
-    size_t again = 0;
-    for (const pg::Shader& s : c.shaders) again += s.code_addr && c.Code(s);
-    printf("%s shaders=%zu translatable=%zu variants=%zu pipelines=%zu programs=%zu used=%zu damaged_bytes=%zu\n", name,
-           c.shaders.size(), again, c.variants.size(), c.pipelines.size(), c.code.size(), c.uses.size(), c.damaged_bytes);
+    size_t again = 0, replaced = 0;
+    for (const pg::Shader& s : c.shaders) again += s.code_addr && c.Code(s), replaced += s.replaces;
+    printf("%s shaders=%zu translatable=%zu replaced=%zu variants=%zu pipelines=%zu programs=%zu used=%zu damaged_bytes=%zu\n",
+           name, c.shaders.size(), again, replaced, c.variants.size(), c.pipelines.size(), c.code.size(), c.uses.size(),
+           c.damaged_bytes);
 }
 
 int main(int argc, char** argv) {
@@ -48,7 +49,7 @@ int main(int argc, char** argv) {
         for (const pg::Shader& s : c.shaders)
             add(s.id, s.rt.hw_stage == GCN_HW_PS ? "pixel shader" : s.rt.hw_stage == GCN_HW_CS ? "compute shader" : "vertex shader");
         for (const pg::Variant& v : c.variants) add(v.id, v.expand ? "expansion" : "capture");
-        for (const pg::Pipeline& p : c.pipelines) add(p.id, p.kind == 'c' ? "compute pipeline" : "render pipeline");
+        for (const pg::Pipeline& p : c.pipelines) add(p.id, p.kind == 'c' ? "compute pipeline" : p.kind == pg::kTessSet ? "tessellation set" : "render pipeline");
         for (size_t i : pg::Order(items, c.uses, 0)) {
             auto u = c.uses.find(items[i].id);
             printf("%016llx %-16s %8.1f s %6u sessions\n", (unsigned long long)items[i].id.a, names[i].c_str(),

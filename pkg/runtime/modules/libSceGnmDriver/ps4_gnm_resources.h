@@ -39,6 +39,7 @@
 #import <Metal/Metal.h>
 #endif
 
+#include "ps4_gnm_fill_clear.h"
 #include "ps4_gnm_membudget.h"
 #include "ps4_gnm_capture.h"
 #include "ps4_gnm_gpu_opt.h"
@@ -669,6 +670,16 @@ struct DepthTarget {
     void GetLayout(SurfaceLayout* out) const;
 };
 
+// Whether a buffer fill of fill_bytes from fill_base (a fast clear that starts at the target's HTILE)
+// runs on over the whole stencil plane of `db`'s view. Titles that keep the stencil plane right
+// after the HTILE clear both with one fill; on the PS4 the stencil plane is that memory, here it
+// is the Metal depth texture's stencil, which the fill does not reach. fill_bytes ~0: not known.
+inline bool FillCoversStencilPlane(uint64_t fill_base, uint64_t fill_bytes, const DepthTarget& db) {
+    const uint64_t n = db.StencilBytes(), s = db.stencil_read_address;
+    if (!n || !s || fill_bytes == ~0ull || fill_base > s) return false;
+    return fill_bytes >= n && s - fill_base <= fill_bytes - n;
+}
+
 struct BlendState {
     bool enable = false;         // CB_BLENDn_CONTROL.ENABLE && !CB.BLEND_BYPASS
     uint32_t raw = 0;
@@ -850,6 +861,10 @@ public:
         uint32_t width = 0, height = 0, depth = 1, levels = 1, layers = 1, tex_type = 0;
         uint32_t first_level = 0; // ImageDesc::first_level
         uint32_t bytes_per_block = 0, block_width = 1, block_height = 1;
+        // TakeGuestNewer: every buffer write that marked the surface since the GPU last wrote it was a fill
+        // of the one dword fill_value (PS4_GNM_FILL_CLEAR): its guest bytes are that dword repeated
+        bool fill_known = false;
+        uint32_t fill_value = 0;
     };
     id<MTLTexture> GetTextureForGpuUpload(const ImageDesc& img, uint64_t write_epoch, uint64_t upload_epoch,
                                           GpuUpload* up);
@@ -915,7 +930,9 @@ public:
     // known to have run once its result came in). A surface a GPU write site was noted for after it
     // (a larger sequence) is not marked: that write runs after the store on the GPU, so the texture
     // holds the newer contents (counted as superseded). ~0: the store was encoded just now.
-    void NoteBufferWrite(uint64_t addr, uint64_t size, uint64_t epoch, uint64_t encoded_at = ~0ull);
+    // fill: the write stores this one dword everywhere (a known fill), nullptr: unknown contents.
+    void NoteBufferWrite(uint64_t addr, uint64_t size, uint64_t epoch, uint64_t encoded_at = ~0ull,
+                         const uint32_t* fill = nullptr);
     // A GPU write of the color surface(s) at `address` (texture `tex` or a view of it; nil: every color
     // surface there) is being encoded, as write-site sequence `seq` (increasing): stores encoded
     // before it and marked only later leave it alone (NoteBufferWrite's encoded_at).

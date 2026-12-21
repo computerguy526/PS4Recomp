@@ -34,6 +34,15 @@ bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s);
 // the .cfg that every app bundle shared (base "SharedSupport" or "Resources") only preset s.
 bool ps4_settings_file_load(const char *dir, const char *key, const char *base, Ps4SettingsFile *s);
 
+// The renderer choice: 3 or 4 stay, anything else is 0 (automatic: Metal 4 where the GPU and the backend
+// allow it, else Metal 3; PS4_GNM_METAL=3|4 overrides).
+int ps4_settings_metal_sanitize(int v);
+// PS4_UPSCALE_DEFAULT (title profile): the MetalFX upscale choice of a player who has not chosen yet
+// (no settings file; the settings window starts from it). "metalfx" = on, anything else/NULL = off.
+int ps4_settings_upscale_default(const char *v);
+// What automatic shows in the form for a GPU with (true) or without MTLGPUFamilyMetal4.
+int ps4_settings_metal_auto(bool gpu_has_metal4);
+
 #ifdef __cplusplus
 }
 #endif

@@ -16,7 +16,8 @@ namespace {
 
 constexpr uint32_t kMark = 0x31524750u; // "PGR1"
 constexpr size_t kMaxPayload = 16u << 20, kMaxTrace = 4u << 20;
-enum Type : uint32_t { kCode = 1, kShader = 2, kPipeline = 3, kUse = 4, kText = 5, kVariant = 6 };
+// kShaderReplace: a shader record that replaces an earlier one of its identity (older readers skip it)
+enum Type : uint32_t { kCode = 1, kShader = 2, kPipeline = 3, kUse = 4, kText = 5, kVariant = 6, kShaderReplace = 7 };
 struct Head {
     uint32_t mark, type, size, check;
 };
@@ -249,18 +250,22 @@ void Take(uint32_t type, const uint8_t* p, size_t n, Contents* c) {
             if (in.ok && !c->code.emplace(h, std::vector<uint8_t>(in.p, in.end)).second) c->duplicates++;
             break;
         }
-        case kShader: {
+        case kShader:
+        case kShaderReplace: {
             Shader s;
             if (!Decode(in, &s)) break;
+            s.replaces = type == kShaderReplace;
             auto at = c->shader_at.find(s.id);
             if (at == c->shader_at.end()) {
                 c->shader_at[s.id] = c->shaders.size();
                 c->shaders.push_back(std::move(s));
             } else {
                 c->duplicates++;
-                // one that can be translated again replaces one of a list
+                // one that can be translated again replaces one of a list; a replacing one replaces any (but a
+                // list's does not wipe one that can be translated again), and a plain one never replaces it
                 Shader& old = c->shaders[at->second];
-                if (!old.code_addr && s.code_addr) old = std::move(s);
+                if (s.replaces ? (s.code_addr || !old.code_addr) : (!old.replaces && !old.code_addr && s.code_addr))
+                    old = std::move(s);
             }
             break;
         }
@@ -399,7 +404,8 @@ std::vector<uint8_t> Serialize(const Contents& c, bool lists_only) {
         for (const auto& [h, code] : c.code) Frame(kCode, EncodeCode(h, code.data(), code.size()), &out);
     std::vector<Item> items;
     for (const Shader& s : c.shaders) items.push_back({s.id, 0});
-    for (size_t i : Order(items, c.uses, 0)) Frame(kShader, Encode(c.shaders[i], lists_only), &out);
+    for (size_t i : Order(items, c.uses, 0))
+        Frame(c.shaders[i].replaces ? kShaderReplace : kShader, Encode(c.shaders[i], lists_only), &out);
     for (const Variant& v : c.variants) Frame(kVariant, Encode(v), &out);
     items.clear();
     for (const Pipeline& p : c.pipelines) items.push_back({p.id, 0});
@@ -545,14 +551,33 @@ void Recorder::Write(uint32_t type, const std::vector<uint8_t>& payload) {
 bool Recorder::Known(const Id& id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = c_.shader_at.find(id);
-    return it != c_.shader_at.end() && c_.shaders[it->second].code_addr != 0;
+    return it != c_.shader_at.end() && c_.shaders[it->second].code_addr != 0 && !stale_.count(id);
+}
+
+void Recorder::SetStale(const Id& id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (c_.shader_at.count(id)) stale_.insert(id);
+}
+
+bool Recorder::Stale(const Id& id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return stale_.count(id) != 0;
+}
+
+bool Recorder::Find(const Id& id, Shader* out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = c_.shader_at.find(id);
+    if (it == c_.shader_at.end()) return false;
+    *out = c_.shaders[it->second];
+    return true;
 }
 
 void Recorder::Add(const Shader& s, const uint8_t* code, size_t n) {
     std::lock_guard<std::mutex> lk(mu_);
     if (fd_ < 0) return;
     auto it = c_.shader_at.find(s.id);
-    if (it != c_.shader_at.end() && c_.shaders[it->second].code_addr) return;
+    const bool replace = it != c_.shader_at.end() && stale_.erase(s.id) && s.code_addr;
+    if (it != c_.shader_at.end() && c_.shaders[it->second].code_addr && !replace) return;
     if (code && n && c_.code.emplace(Id{s.code_hash[0], s.code_hash[1]}, std::vector<uint8_t>(code, code + n)).second)
         Write(kCode, EncodeCode(Id{s.code_hash[0], s.code_hash[1]}, code, n));
     if (it == c_.shader_at.end()) {
@@ -560,8 +585,9 @@ void Recorder::Add(const Shader& s, const uint8_t* code, size_t n) {
         c_.shaders.push_back(s);
     } else {
         c_.shaders[it->second] = s;
+        c_.shaders[it->second].replaces = c_.shaders[it->second].replaces || replace;
     }
-    Write(kShader, Encode(s, false));
+    Write(replace ? kShaderReplace : kShader, Encode(s, false));
 }
 
 void Recorder::AddVariant(const Variant& v) {

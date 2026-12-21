@@ -96,6 +96,8 @@ public:
                            id<MTLTexture> dst, uint32_t dst_slice, uint32_t dst_level, MTLOrigin dst_origin) override;
     void CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
                              uint64_t dst_off, uint32_t src_slice, MTLOrigin origin) override;
+    bool CopyDepthPlane(bool to_texture, id<MTLBuffer> buf, uint64_t off, uint64_t row_bytes, uint64_t image_bytes,
+                        MTLSize size, id<MTLTexture> tex, uint32_t slice, bool stencil) override;
     void CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes, MTLSize size,
                              id<MTLTexture> dst, uint32_t slice, uint32_t level, MTLOrigin origin) override;
 
@@ -106,6 +108,8 @@ public:
     bool AccessFenceOtherQueue(uint64_t id) const override;
     bool IsResident(id<MTLAllocation>) const override { return true; }
     GnmBackendStats Stats() const override;
+    void SetNextComputeLabel(const char* label) override { next_compute_label_ = label; }
+    const char* next_compute_label_ = nullptr;
     void PrintEncoderTimes(uint64_t frames) override {
         if (times_) times_->Print(frames);
     }

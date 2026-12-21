@@ -32,12 +32,14 @@
 
 #include "ps4_gnm_tessellator.h"
 
+#include <cctype>
+#include <cstdio>
+#include <vector>
+
 namespace ps4gnm_tess {
 
-static const char* const kSource = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
+// The tessellator itself (namespace-free text; KernelSource and MeshSource put it in namespace ps4tess)
+static const char* const kCore = R"MSL(
 typedef uint FXP; // fixed point number, 15.16
 
 #define MIN_ODD_TESSELLATION_FACTOR 1
@@ -249,6 +251,28 @@ struct Tessellator {
     uint m_pointBase;
     uint m_indexBase;
     uint m_patch;
+    // Mesh tessellator (MeshSource). The connectivity is a sequence of units, one stitch each (an
+    // edge of a ring, the center). m_unitMod 0: every unit is stitched (the compute kernels).
+    // m_unitMod > 0: only units u with u % m_unitMod == m_unitRem whose triangles overlap the kept
+    // index storage offsets [m_idxLo, m_idxHi), which DefineIndex writes to m_tgIndices[offset - m_idxLo]
+    // (point indices of the patch). m_unitMod < 0: no stitch, the units are packed into mesh
+    // threadgroups (Pack; the first triangle of each threadgroup goes to m_tgIndices[n], n < m_idxHi),
+    // and with m_devIdx every unit is also stitched, its point indices (of the patch) to m_devIdx
+    // (the object stage's pre-stitch).
+    threadgroup ushort* m_tgIndices;
+    device ushort* m_devIdx;
+    int m_idxLo;
+    int m_idxHi;
+    int m_unit;
+    int m_unitMod;
+    int m_unitRem;
+    int m_stepMod; // StitchRegular: its steps s % m_stepMod == m_stepRem only (0: all)
+    int m_stepRem;
+    int m_packMaxV;
+    int m_packMaxP;
+    int m_packT;
+    int m_packV;
+    int m_packGroups;
 
     void Init(int partitioning, int outputPrimitive, int domain) {
         m_partitioning = partitioning;
@@ -263,6 +287,68 @@ struct Tessellator {
         m_NumIndices = 0;
         m_bUsingPatchedIndices = false;
         m_bUsingPatchedIndices2 = false;
+        m_tgIndices = nullptr;
+        m_devIdx = nullptr;
+        m_idxLo = 0;
+        m_idxHi = 0;
+        m_unit = 0;
+        m_unitMod = 0;
+        m_unitRem = 0;
+        m_stepMod = 0;
+        m_stepRem = 0;
+        m_packMaxV = 0;
+        m_packMaxP = 0;
+        m_packT = 0;
+        m_packV = 0;
+        m_packGroups = 0;
+    }
+
+    // Before each unit's stitch (m_NumIndices: the unit's first index storage offset): whether to
+    // stitch it (see m_unitMod).
+    // shared: a StitchRegular unit, whose steps the threads share (m_stepMod) instead of one thread
+    // stitching all of it.
+    bool WantUnit(int numTriangles, bool shared = false) {
+        const int u = m_unit++;
+        m_stepMod = 0;
+        if (m_unitMod == 0) return true;
+        if (m_unitMod < 0) {
+            Pack(numTriangles);
+            return m_devIdx != nullptr;
+        }
+        if (shared) {
+            m_stepMod = m_unitMod;
+            m_stepRem = m_unitRem;
+        } else if (u % m_unitMod != m_unitRem) {
+            return false;
+        }
+        return m_NumIndices < m_idxHi && m_NumIndices + 3 * numTriangles > m_idxLo;
+    }
+
+    // Greedy packing of the units' triangles into mesh threadgroups of at most m_packMaxP triangles
+    // and m_packMaxV vertices. A stitch's run of t consecutive triangles uses at most t + 2 points
+    // (each triangle after the first shares an edge with the one before), so a threadgroup is
+    // charged t + 2 vertices per unit (or part of one) it holds.
+    void Pack(int numTriangles) {
+        int t = m_NumIndices / 3;
+        int remaining = numTriangles;
+        while (remaining > 0) {
+            const int roomT = m_packMaxP - m_packT;
+            const int roomV = m_packMaxV - m_packV - 2;
+            if (roomT <= 0 || roomV <= 0) {
+                m_packT = 0;
+                m_packV = 0;
+                continue;
+            }
+            if (m_packT == 0) {
+                if (m_tgIndices && m_packGroups < m_idxHi) m_tgIndices[m_packGroups] = ushort(t);
+                m_packGroups++;
+            }
+            const int take = min(remaining, min(roomT, roomV));
+            m_packT += take;
+            m_packV += take + 2;
+            remaining -= take;
+            t += take;
+        }
     }
 
     bool Odd() const { return m_parity == PARITY_ODD; }
@@ -307,6 +393,15 @@ struct Tessellator {
     }
 
     void DefineIndex(int index, int indexStorageOffset) {
+        if (m_devIdx) {
+            m_devIdx[indexStorageOffset] = ushort(PatchIndexValue(index));
+            return;
+        }
+        if (m_tgIndices) {
+            if (indexStorageOffset >= m_idxLo && indexStorageOffset < m_idxHi)
+                m_tgIndices[indexStorageOffset - m_idxLo] = ushort(PatchIndexValue(index));
+            return;
+        }
         if (!m_indices) return;
         index = PatchIndexValue(index);
         m_indices[m_indexBase + uint(indexStorageOffset)] = m_pointBase + uint(index);
@@ -385,81 +480,68 @@ struct Tessellator {
         return fxpLocation;
     }
 
+    // The reference's StitchRegular, written as its steps (each step: two triangles, the inside and
+    // outside points one further), so that a step is placed without the ones before it: with
+    // m_stepMod > 0 only the steps s % m_stepMod == m_stepRem whose triangles reach [m_idxLo, m_idxHi)
+    // are made (the mesh stage's threads share a long stitch), and the trapezoid's end triangles by
+    // m_stepRem == 0. Same triangles at the same storage offsets as the reference's loops.
+    // Step kinds: A (i, o, o+1) (i, o+1, i+1); B (o, o+1, i) (i, o+1, i+1); C (o, i+1, i) (o, o+1, i+1).
+    void StitchStep(int kind, int i, int o, int base) {
+        if (kind == 0) {
+            DefineClockwiseTriangle(i, o, o + 1, base);
+            DefineClockwiseTriangle(i, o + 1, i + 1, base + 3);
+        } else if (kind == 1) {
+            DefineClockwiseTriangle(o, o + 1, i, base);
+            DefineClockwiseTriangle(i, o + 1, i + 1, base + 3);
+        } else {
+            DefineClockwiseTriangle(o, i + 1, i, base);
+            DefineClockwiseTriangle(o, o + 1, i + 1, base + 3);
+        }
+    }
+
     void StitchRegular(bool bTrapezoid, int diagonals, int baseIndexOffset, int numInsideEdgePoints,
                        int insideEdgePointBaseOffset, int outsideEdgePointBaseOffset) {
-        int insidePoint = insideEdgePointBaseOffset;
-        int outsidePoint = outsideEdgePointBaseOffset;
-        if (bTrapezoid) {
-            DefineClockwiseTriangle(outsidePoint, outsidePoint + 1, insidePoint, baseIndexOffset);
-            baseIndexOffset += 3;
-            outsidePoint++;
+        const int trap = bTrapezoid ? 1 : 0;
+        const bool lead = m_stepMod <= 0 || m_stepRem == 0;
+        if (bTrapezoid && lead)
+            DefineClockwiseTriangle(outsideEdgePointBaseOffset, outsideEdgePointBaseOffset + 1, insideEdgePointBaseOffset,
+                                    baseIndexOffset);
+        // steps and where the kind changes: [0, k1) kindFirst, [k1, k2) kindMid, [k2, steps) kindLast
+        int steps, k1, k2, kindFirst, kindMid, kindLast;
+        if (diagonals == DIAGONALS_INSIDE_TO_OUTSIDE) {
+            steps = max(numInsideEdgePoints - 1, 0);
+            k1 = k2 = steps;
+            kindFirst = kindMid = kindLast = 0;
+        } else if (diagonals == DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE) { // assumes ODD tessellation
+            const int first = max(numInsideEdgePoints / 2 - 1, 0);
+            steps = first + 1 + max(numInsideEdgePoints - (first + 2), 0);
+            k1 = first;
+            k2 = first + 1;
+            kindFirst = 1;
+            kindMid = 2;
+            kindLast = 1;
+        } else { // DIAGONALS_MIRRORED
+            const int first = max(numInsideEdgePoints / 2, 0);
+            steps = first + max(numInsideEdgePoints - 1 - first, 0);
+            k1 = k2 = first;
+            kindFirst = 2;
+            kindMid = kindLast = 0;
         }
-        int p;
-        switch (diagonals) {
-        case DIAGONALS_INSIDE_TO_OUTSIDE:
-            // Diagonals pointing from inside edge forward towards outside edge
-            for (p = 0; p < numInsideEdgePoints - 1; p++) {
-                DefineClockwiseTriangle(insidePoint, outsidePoint, outsidePoint + 1, baseIndexOffset);
-                baseIndexOffset += 3;
-                DefineClockwiseTriangle(insidePoint, outsidePoint + 1, insidePoint + 1, baseIndexOffset);
-                baseIndexOffset += 3;
-                insidePoint++;
-                outsidePoint++;
-            }
-            break;
-        case DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE: // Assumes ODD tessellation
-            // First half: diagonals pointing from outside edge forward towards inside edge
-            for (p = 0; p < numInsideEdgePoints / 2 - 1; p++) {
-                DefineClockwiseTriangle(outsidePoint, outsidePoint + 1, insidePoint, baseIndexOffset);
-                baseIndexOffset += 3;
-                DefineClockwiseTriangle(insidePoint, outsidePoint + 1, insidePoint + 1, baseIndexOffset);
-                baseIndexOffset += 3;
-                insidePoint++;
-                outsidePoint++;
-            }
-            // Middle
-            DefineClockwiseTriangle(outsidePoint, insidePoint + 1, insidePoint, baseIndexOffset);
-            baseIndexOffset += 3;
-            DefineClockwiseTriangle(outsidePoint, outsidePoint + 1, insidePoint + 1, baseIndexOffset);
-            baseIndexOffset += 3;
-            insidePoint++;
-            outsidePoint++;
-            p += 2;
-            // Second half
-            for (; p < numInsideEdgePoints; p++) {
-                DefineClockwiseTriangle(outsidePoint, outsidePoint + 1, insidePoint, baseIndexOffset);
-                baseIndexOffset += 3;
-                DefineClockwiseTriangle(insidePoint, outsidePoint + 1, insidePoint + 1, baseIndexOffset);
-                baseIndexOffset += 3;
-                insidePoint++;
-                outsidePoint++;
-            }
-            break;
-        case DIAGONALS_MIRRORED:
-            // First half, diagonals pointing from outside of outside edge to inside of inside edge
-            for (p = 0; p < numInsideEdgePoints / 2; p++) {
-                DefineClockwiseTriangle(outsidePoint, insidePoint + 1, insidePoint, baseIndexOffset);
-                baseIndexOffset += 3;
-                DefineClockwiseTriangle(outsidePoint, outsidePoint + 1, insidePoint + 1, baseIndexOffset);
-                baseIndexOffset += 3;
-                insidePoint++;
-                outsidePoint++;
-            }
-            // Second half, diagonals pointing from inside of inside edge to outside of outside edge
-            for (; p < numInsideEdgePoints - 1; p++) {
-                DefineClockwiseTriangle(insidePoint, outsidePoint, outsidePoint + 1, baseIndexOffset);
-                baseIndexOffset += 3;
-                DefineClockwiseTriangle(insidePoint, outsidePoint + 1, insidePoint + 1, baseIndexOffset);
-                baseIndexOffset += 3;
-                insidePoint++;
-                outsidePoint++;
-            }
-            break;
+        const int base0 = baseIndexOffset + 3 * trap;
+        int sLo = 0, sHi = steps, sStep = 1;
+        if (m_stepMod > 0) {
+            sLo = max((m_idxLo - base0) / 6, 0); // a step covers [base0 + 6s, base0 + 6s + 6)
+            sHi = min((m_idxHi - base0 + 5) / 6, steps);
+            sLo += ((m_stepRem - sLo) % m_stepMod + m_stepMod) % m_stepMod;
+            sStep = m_stepMod;
         }
-        if (bTrapezoid) {
-            DefineClockwiseTriangle(outsidePoint, outsidePoint + 1, insidePoint, baseIndexOffset);
-            baseIndexOffset += 3;
+        for (int st = sLo; st < sHi; st += sStep) {
+            const int kind = st < k1 ? kindFirst : st < k2 ? kindMid : kindLast;
+            StitchStep(kind, insideEdgePointBaseOffset + st, outsideEdgePointBaseOffset + trap + st, base0 + 6 * st);
         }
+        if (bTrapezoid && lead)
+            DefineClockwiseTriangle(outsideEdgePointBaseOffset + trap + steps, outsideEdgePointBaseOffset + trap + steps + 1,
+                                    insideEdgePointBaseOffset + steps, base0 + 6 * steps);
     }
 
     void StitchTransition(int baseIndexOffset, int insideEdgePointBaseOffset, int insideNumHalfTessFactorPoints,
@@ -778,7 +860,8 @@ struct Tessellator {
                     insideBaseOffset = insideEdgePointBaseOffset;
                     outsideBaseOffset = outsideEdgePointBaseOffset;
                 }
-                if (ring == startRing) {
+                if (!WantUnit(numTriangles, ring != startRing)) {
+                } else if (ring == startRing) {
                     StitchTransition(m_NumIndices, insideBaseOffset, pf.insideTessFactorCtx[parity].numHalfTessFactorPoints,
                                      pf.insideTessFactorParity[parity], outsideBaseOffset,
                                      outsideTessFactorCtx[edge]->numHalfTessFactorPoints, outsideTessFactorParity[edge]);
@@ -815,8 +898,9 @@ struct Tessellator {
             m_IndexPatchContext2.cornerCaseReplacementValue = outsideEdgePointBaseOffset;
             m_IndexPatchContext2.indexInversionEndPoint =
                 m_IndexPatchContext2.baseIndexToInvert + m_IndexPatchContext2.baseIndexToInvert + stripNumQuads;
-            StitchRegular(/*bTrapezoid*/ false, DIAGONALS_INSIDE_TO_OUTSIDE, m_NumIndices, stripNumQuads + 1,
-                          m_IndexPatchContext2.baseIndexToInvert, outsideEdgePointBaseOffset + 1);
+            if (WantUnit(stripNumQuads * 2, true))
+                StitchRegular(/*bTrapezoid*/ false, DIAGONALS_INSIDE_TO_OUTSIDE, m_NumIndices, stripNumQuads + 1,
+                              m_IndexPatchContext2.baseIndexToInvert, outsideEdgePointBaseOffset + 1);
             SetUsingPatchedIndices2(false);
             m_NumIndices += stripNumQuads * 6;
         } else if ((pf.numPointsForInsideTessFactor[V] >= pf.numPointsForInsideTessFactor[U]) &&
@@ -831,8 +915,9 @@ struct Tessellator {
                 m_IndexPatchContext2.baseIndexToInvert + m_IndexPatchContext2.baseIndexToInvert + stripNumQuads;
             const int diag = (PARITY_EVEN == pf.insideTessFactorParity[V]) ? DIAGONALS_INSIDE_TO_OUTSIDE
                                                                             : DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE;
-            StitchRegular(/*bTrapezoid*/ false, diag, m_NumIndices, stripNumQuads + 1,
-                          m_IndexPatchContext2.baseIndexToInvert, outsideEdgePointBaseOffset);
+            if (WantUnit(stripNumQuads * 2, true))
+                StitchRegular(/*bTrapezoid*/ false, diag, m_NumIndices, stripNumQuads + 1,
+                              m_IndexPatchContext2.baseIndexToInvert, outsideEdgePointBaseOffset);
             SetUsingPatchedIndices2(false);
             m_NumIndices += stripNumQuads * 6;
         }
@@ -1053,7 +1138,8 @@ struct Tessellator {
                     insideBaseOffset = insideEdgePointBaseOffset;
                     outsideBaseOffset = outsideEdgePointBaseOffset;
                 }
-                if (ring == startRing) {
+                if (!WantUnit(numTriangles, ring != startRing)) {
+                } else if (ring == startRing) {
                     StitchTransition(m_NumIndices, insideBaseOffset, pf.insideTessFactorCtx.numHalfTessFactorPoints,
                                      pf.insideTessFactorParity, outsideBaseOffset,
                                      outsideTessFactorCtx[edge]->numHalfTessFactorPoints, outsideTessFactorParity[edge]);
@@ -1076,8 +1162,9 @@ struct Tessellator {
         }
         if (Odd()) {
             // Triangulate center (a single triangle)
-            DefineClockwiseTriangle(outsideEdgePointBaseOffset, outsideEdgePointBaseOffset + 1,
-                                    outsideEdgePointBaseOffset + 2, m_NumIndices);
+            if (WantUnit(1))
+                DefineClockwiseTriangle(outsideEdgePointBaseOffset, outsideEdgePointBaseOffset + 1,
+                                        outsideEdgePointBaseOffset + 2, m_NumIndices);
             m_NumIndices += 3;
         }
     }
@@ -1111,8 +1198,109 @@ struct Tessellator {
         }
         TriGenerateConnectivity(pf);
     }
-};
 
+    // ---- point lookup (mesh tessellator): point idx of the patch as TriGeneratePoints /
+    // QuadGeneratePoints define it, (u, v) without the loops over the points before it
+    float2 Uv(FXP u, FXP v) const { return float2(fixedToFloat(u), fixedToFloat(v)); }
+
+    float2 TriPointAt(thread const ProcessedTri& pf, int idx) {
+        if (pf.bJustDoMinimumTessFactor) {
+            return idx == 0 ? float2(0.0f, 1.0f) : idx == 1 ? float2(0.0f) : float2(1.0f, 0.0f);
+        }
+        int base = 0;
+        for (int edge = 0; edge < TRI_EDGES; edge++) {
+            const int endPoint = pf.numPointsForOutsideEdge[edge] - 1;
+            if (idx < base + endPoint) {
+                const int p = idx - base;
+                const int q = (edge & 0x1) ? p : endPoint - p;
+                SetTessellationParity(pf.outsideTessFactorParity[edge]);
+                const FXP fxpParam = PlacePointIn1D(pf.outsideTessFactorCtx[edge], q);
+                if (edge == 0) return Uv(0, fxpParam);
+                return Uv(fxpParam, (edge == 2) ? FXP_ONE - fxpParam : 0);
+            }
+            base += endPoint;
+        }
+        SetTessellationParity(pf.insideTessFactorParity);
+        const int numRings = (pf.numPointsForInsideTessFactor >> 1);
+        for (int ring = 1; ring < numRings; ring++) {
+            const int startPoint = ring;
+            const int endPoint = pf.numPointsForInsideTessFactor - 1 - startPoint;
+            const int perEdge = endPoint - startPoint;
+            if (idx < base + TRI_EDGES * perEdge) {
+                const int edge = (idx - base) / perEdge;
+                const int p = startPoint + (idx - base) % perEdge;
+                FXP fxpPerpParam = PlacePointIn1D(pf.insideTessFactorCtx, startPoint);
+                fxpPerpParam *= FXP_TWO_THIRDS;
+                fxpPerpParam = (fxpPerpParam + FXP_ONE_HALF /*round*/) >> FXP_FRACTION_BITS;
+                const int q = (edge & 0x1) ? p : endPoint - (p - startPoint);
+                const FXP fxpParam = PlacePointIn1D(pf.insideTessFactorCtx, q);
+                const uint deriv = 2;
+                if (edge == 0) return Uv(fxpPerpParam, fxpParam - (fxpPerpParam + 1 /*round*/) / deriv);
+                if (edge == 1) return Uv(fxpParam - (fxpPerpParam + 1 /*round*/) / deriv, fxpPerpParam);
+                return Uv(fxpParam - (fxpPerpParam + 1 /*round*/) / deriv,
+                          FXP_ONE - (fxpParam - (fxpPerpParam + 1 /*round*/) / deriv) - fxpPerpParam);
+            }
+            base += TRI_EDGES * perEdge;
+        }
+        return Uv(FXP_ONE_THIRD, FXP_ONE_THIRD); // the center (even)
+    }
+
+    float2 QuadPointAt(thread const ProcessedQuad& pf, int idx) {
+        if (pf.bJustDoMinimumTessFactor) {
+            return idx == 0 ? float2(0.0f) : idx == 1 ? float2(1.0f, 0.0f) : idx == 2 ? float2(1.0f) : float2(0.0f, 1.0f);
+        }
+        int base = 0;
+        for (int edge = 0; edge < QUAD_EDGES; edge++) {
+            const int endPoint = pf.numPointsForOutsideEdge[edge] - 1;
+            if (idx < base + endPoint) {
+                const int p = idx - base;
+                const int q = ((edge == 1) || (edge == 2)) ? p : endPoint - p;
+                SetTessellationParity(pf.outsideTessFactorParity[edge]);
+                const FXP fxpParam = PlacePointIn1D(pf.outsideTessFactorCtx[edge], q);
+                if (edge & 0x1) return Uv(fxpParam, (edge == 3) ? FXP_ONE : 0);
+                return Uv((edge == 2) ? FXP_ONE : 0, fxpParam);
+            }
+            base += endPoint;
+        }
+        const int minNumPointsForTessFactor = min(pf.numPointsForInsideTessFactor[U], pf.numPointsForInsideTessFactor[V]);
+        const int numRings = (minNumPointsForTessFactor >> 1);
+        for (int ring = 1; ring < numRings; ring++) {
+            const int startPoint = ring;
+            const int endPoint[QUAD_AXES] = {pf.numPointsForInsideTessFactor[U] - 1 - startPoint,
+                                             pf.numPointsForInsideTessFactor[V] - 1 - startPoint};
+            for (int edge = 0; edge < QUAD_EDGES; edge++) {
+                const int parity[QUAD_AXES] = {edge & 0x1, ((edge + 1) & 0x1)};
+                const int n = endPoint[parity[1]] - startPoint;
+                if (idx < base + n) {
+                    const int p = startPoint + (idx - base);
+                    const int perpendicularAxisPoint = (edge < 2) ? startPoint : endPoint[parity[0]];
+                    SetTessellationParity(pf.insideTessFactorParity[parity[0]]);
+                    const FXP fxpPerpParam = PlacePointIn1D(pf.insideTessFactorCtx[parity[0]], perpendicularAxisPoint);
+                    SetTessellationParity(pf.insideTessFactorParity[parity[1]]);
+                    const int q = ((edge == 1) || (edge == 2)) ? p : endPoint[parity[1]] - (p - startPoint);
+                    const FXP fxpParam = PlacePointIn1D(pf.insideTessFactorCtx[parity[1]], q);
+                    if (parity[1]) return Uv(fxpPerpParam, fxpParam);
+                    return Uv(fxpParam, fxpPerpParam);
+                }
+                base += n;
+            }
+        }
+        // the degenerate row of points of even tessellation
+        const int k = idx - base;
+        if ((pf.numPointsForInsideTessFactor[U] > pf.numPointsForInsideTessFactor[V]) &&
+            (PARITY_EVEN == pf.insideTessFactorParity[V])) {
+            SetTessellationParity(pf.insideTessFactorParity[U]);
+            return Uv(PlacePointIn1D(pf.insideTessFactorCtx[U], numRings + k), FXP_ONE_HALF /*middle*/);
+        }
+        const int endPoint = pf.numPointsForInsideTessFactor[V] - 1 - numRings;
+        SetTessellationParity(pf.insideTessFactorParity[V]);
+        return Uv(FXP_ONE_HALF /*middle*/, PlacePointIn1D(pf.insideTessFactorCtx[V], endPoint - k));
+    }
+};
+)MSL";
+
+// The compute tessellator's kernels (after the core, `using namespace ps4tess`)
+static const char* const kKernels = R"MSL(
 struct Params {
     uint domain;
     uint partitioning;
@@ -1161,35 +1349,64 @@ kernel void ps4_tess_count(constant Params& p [[buffer(0)]], const device half* 
     counts[id] = uint2(uint(num_points), uint(num_indices));
 }
 
-// shortcut: one thread sums the patches in order; a parallel scan if patch counts make it slow.
+// One threadgroup (kOffsetsThreads threads at most): each thread sums a contiguous run of patches,
+// the threadgroup scans the run sums (Hillis-Steele), and each thread writes its patches' bases. A
+// patch is dropped when the points or indices of it and all patches before it exceed the capacity
+// (the suffix past the capacity; the caller grows the capacities from the feedback).
 kernel void ps4_tess_offsets(constant Params& p [[buffer(0)]], const device uint2* counts [[buffer(2)]],
                              device uint2* offsets [[buffer(3)]], device Result* result [[buffer(4)]],
-                             device atomic_uint* feedback [[buffer(7)]], uint id [[thread_position_in_grid]]) {
-    if (id != 0) return;
-    uint points = 0, indices = 0, needed_points = 0, needed_indices = 0, dropped = 0;
-    for (uint i = 0; i < p.patch_count; ++i) {
-        const uint2 c = counts[i];
-        needed_points += c.x;
-        needed_indices += c.y;
-        if (points + c.x > p.point_capacity || indices + c.y > p.index_capacity) {
-            offsets[i] = uint2(0xffffffffu);
-            dropped += 1;
-            continue;
-        }
-        offsets[i] = uint2(points, indices);
-        points += c.x;
-        indices += c.y;
+                             device atomic_uint* feedback [[buffer(7)]], uint tid [[thread_position_in_threadgroup]],
+                             uint tg [[threads_per_threadgroup]]) {
+    threadgroup uint2 sums[1024];
+    threadgroup atomic_uint dropped, first_dropped_index; // indices before the first dropped patch
+    const uint n = p.patch_count;
+    const uint run = (n + tg - 1) / tg;
+    const uint first = min(n, tid * run), last = min(n, first + run);
+    uint2 mine = uint2(0);
+    for (uint i = first; i < last; ++i) mine += counts[i];
+    sums[tid] = mine;
+    if (tid == 0) {
+        atomic_store_explicit(&dropped, 0u, memory_order_relaxed);
+        atomic_store_explicit(&first_dropped_index, 0xffffffffu, memory_order_relaxed);
     }
-    result->draw[0] = indices; // indexCount
-    result->draw[1] = 1;       // instanceCount
-    result->draw[2] = 0;       // indexStart
-    result->draw[3] = 0;       // baseVertex
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = 1; d < tg; d <<= 1) {
+        const uint2 add = tid >= d ? sums[tid - d] : uint2(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sums[tid] += add;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint2 base = sums[tid] - mine; // exclusive
+    uint mine_dropped = 0;
+    for (uint i = first; i < last; ++i) {
+        const uint2 c = counts[i];
+        if (base.x + c.x > p.point_capacity || base.y + c.y > p.index_capacity) {
+            offsets[i] = uint2(0xffffffffu);
+            if (!mine_dropped) atomic_fetch_min_explicit(&first_dropped_index, base.y, memory_order_relaxed);
+            mine_dropped += 1;
+        } else {
+            offsets[i] = base;
+        }
+        base += c;
+    }
+    if (mine_dropped) atomic_fetch_add_explicit(&dropped, mine_dropped, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    const uint2 total = sums[tg - 1];
+    const uint ndrop = atomic_load_explicit(&dropped, memory_order_relaxed);
+    // the kept patches are a prefix (the bases only grow): their indices are those before the first
+    // dropped patch, the smallest base of a dropped one
+    const uint kept_indices = ndrop ? atomic_load_explicit(&first_dropped_index, memory_order_relaxed) : total.y;
+    result->draw[0] = kept_indices; // indexCount
+    result->draw[1] = 1;            // instanceCount
+    result->draw[2] = 0;            // indexStart
+    result->draw[3] = 0;            // baseVertex
     result->draw[4] = p.base_instance;
-    result->dropped = dropped;
-    result->needed_points = needed_points;
-    result->needed_indices = needed_indices;
-    atomic_fetch_max_explicit(&feedback[0], needed_points, memory_order_relaxed);
-    atomic_fetch_max_explicit(&feedback[1], needed_indices, memory_order_relaxed);
+    result->dropped = ndrop;
+    result->needed_points = total.x;
+    result->needed_indices = total.y;
+    atomic_fetch_max_explicit(&feedback[0], total.x, memory_order_relaxed);
+    atomic_fetch_max_explicit(&feedback[1], total.y, memory_order_relaxed);
 }
 
 kernel void ps4_tess_emit(constant Params& p [[buffer(0)]], const device half* factors [[buffer(1)]],
@@ -1203,7 +1420,296 @@ kernel void ps4_tess_emit(constant Params& p [[buffer(0)]], const device half* f
 }
 )MSL";
 
-const char* KernelSource() { return kSource; }
+// ---- mesh tessellator (ps4_gnm_tessellator.h): what the object and the mesh stage share
+static const char* const kMeshShared = R"MSL(
+constant constexpr uint kMeshThreads = 128;
+constant constexpr uint kMaxMeshGroups = 1024;
+constant constexpr uint kHashSlots = 512;
+
+struct MeshParams {
+    uint domain;
+    uint partitioning;
+    uint output;
+    uint patch_count;
+    uint patches_per_object;
+    uint max_v;
+    uint max_p;
+    uint base_instance;
+    uint scratch_capacity; // point indices (ushort) the pre-stitch scratch holds
+    uint prestitch_max;    // patches of at most this many triangles are pre-stitched
+    uint pad0, pad1;
+};
+
+// The pre-stitch scratch (buffer(23)): a bump counter (ushorts used), then the point indices.
+constant constexpr uint kScratchHeaderUints = 4;
+constant constexpr uint kNotStitched = 0xffffffffu;
+
+// The object stage's mesh threadgroups. entries[g]: triangle count - 1 (bits 0-8), first triangle
+// (9-22), the whole patch in one threadgroup with its own point numbering (23), patch - first_patch (24-31).
+// scratch[i]: where patch first_patch + i's point indices start in the scratch (in ushorts after the
+// header; kNotStitched: the mesh stage stitches its triangles itself).
+struct Payload {
+    uint first_patch;
+    uint entries[kMaxMeshGroups];
+    uint scratch[32];
+};
+
+// The mesh threadgroups of one patch: their first triangles to starts[0, cap) (null: counted only);
+// with idx, all its triangles stitched there too (point indices of the patch, storage order).
+static void PackPatch(constant MeshParams& p, const device half* factors, uint patch, threadgroup ushort* starts,
+                      int cap, device ushort* idx, thread int& groups, thread int& triangles, thread int& points) {
+    Tessellator t;
+    t.Init(int(p.partitioning), int(p.output), int(p.domain));
+    t.m_tgIndices = starts;
+    t.m_devIdx = idx;
+    t.m_idxHi = cap;
+    t.m_unitMod = -1;
+    t.m_packMaxV = int(p.max_v);
+    t.m_packMaxP = int(p.max_p);
+    groups = 0;
+    triangles = 0;
+    points = 0;
+    if (p.domain == DOMAIN_TRI) {
+        ProcessedTri pf;
+        const device half* f = factors + patch * 4; // MTLTriangleTessellationFactorsHalf
+        t.TriProcessTessFactors(float(f[0]), float(f[1]), float(f[2]), float(f[3]), pf);
+        if (pf.bPatchCulled) return;
+        if (pf.bJustDoMinimumTessFactor) {
+            t.m_NumPoints = 3;
+            t.Pack(1);
+            if (idx) t.DefineClockwiseTriangle(0, 1, 2, 0);
+            t.m_NumIndices = 3;
+        } else {
+            t.TriGenerateConnectivity(pf);
+        }
+    } else {
+        ProcessedQuad pf;
+        const device half* f = factors + patch * 6; // MTLQuadTessellationFactorsHalf
+        t.QuadProcessTessFactors(float(f[0]), float(f[1]), float(f[2]), float(f[3]), float(f[4]), float(f[5]), pf);
+        if (pf.bPatchCulled) return;
+        if (pf.bJustDoMinimumTessFactor) {
+            t.m_NumPoints = 4;
+            t.Pack(2);
+            if (idx) {
+                t.DefineClockwiseTriangle(0, 1, 3, 0);
+                t.DefineClockwiseTriangle(1, 2, 3, 3);
+            }
+            t.m_NumIndices = 6;
+        } else {
+            t.QuadGenerateConnectivity(pf);
+        }
+    }
+    groups = t.m_packGroups;
+    triangles = t.m_NumIndices / 3;
+    points = t.m_NumPoints;
+}
+)MSL";
+
+// The object function (in the kernels' library): one thread per patch, patches_per_object patches
+// per threadgroup (one SIMD group). Patches whose groups do not fit kMaxMeshGroups are dropped and
+// counted; the caller lowers patches_per_object from the feedback.
+static const char* const kObject = R"MSL(
+[[object]] void ps4_tess_object(object_data Payload& payload [[payload]], mesh_grid_properties grid,
+                                constant MeshParams& p [[buffer(20)]], device atomic_uint* feedback [[buffer(21)]],
+                                const device half* factors [[buffer(22)]], device atomic_uint* scratch [[buffer(23)]],
+                                uint tid [[thread_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]]) {
+    threadgroup ushort starts[kMaxMeshGroups];
+    const uint first = tg * p.patches_per_object;
+    const uint patch = first + tid;
+    const bool mine = tid < p.patches_per_object && patch < p.patch_count;
+    int groups = 0, triangles = 0, points = 0;
+    if (mine) PackPatch(p, factors, patch, nullptr, 0, nullptr, groups, triangles, points);
+    const uint off = simd_prefix_exclusive_sum(uint(groups));
+    const uint kept = off + uint(groups) <= kMaxMeshGroups ? uint(groups) : 0u;
+    const uint kept_off = simd_prefix_exclusive_sum(kept);
+    const uint total = simd_sum(kept);
+    // pre-stitch: the small patches' triangles stitched here once (one thread per patch) into the
+    // scratch, so their mesh threadgroups only read them; space for the whole threadgroup's at once
+    const uint pre = (kept && uint(triangles) <= p.prestitch_max) ? 3u * uint(triangles) : 0u;
+    const uint pre_off = simd_prefix_exclusive_sum(pre);
+    const uint pre_total = simd_sum(pre);
+    uint base = 0;
+    if (tid == 0 && pre_total) {
+        base = atomic_fetch_add_explicit(&scratch[0], pre_total, memory_order_relaxed);
+        atomic_fetch_max_explicit(&feedback[6], base + pre_total, memory_order_relaxed);
+    }
+    base = simd_broadcast(base, 0);
+    const bool stitched = pre && base + pre_total <= p.scratch_capacity;
+    if (mine) atomic_fetch_add_explicit(&feedback[4], 1u, memory_order_relaxed);
+    if (groups > 0) {
+        atomic_fetch_max_explicit(&feedback[0], uint(groups), memory_order_relaxed);
+        if (!kept) atomic_fetch_add_explicit(&feedback[1], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&feedback[3], uint(triangles), memory_order_relaxed);
+        atomic_fetch_add_explicit(&feedback[5], uint(groups), memory_order_relaxed);
+    }
+    if (kept) {
+        device ushort* idx = stitched ? (device ushort*)(scratch + kScratchHeaderUints) + base + pre_off : nullptr;
+        PackPatch(p, factors, patch, starts + kept_off, int(kept), idx, groups, triangles, points);
+        const uint whole = (kept == 1u && uint(points) <= p.max_v) ? (1u << 23) : 0u;
+        for (uint i = 0; i < kept; ++i) {
+            const uint t0 = starts[kept_off + i];
+            const uint t1 = i + 1u < kept ? uint(starts[kept_off + i + 1u]) : uint(triangles);
+            payload.entries[kept_off + i] = (t1 - t0 - 1u) | (t0 << 9) | whole | (tid << 24);
+        }
+    }
+    payload.scratch[tid] = stitched ? base + pre_off : kNotStitched;
+    if (tid == 0) {
+        payload.first_patch = first;
+        grid.set_threadgroups_per_grid(uint3(total, 1, 1));
+    }
+}
+)MSL";
+
+// The mesh stage's part (PS4TESS_DOMAIN, _PARTITIONING, _OUTPUT, _MAX_V, _MAX_P defined before).
+// Each thread stitches every kMeshThreads-th unit of the patch, the units' triangles in the
+// threadgroup's range go to idx (point indices of the patch); the points are numbered locally in
+// first-use order of a hash of them (or by the patch's own numbering when one threadgroup holds
+// the whole patch), then every local point is evaluated once (MeshPoint + the domain shader).
+static const char* const kMeshStage = R"MSL(
+#if PS4TESS_DOMAIN == 0
+typedef ProcessedTri MeshProcessed;
+#else
+typedef ProcessedQuad MeshProcessed;
+#endif
+
+struct MeshShared {
+    ushort idx[3 * PS4TESS_MAX_P];
+    ushort corner_slot[3 * PS4TESS_MAX_P];
+    atomic_uint keys[kHashSlots];
+    ushort slot_local[kHashSlots];
+    ushort global_of[PS4TESS_MAX_V];
+    uint scan[kMeshThreads / 32];
+};
+
+struct MeshState {
+    Tessellator t;
+    MeshProcessed pf;
+    uint patch;
+    uint num_vertices;
+    uint num_indices;
+    bool whole;
+};
+
+static void MeshBegin(thread MeshState& s, threadgroup MeshShared& sh, const object_data Payload& pl,
+                      const device half* factors, device atomic_uint* feedback, const device uint* scratch, uint group,
+                      uint tid) {
+    const uint e = pl.entries[group];
+    const uint count = (e & 0x1ffu) + 1u, t0 = (e >> 9) & 0x3fffu;
+    s.patch = pl.first_patch + (e >> 24);
+    s.whole = ((e >> 23) & 1u) != 0u;
+    s.t.Init(PS4TESS_PARTITIONING, PS4TESS_OUTPUT, PS4TESS_DOMAIN);
+    s.t.m_patch = s.patch;
+#if PS4TESS_DOMAIN == 0
+    const device half* f = factors + s.patch * 4;
+    s.t.TriProcessTessFactors(float(f[0]), float(f[1]), float(f[2]), float(f[3]), s.pf);
+    const int num_points = s.pf.bJustDoMinimumTessFactor ? 3 : s.t.m_NumPoints;
+#else
+    const device half* f = factors + s.patch * 6;
+    s.t.QuadProcessTessFactors(float(f[0]), float(f[1]), float(f[2]), float(f[3]), float(f[4]), float(f[5]), s.pf);
+    const int num_points = s.pf.bJustDoMinimumTessFactor ? 4 : s.t.m_NumPoints;
+#endif
+    for (uint i = tid; i < kHashSlots; i += kMeshThreads)
+        atomic_store_explicit(&sh.keys[i], 0xffffffffu, memory_order_relaxed);
+    const uint stitched = pl.scratch[e >> 24];
+    if (stitched != kNotStitched) { // the object stage stitched the patch: this threadgroup's triangles
+        const device ushort* src = (const device ushort*)(scratch + kScratchHeaderUints) + stitched + 3u * t0;
+        for (uint c = tid; c < 3u * count; c += kMeshThreads) sh.idx[c] = src[c];
+    } else if (s.pf.bJustDoMinimumTessFactor) {
+        s.t.m_tgIndices = sh.idx;
+        s.t.m_idxLo = int(3u * t0);
+        s.t.m_idxHi = int(3u * (t0 + count));
+        if (tid == 0) {
+#if PS4TESS_DOMAIN == 0
+            s.t.DefineClockwiseTriangle(0, 1, 2, 0);
+#else
+            s.t.DefineClockwiseTriangle(0, 1, 3, 0);
+            s.t.DefineClockwiseTriangle(1, 2, 3, 3);
+#endif
+        }
+    } else {
+        s.t.m_tgIndices = sh.idx;
+        s.t.m_idxLo = int(3u * t0);
+        s.t.m_idxHi = int(3u * (t0 + count));
+        s.t.m_unitMod = int(kMeshThreads);
+        s.t.m_unitRem = int(tid);
+#if PS4TESS_DOMAIN == 0
+        s.t.TriGenerateConnectivity(s.pf);
+#else
+        s.t.QuadGenerateConnectivity(s.pf);
+#endif
+    }
+    s.num_indices = 3u * count;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s.whole) {
+        s.num_vertices = uint(num_points);
+        return;
+    }
+    for (uint c = tid; c < s.num_indices; c += kMeshThreads) {
+        const uint key = sh.idx[c];
+        uint slot = (key * 2654435761u) >> 23; // kHashSlots = 512
+        for (;;) {
+            uint expected = 0xffffffffu;
+            if (atomic_compare_exchange_weak_explicit(&sh.keys[slot], &expected, key, memory_order_relaxed,
+                                                      memory_order_relaxed))
+                break;
+            if (expected == key) break;
+            if (expected != 0xffffffffu) slot = (slot + 1u) & (kHashSlots - 1u);
+        }
+        sh.corner_slot[c] = ushort(slot);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint per = kHashSlots / kMeshThreads;
+    uint mine = 0;
+    for (uint i = 0; i < per; ++i)
+        mine += atomic_load_explicit(&sh.keys[tid * per + i], memory_order_relaxed) != 0xffffffffu ? 1u : 0u;
+    const uint simd_off = simd_prefix_exclusive_sum(mine);
+    const uint simd_total = simd_sum(mine);
+    if ((tid & 31u) == 0u) sh.scan[tid >> 5] = simd_total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = simd_off, total = 0;
+    for (uint w = 0; w < kMeshThreads / 32; ++w) {
+        if (w < (tid >> 5)) base += sh.scan[w];
+        total += sh.scan[w];
+    }
+    for (uint i = 0; i < per; ++i) {
+        const uint slot = tid * per + i;
+        const uint key = atomic_load_explicit(&sh.keys[slot], memory_order_relaxed);
+        if (key == 0xffffffffu) continue;
+        sh.slot_local[slot] = ushort(base);
+        if (base < PS4TESS_MAX_V) sh.global_of[base] = ushort(key);
+        base++;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (total > PS4TESS_MAX_V) { // the packing's bound did not hold: dropped, counted
+        if (tid == 0) atomic_fetch_add_explicit(&feedback[2], 1u, memory_order_relaxed);
+        s.num_vertices = 0;
+        s.num_indices = 0;
+        return;
+    }
+    for (uint c = tid; c < s.num_indices; c += kMeshThreads) sh.idx[c] = sh.slot_local[sh.corner_slot[c]];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s.num_vertices = total;
+}
+
+// Local point v as the compute tessellator's domain point: (u, v, w, patch), quads w = 0.
+static float4 MeshPoint(thread MeshState& s, threadgroup const MeshShared& sh, uint v) {
+    const int idx = s.whole ? int(v) : int(sh.global_of[v]);
+#if PS4TESS_DOMAIN == 0
+    const float2 uv = s.t.TriPointAt(s.pf, idx);
+    return float4(uv.x, uv.y, 1.0f - uv.x - uv.y, as_type<float>(s.patch));
+#else
+    const float2 uv = s.t.QuadPointAt(s.pf, idx);
+    return float4(uv.x, uv.y, 0.0f, as_type<float>(s.patch));
+#endif
+}
+)MSL";
+
+const char* KernelSource() {
+    static const std::string src = std::string("#include <metal_stdlib>\nusing namespace metal;\nnamespace ps4tess {\n") +
+                                   kCore + kMeshShared + "} // namespace ps4tess\nusing namespace ps4tess;\n" + kKernels +
+                                   kObject;
+    return src.c_str();
+}
 
 bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why) {
     MTLCompileOptions* opts = [MTLCompileOptions new];
@@ -1213,7 +1719,7 @@ bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why) {
     opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
     NSError* err = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:@(kSource) options:opts error:&err];
+    id<MTLLibrary> lib = [device newLibraryWithSource:@(KernelSource()) options:opts error:&err];
     if (!lib) {
         if (why) *why = err ? err.localizedDescription.UTF8String : "the tessellator library did not compile";
         return false;
@@ -1232,7 +1738,157 @@ bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why) {
     out->count = pso[0];
     out->offsets = pso[1];
     out->emit = pso[2];
+    out->object = [lib newFunctionWithName:@"ps4_tess_object"];
     return true;
+}
+
+// ---- the mesh function from the pull variant of a domain shader
+
+namespace {
+
+std::string Trim(const std::string& s) {
+    const size_t b = s.find_first_not_of(" \t\n");
+    if (b == std::string::npos) return {};
+    const size_t e = s.find_last_not_of(" \t\n");
+    return s.substr(b, e - b + 1);
+}
+
+// Entry point arguments: split at the commas outside <>, (), [].
+std::vector<std::string> SplitArgs(const std::string& args) {
+    std::vector<std::string> out;
+    int depth = 0;
+    size_t from = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const char c = args[i];
+        if (c == '<' || c == '(' || c == '[') depth++;
+        else if (c == '>' || c == ')' || c == ']') depth--;
+        else if (c == ',' && depth == 0) {
+            out.push_back(Trim(args.substr(from, i - from)));
+            from = i + 1;
+        }
+    }
+    const std::string last = Trim(args.substr(from));
+    if (!last.empty()) out.push_back(last);
+    return out;
+}
+
+// The declared name: the identifier at the end of the declaration.
+std::string DeclName(const std::string& decl) {
+    size_t e = decl.size();
+    while (e > 0 && (isalnum((unsigned char)decl[e - 1]) || decl[e - 1] == '_')) --e;
+    return decl.substr(e);
+}
+
+} // namespace
+
+bool MakeMeshSource(const std::string& ds_pull, const MeshConfig& cfg, std::string* out, std::string* why) {
+    auto fail = [&](const char* w) {
+        if (why) *why = w;
+        return false;
+    };
+    if (cfg.output == kPoints) return fail("point output (the mesh stage draws triangles)");
+    const std::string head = "vertex main0_out main0(";
+    const size_t entry = ds_pull.find(head);
+    if (entry == std::string::npos || ds_pull.find(head, entry + 1) != std::string::npos)
+        return fail("no single `vertex main0_out main0(` entry point");
+    const size_t args_begin = entry + head.size();
+    const size_t args_end = ds_pull.find(")\n{\n", args_begin);
+    if (args_end == std::string::npos) return fail("entry point arguments not found");
+    const std::string point_line = "    const float4 spvTessPoint = spvTessDomain[spvTessVertex];\n";
+    const size_t body = args_end + 4;
+    // the domain point read: the body's first statement, or after declarations the renderer put at
+    // the function's start (the loop budget, ps4_gnm_loop_budget.h)
+    const size_t point = ds_pull.find(point_line, body);
+    if (point == std::string::npos || ds_pull.find(point_line, point + 1) != std::string::npos ||
+        ds_pull.substr(body, point - body).find_first_of("{}") != std::string::npos)
+        return fail("not a pull variant (no domain point read)");
+
+    std::string helper_params, entry_args, call_args;
+    const auto append = [](std::string& list, const std::string& item) {
+        if (!list.empty()) list += ", ";
+        list += item;
+    };
+    for (const std::string& a : SplitArgs(ds_pull.substr(args_begin, args_end - args_begin))) {
+        const size_t attr = a.find("[[");
+        const std::string decl = Trim(a.substr(0, attr));
+        const std::string at = attr == std::string::npos ? "" : a.substr(attr);
+        const std::string name = DeclName(decl);
+        if (name == "spvTessDomain" || name == "spvTessVertex") continue;
+        if (name.empty()) return fail("an entry point argument without a name");
+        if (at.find("[[instance_id]]") != std::string::npos || at.find("[[base_instance]]") != std::string::npos) {
+            append(helper_params, decl);
+            append(call_args, "spvTessParams.base_instance");
+            continue;
+        }
+        if (at.find("[[base_vertex]]") != std::string::npos) {
+            append(helper_params, decl);
+            append(call_args, "0u");
+            continue;
+        }
+        if (at.find("[[stage_in]]") != std::string::npos || at.find("[[vertex_id]]") != std::string::npos ||
+            at.find("amplification") != std::string::npos)
+            return fail("a vertex-stage input the mesh stage does not have");
+        if (at.find("[[buffer(20)]]") != std::string::npos || at.find("[[buffer(21)]]") != std::string::npos ||
+            at.find("[[buffer(22)]]") != std::string::npos || at.find("[[buffer(23)]]") != std::string::npos)
+            return fail("the domain shader binds a mesh tessellator buffer slot");
+        append(helper_params, decl);
+        append(entry_args, a);
+        append(call_args, name);
+    }
+    append(helper_params, "float4 spvTessPoint");
+    append(call_args, "ps4tess::MeshPoint(spvTessState, spvTessShared, spvTessV)");
+
+    std::string src = ds_pull.substr(0, entry);
+    src += "static inline main0_out spvTessDS(" + helper_params + ")\n{\n";
+    src += ds_pull.substr(body, point - body);
+    src += ds_pull.substr(point + point_line.size());
+    char defs[256];
+    snprintf(defs, sizeof(defs),
+             "\n#define PS4TESS_DOMAIN %u\n#define PS4TESS_PARTITIONING %u\n#define PS4TESS_OUTPUT %u\n"
+             "#define PS4TESS_MAX_V %u\n#define PS4TESS_MAX_P %u\n",
+             cfg.domain, cfg.partitioning, cfg.output, cfg.max_v, MeshMaxPrimitives(cfg.max_v));
+    src += defs;
+    src += "namespace ps4tess {\n";
+    src += kCore;
+    src += kMeshShared;
+    src += kMeshStage;
+    src += "} // namespace ps4tess\n\n";
+    std::string margs = "metal::mesh<main0_out, void, PS4TESS_MAX_V, PS4TESS_MAX_P, metal::topology::triangle> spvTessMesh, "
+                        "const object_data ps4tess::Payload& spvTessPayload [[payload]]";
+    if (!entry_args.empty()) margs += ", " + entry_args;
+    margs += ", constant ps4tess::MeshParams& spvTessParams [[buffer(20)]], device atomic_uint* spvTessFeedback "
+             "[[buffer(21)]], const device half* spvTessFactors [[buffer(22)]], const device uint* spvTessScratch "
+             "[[buffer(23)]], uint spvTessTid "
+             "[[thread_index_in_threadgroup]], uint spvTessGroup [[threadgroup_position_in_grid]]";
+    if (cfg.capture)
+        margs += ", device atomic_uint* spvTessCapture [[buffer(25)]], device float4* spvTessCaptured [[buffer(26)]]";
+    src += "[[mesh]] void main0(" + margs + ")\n{\n";
+    src += "    threadgroup ps4tess::MeshShared spvTessShared;\n"
+           "    ps4tess::MeshState spvTessState;\n"
+           "    ps4tess::MeshBegin(spvTessState, spvTessShared, spvTessPayload, spvTessFactors, spvTessFeedback, "
+           "spvTessScratch, spvTessGroup, spvTessTid);\n"
+           "    for (uint spvTessV = spvTessTid; spvTessV < spvTessState.num_vertices; spvTessV += ps4tess::kMeshThreads)\n"
+           "        spvTessMesh.set_vertex(spvTessV, spvTessDS(" + call_args + "));\n"
+           "    for (uint spvTessI = spvTessTid; spvTessI < spvTessState.num_indices; spvTessI += ps4tess::kMeshThreads)\n"
+           "        spvTessMesh.set_index(spvTessI, uchar(spvTessShared.idx[spvTessI]));\n"
+           "    if (spvTessTid == 0) spvTessMesh.set_primitive_count(spvTessState.num_indices / 3u);\n";
+    if (cfg.capture)
+        src += "    for (uint spvTessT = spvTessTid; spvTessT < spvTessState.num_indices / 3u; spvTessT += ps4tess::kMeshThreads) {\n"
+               "        const uint spvTessSlot = atomic_fetch_add_explicit(&spvTessCapture[0], 1u, memory_order_relaxed);\n"
+               "        if (spvTessSlot >= atomic_load_explicit(&spvTessCapture[1], memory_order_relaxed)) continue;\n"
+               "        for (uint k = 0; k < 3u; ++k)\n"
+               "            spvTessCaptured[spvTessSlot * 3u + k] = ps4tess::MeshPoint(spvTessState, spvTessShared, "
+               "spvTessShared.idx[spvTessT * 3u + k]);\n"
+               "    }\n";
+    src += "}\n";
+    *out = std::move(src);
+    return true;
+}
+
+uint32_t PatchesPerObject(const MeshFeedback& fb) {
+    uint32_t n = kObjectThreads;
+    while (n > 1 && (uint64_t)n * fb.max_groups_per_patch > kMaxMeshGroups) n >>= 1;
+    return n;
 }
 
 } // namespace ps4gnm_tess

@@ -137,7 +137,8 @@ std::vector<uint8_t> Draw(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrar
         [e dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [e setComputePipelineState:k.offsets];
-        [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        const NSUInteger scan = OffsetsThreads(4, (uint32_t)k.offsets.maxTotalThreadsPerThreadgroup);
+        [e dispatchThreads:MTLSizeMake(scan, 1, 1) threadsPerThreadgroup:MTLSizeMake(scan, 1, 1)];
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [e setComputePipelineState:k.emit];
         [e dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
@@ -222,7 +223,8 @@ std::vector<uint8_t> DrawMetal4(ps4gnm::Metal4Backend& be, id<MTLLibrary> lib, c
     be.DispatchThreads(MTLSizeMake(4, 1, 1), MTLSizeMake(4, 1, 1));
     be.Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
     be.SetComputePipeline(k.offsets);
-    be.DispatchThreads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    const uint32_t scan = OffsetsThreads(4, (uint32_t)k.offsets.maxTotalThreadsPerThreadgroup);
+    be.DispatchThreads(MTLSizeMake(scan, 1, 1), MTLSizeMake(scan, 1, 1));
     be.Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
     be.SetComputePipeline(k.emit);
     be.DispatchThreads(MTLSizeMake(4, 1, 1), MTLSizeMake(4, 1, 1));
@@ -268,6 +270,83 @@ std::vector<uint8_t> DrawMetal4(ps4gnm::Metal4Backend& be, id<MTLLibrary> lib, c
 
 } // namespace
 
+// ps4_tess_offsets (one threadgroup scan) against a CPU prefix sum: n patches of pseudo-random
+// counts, with and without a capacity that drops a suffix; widths 1 (the old serial kernel's work
+// on one thread) and OffsetsThreads. Prints the GPU time of both widths (real draws: up to a few
+// thousand patches).
+int TestOffsets(id<MTLDevice> dev, id<MTLCommandQueue> q, const Kernels& k) {
+    int failures = 0;
+    for (uint32_t n : {1u, 5u, 33u, 1000u, 4096u, 20000u}) {
+        std::vector<uint32_t> c(2 * n);
+        uint32_t seed = 12345u + n;
+        for (uint32_t i = 0; i < n; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            const uint32_t pts = (seed >> 8) % 300;
+            c[2 * i] = pts;
+            c[2 * i + 1] = pts ? pts * 3 + (seed & 7) : 0; // zero-factor (culled) patches too
+        }
+        uint64_t all_p = 0, all_i = 0;
+        for (uint32_t i = 0; i < n; ++i) all_p += c[2 * i], all_i += c[2 * i + 1];
+        for (int capped = 0; capped < 2; ++capped) {
+            const uint32_t cap_p = capped ? (uint32_t)(all_p / 2) : (uint32_t)all_p + 1;
+            const uint32_t cap_i = capped ? (uint32_t)(all_i / 2) : (uint32_t)all_i + 1;
+            const uint32_t widths[2] = {1u, OffsetsThreads(n, (uint32_t)k.offsets.maxTotalThreadsPerThreadgroup)};
+            double ms[2] = {0, 0};
+            for (int w = 0; w < 2; ++w) {
+                Params p{kTriangle, kInteger, kTrianglesCw, n, cap_p, cap_i, 7, 0};
+                id<MTLBuffer> counts = [dev newBufferWithBytes:c.data() length:c.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> offsets = [dev newBufferWithLength:n * 8 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> result = [dev newBufferWithLength:sizeof(Result) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> feedback = [dev newBufferWithLength:sizeof(Feedback) options:MTLResourceStorageModeShared];
+                memset(feedback.contents, 0, sizeof(Feedback));
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                [e setComputePipelineState:k.offsets];
+                [e setBytes:&p length:sizeof(p) atIndex:kParamsSlot];
+                [e setBuffer:counts offset:0 atIndex:kCountsSlot];
+                [e setBuffer:offsets offset:0 atIndex:kOffsetsSlot];
+                [e setBuffer:result offset:0 atIndex:kResultSlot];
+                [e setBuffer:feedback offset:0 atIndex:kFeedbackSlot];
+                for (int rep = 0; rep < 20; ++rep) // GPU time of 20 runs (the same output)
+                    [e dispatchThreads:MTLSizeMake(widths[w], 1, 1) threadsPerThreadgroup:MTLSizeMake(widths[w], 1, 1)];
+                [e endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                ms[w] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 / 20;
+                const uint32_t* o = (const uint32_t*)offsets.contents;
+                const Result* r = (const Result*)result.contents;
+                uint64_t bp = 0, bi = 0, kept_i = 0;
+                uint32_t dropped = 0;
+                bool ok = true, past = false;
+                for (uint32_t i = 0; i < n && ok; ++i) {
+                    const bool drop = past || bp + c[2 * i] > cap_p || bi + c[2 * i + 1] > cap_i;
+                    past = drop;
+                    if (drop) {
+                        dropped++;
+                        ok = o[2 * i] == 0xffffffffu && o[2 * i + 1] == 0xffffffffu;
+                    } else {
+                        ok = o[2 * i] == bp && o[2 * i + 1] == bi;
+                        kept_i += c[2 * i + 1];
+                    }
+                    bp += c[2 * i];
+                    bi += c[2 * i + 1];
+                }
+                ok = ok && r->dropped == dropped && r->draw[0] == kept_i && r->draw[1] == 1 && r->draw[4] == 7 &&
+                     r->needed_points == all_p && r->needed_indices == all_i &&
+                     ((const Feedback*)feedback.contents)->max_points == all_p;
+                if (!ok) {
+                    failures++;
+                    printf("FAIL offsets: n %u capped %d width %u (dropped %u/%u, indices %u/%llu)\n", n, capped,
+                           widths[w], r->dropped, dropped, r->draw[0], (unsigned long long)kept_i);
+                }
+            }
+            printf("ok offsets n %u%s: serial %.4f ms, scan width %u %.4f ms\n", n, capped ? " (capped)" : "", ms[0],
+                   widths[1], ms[1]);
+        }
+    }
+    return failures;
+}
+
 int main() {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) {
@@ -299,7 +378,7 @@ int main() {
         {kQuad, kFractionalOdd, false, {{1.5f, 2.25f, 3.75f, 4.5f, 5.5f, 2.5f}, {5.1f, 1.0f, 9.9f, 2.2f, 3.3f, 7.7f}, {1, 1, 1, 1, 1, 1}, {13.3f, 7.7f, 3.3f, 11.1f, 6.6f, 4.4f}}},
         {kQuad, kFractionalEven, true, {{2.5f, 3.25f, 4.75f, 5.5f, 6.5f, 3.5f}, {6.1f, 2.0f, 9.9f, 3.2f, 4.3f, 8.7f}, {2, 2, 2, 2, 2, 2}, {14.3f, 8.7f, 4.3f, 12.1f, 7.6f, 5.4f}}},
     };
-    int failures = 0;
+    int failures = TestOffsets(dev, q, k);
     for (const Case& c : cases) {
         size_t lit_any = 0;
         for (MTLWinding front : {MTLWindingClockwise, MTLWindingCounterClockwise}) {

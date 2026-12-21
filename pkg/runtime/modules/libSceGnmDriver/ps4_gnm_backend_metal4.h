@@ -22,7 +22,9 @@
 #include <vector>
 
 #include "ps4_gnm_backend.h"
+#include "ps4_gnm_dispatch_batch.h"
 #include "ps4_gnm_gpu_opt.h"
+#include "ps4_gnm_pass_times.h"
 #include "ps4_gnm_residency.h"
 
 namespace ps4gnm {
@@ -89,6 +91,10 @@ public:
     // with compute (ps4_gnm_tessellator.h)
     void SetTessellationFactorBuffer(id<MTLBuffer>, uint64_t, uint64_t) override;
     void DrawPatches(uint32_t, uint32_t, uint32_t, id<MTLBuffer>, uint64_t, uint32_t, uint32_t) override;
+    void DrawMesh(uint32_t object_groups, uint32_t object_threads, uint32_t mesh_threads) override;
+    uint32_t TimestampSlots() const override { return kTimestampSlots; }
+    bool Timestamp(uint32_t index) override;
+    bool ReadTimestamps(uint32_t first, uint32_t n, uint64_t* ns) override;
     void Dispatch(MTLSize groups, MTLSize tpt) override;
     void DispatchThreads(MTLSize threads, MTLSize tpt) override;
     void DispatchIndirect(id<MTLBuffer> args, uint64_t off, MTLSize tpt) override;
@@ -101,6 +107,8 @@ public:
                            id<MTLTexture> dst, uint32_t dst_slice, uint32_t dst_level, MTLOrigin dst_origin) override;
     void CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
                              uint64_t dst_off, uint32_t src_slice, MTLOrigin origin) override;
+    bool CopyDepthPlane(bool to_texture, id<MTLBuffer> buf, uint64_t off, uint64_t row_bytes, uint64_t image_bytes,
+                        MTLSize size, id<MTLTexture> tex, uint32_t slice, bool stencil) override;
     void CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes, MTLSize size,
                              id<MTLTexture> dst, uint32_t slice, uint32_t level, MTLOrigin origin) override;
 
@@ -206,6 +214,11 @@ private:
         uint32_t tracked = 0, unwritten = 0;
         id<MTL4ArgumentTable> table[3] = {}; // GnmStage order
         uint64_t base[3][31] = {};           // gpuAddress bound at each buffer slot (BindBufferOffset)
+        // dispatch batching: the compute pipeline last set, the compute table's contents (only kept
+        // while batching is on) and the deferred dispatches of the open compute encoder
+        id<MTLComputePipelineState> cpso = nil;
+        ps4gnm_batch::Slots mirror;
+        ps4gnm_batch::Batch<id<MTLComputePipelineState>> defer;
         // QueueSignal after work not committed yet: issued right after this part's commit
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> signals;
     };
@@ -279,6 +292,19 @@ private:
     uint64_t BytesAddress(const void* p, size_t n); // the bytes arena: a resident address holding p[0, n)
 
     id<MTLDevice> dev_ = nil;
+    // GPU timestamps (Timestamp): made at the first; ticks per second of the GPU's timestamps
+    static constexpr uint32_t kTimestampSlots = 1024;
+    id<MTL4CounterHeap> timestamps_ = nil;
+    uint64_t timestamp_hz_ = 0;
+    // PS4_GNM_PASS_TIMES (ps4_gnm_pass_times.h): the sampler, the open encoder's start slot and label
+    PassTimes pass_times_{PassTimes::Parse(getenv("PS4_GNM_PASS_TIMES"), getenv("PS4_GNM_PASS_TIMES_EVERY_S"),
+                                           getenv("PS4_GNM_PASS_TIMES_MAX"), getenv("PS4_GNM_TESS_TIMES"),
+                                           getenv("PS4_GNM_PASS_TIMES_FROM_S")),
+                          kTimestampSlots};
+    uint32_t pass_slot_ = ~0u;
+    std::string pass_label_;
+    void PassStart(const char* label);
+    void PassEnd();
     id<MTL4CommandQueue> queue_ = nil;
     id<MTL4CommandQueue> async_queue_ = nil;
     id<MTLCommandQueue> side_queue_ = nil;
@@ -340,6 +366,22 @@ private:
     std::deque<Chunk> chunks_busy_;
     std::vector<id<MTLBuffer>> chunks_free_;
     bool full_barriers_ = false, no_barriers_ = false;
+    // dispatch batching (PS4_GNM_DEFER_DISPATCH=0 refuses DeferBegin)
+    bool defer_on_ = !(getenv("PS4_GNM_DEFER_DISPATCH") && getenv("PS4_GNM_DEFER_DISPATCH")[0] == '0');
+    bool defer_keep_ = false;
+    uint64_t defer_flushes_ = 0, defer_items_ = 0, defer_barriers_saved_ = 0;
+    void FlushDeferred(TargetState& x);
+    bool Recording(const TargetState& x) const { return x.defer.Recording() && x.cenc; }
+
+public:
+    bool DeferBegin() override;
+    void DeferEnd() override;
+    void DeferKeep(bool on) override { defer_keep_ = on; }
+    void DeferFlush() override { FlushDeferred(Cur()); }
+    bool OpenSerial() const override { return Cur().cenc && Cur().serial; }
+    bool DeferConfigured() const override { return defer_on_ && !full_barriers_ && !no_barriers_; }
+
+private:
     // allocators_: live (created - released); GnmBackendStats::allocators
     std::atomic<uint64_t> commits_{0}, split_commits_{0}, allocators_{0}, resets_{0}, created_{0}, released_{0};
     std::atomic<uint64_t> alloc_bytes_{0}; // GnmBackendStats::allocator_bytes (read by any thread)

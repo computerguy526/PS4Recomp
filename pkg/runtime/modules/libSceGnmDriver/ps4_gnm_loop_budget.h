@@ -9,7 +9,10 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include <stdlib.h>
+
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ps4gnm {
@@ -17,6 +20,40 @@ namespace ps4gnm {
 // shortcut: one fixed budget per invocation, far above what the shaders seen so far need; a title
 // that legitimately loops longer needs PS4_GNM_LOOP_BUDGET (0: no budget).
 constexpr uint32_t kShaderLoopBudget = 1u << 16;
+
+// Per-shader budgets: "<text hash>:<n>[,<text hash>:<n>...]" (PS4_GNM_LOOP_BUDGET_SHADERS), the hash
+// as the "loop budget exhausted (msl <hash> ...)" log names the text (hex, 0x optional), n >= 1. For a guest
+// kernel that spins on a value only the CPU writes after its command buffer is done, so it can only ever
+// leave by the budget: the kernel then does the same with a small budget, without ~65k idle iterations. A
+// hash that is no longer made (another translator) matches nothing: the default budget, never none.
+// Malformed entries are skipped.
+using LoopBudgets = std::unordered_map<uint64_t, uint32_t>;
+inline LoopBudgets ParseLoopBudgets(const char* s) {
+    LoopBudgets out;
+    if (!s) return out;
+    while (*s) {
+        while (*s == ',' || *s == ' ') ++s;
+        if (!*s) break;
+        char* end = nullptr;
+        const unsigned long long h = strtoull(s, &end, 16);
+        bool ok = end != s && *end == ':';
+        unsigned long n = 0;
+        if (ok) {
+            const char* at = end + 1;
+            n = strtoul(at, &end, 0);
+            ok = end != at && n >= 1 && n <= 0xffffffffu && (*end == ',' || *end == 0 || *end == ' ');
+        }
+        if (ok) out[(uint64_t)h] = (uint32_t)n;
+        while (*end && *end != ',') ++end; // skip the rest of a malformed entry
+        s = end;
+    }
+    return out;
+}
+inline uint32_t LoopBudgetFor(const LoopBudgets& list, uint64_t id, uint32_t fallback) {
+    if (!fallback) return 0; // no budget at all (PS4_GNM_LOOP_BUDGET=0) stays that way
+    auto it = list.find(id);
+    return it == list.end() ? fallback : it->second;
+}
 
 // msl (as SPIRV-Cross writes it: braces on their own lines) with the budget added to every loop.
 // log: also report an exhausted budget with os_log (compile with enableLogging). Loops with a

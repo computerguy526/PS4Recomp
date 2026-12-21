@@ -59,7 +59,7 @@ public:
     static std::shared_ptr<EncoderTimes> Make(id<MTLDevice> dev);
     std::shared_ptr<Cmd> Begin();
     static void Attach(Cmd& c, MTLRenderPassDescriptor* d, NSString* label);
-    static void Attach(Cmd& c, MTLComputePassDescriptor* d);
+    static void Attach(Cmd& c, MTLComputePassDescriptor* d, const char* label = nullptr);
     static void Attach(Cmd& c, MTLBlitPassDescriptor* d);
     // After the command buffer's work completed (any thread).
     void Finish(const std::shared_ptr<Cmd>& c);
@@ -137,8 +137,8 @@ inline void EncoderTimes::Attach(Cmd& c, MTLRenderPassDescriptor* d, NSString* l
     a.endOfFragmentSampleIndex = i + 3;
 }
 
-inline void EncoderTimes::Attach(Cmd& c, MTLComputePassDescriptor* d) {
-    const int i = AddEncoder(c, false, "compute");
+inline void EncoderTimes::Attach(Cmd& c, MTLComputePassDescriptor* d, const char* label) {
+    const int i = AddEncoder(c, false, label ? label : "compute");
     if (i < 0) return;
     MTLComputePassSampleBufferAttachmentDescriptor* a = d.sampleBufferAttachments[0];
     a.sampleBuffer = c.samples;

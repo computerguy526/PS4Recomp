@@ -18,6 +18,7 @@
 
 // What ps4_gnmdriver.c links against and the writers do not use.
 int32_t sceKernelIsNeoMode(void) { return 0; }
+uint32_t ps4_gnm_core_clock_frequency(void) { return 800u; }
 bool ps4_equeue_exists(OrbisKernelEqueue eq) { return false; }
 int ps4_equeue_add_event(OrbisKernelEqueue eq, uint64_t ident, int16_t filter, uint16_t flags, uint32_t fflags,
                          int64_t data, uint64_t udata) { abort(); }

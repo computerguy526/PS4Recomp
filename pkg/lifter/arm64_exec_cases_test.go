@@ -894,3 +894,72 @@ func TestExecLockSplitOperands(t *testing.T) {
 	)
 	runExecCases(t, cases)
 }
+
+// DPPD / VDPPD (Intel SDM): imm8 bits 4-5 pick the products that enter the sum, bits 0-1 the
+// destination lanes that receive it, the others are zero; the VEX form clears bits 255:128. Run
+// against the native result for every imm8 (register and memory source, SSE and VEX forms), and
+// against fixed expected values.
+func TestExecDppd(t *testing.T) {
+	a := make([]byte, 16)
+	b := make([]byte, 16)
+	binary.LittleEndian.PutUint64(a[0:], math.Float64bits(1.5))
+	binary.LittleEndian.PutUint64(a[8:], math.Float64bits(-2.25))
+	binary.LittleEndian.PutUint64(b[0:], math.Float64bits(4))
+	binary.LittleEndian.PutUint64(b[8:], math.Float64bits(8))
+	regs := map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x100}
+	var cases []execCase
+	for imm := 0; imm < 256; imm += 1 {
+		ib := fmt.Sprintf("%02x", imm)
+		cases = append(cases,
+			execCase{name: "dppd xmm0, xmm1 " + ib, regs: regs, mem: map[int][]byte{0x100: a, 0x110: b},
+				code: []string{"0f2807", "0f284f10", "660f3a41c1" + ib, "0f114740"}}, // movaps xmm0,[rdi]; movaps xmm1,[rdi+16]; dppd; movups [rdi+0x40],xmm0
+			execCase{name: "dppd xmm0, [rdi+16] " + ib, regs: regs, mem: map[int][]byte{0x100: a, 0x110: b},
+				code: []string{"0f2807", "660f3a414710" + ib, "0f114740"}},
+			execCase{name: "vdppd xmm2, xmm0, xmm1 " + ib, regs: regs, mem: map[int][]byte{0x100: a, 0x110: b},
+				code: []string{"c5f81007", "c5f8104f10", "c4e37941d1" + ib, "c5f8115740"}},
+			execCase{name: "vdppd xmm2, xmm0, [rdi+16] " + ib, regs: regs, mem: map[int][]byte{0x100: a, 0x110: b},
+				code: []string{"c5f81007", "c4e3794157" + "10" + ib, "c5f8115740"}},
+		)
+	}
+	runExecCases(t, cases)
+
+	// fixed values: a = {1.5, -2.25}, b = {4, 8}: products {6, -18}
+	want := func(lo, hi float64) []byte {
+		o := make([]byte, 16)
+		binary.LittleEndian.PutUint64(o[0:], math.Float64bits(lo))
+		binary.LittleEndian.PutUint64(o[8:], math.Float64bits(hi))
+		return o
+	}
+	var exp []map[int][]byte
+	var fcases []execCase
+	for _, f := range []struct {
+		imm    int
+		lo, hi float64
+	}{{0x31, -12, 0}, {0x32, 0, -12}, {0x33, -12, -12}, {0x13, 6, 6}, {0x23, -18, -18}, {0x30, 0, 0}, {0xf3, -12, -12}, {0x03, 0, 0}} {
+		ib := fmt.Sprintf("%02x", f.imm)
+		fcases = append(fcases, execCase{name: "vdppd " + ib, regs: regs, mem: map[int][]byte{0x100: a, 0x110: b},
+			code: []string{"c5f81007", "c4e3794157" + "10" + ib, "c5f8115740"}})
+		exp = append(exp, map[int][]byte{0x140: want(f.lo, f.hi)})
+	}
+	// imm 0x13 selects only product 0 (6) for both lanes; 0x23 only product 1 (-18); 0xf3 both (-12)
+	runExecExpect(t, fcases, exp)
+}
+
+// VMOVNTPD / MOVNTPD store the register like an aligned MOVAPD (xmm: 16 bytes, ymm: 32).
+func TestExecMovntpd(t *testing.T) {
+	src := make([]byte, 32)
+	for i := range src {
+		src[i] = byte(0x11 * (i%15 + 1))
+	}
+	regs := map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x100}
+	cases := []execCase{
+		{name: "vmovntpd [rdi+0x40], xmm0", regs: regs, mem: map[int][]byte{0x100: src},
+			code: []string{"c5f81007", "c5f92b4740"}},
+		{name: "vmovntpd [rdi+0x40], ymm0", regs: regs, mem: map[int][]byte{0x100: src},
+			code: []string{"c5fc1007", "c5fd2b4740"}},
+		{name: "movntpd [rdi+0x40], xmm0", regs: regs, mem: map[int][]byte{0x100: src},
+			code: []string{"0f2807", "660f2b4740"}},
+	}
+	exp := []map[int][]byte{{0x140: src[:16]}, {0x140: src[:32]}, {0x140: src[:16]}}
+	runExecExpect(t, cases, exp)
+}

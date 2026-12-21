@@ -9,5 +9,5 @@ import "testing"
 // calibration and the choice among several controllers.
 func TestPadMap(t *testing.T) {
 	bin := buildHostC(t, "pad_map", "../runtime/modules/libScePad/ps4_pad_map.c")
-	runHostCases(t, bin, []string{"kind", "faces", "buttons", "triggers", "sticks", "touchpad", "select"})
+	runHostCases(t, bin, []string{"kind", "faces", "buttons", "triggers", "sticks", "touchpad", "select", "host"})
 }

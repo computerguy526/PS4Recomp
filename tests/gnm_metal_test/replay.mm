@@ -164,10 +164,25 @@ Result RunScript(const Rig& rig, uint32_t seed, Mode mode, int works) {
         switch (pick(12)) {
         case 0:
         case 1:
-        case 2:
             compute();
             dispatch();
             break;
+        case 2: { // a deferred group (tess pre-pass batching) in an encoder that is not serial
+            end();
+            be->BeginCompute(false);
+            be->DeferKeep(true);
+            dispatch(); // the LS: runs at once
+            be->DeferKeep(false);
+            const bool deferred = be->DeferBegin();
+            CHECK(deferred); // the replay thread answers as the backend would
+            be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
+            dispatch(); // the HS: recorded with its bindings, replayed at the flush
+            be->DeferEnd();
+            if (pick(2)) be->DeferFlush();
+            be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
+            end(); // flushes what is left
+            break;
+        }
         case 3: { // copies and fills
             end();
             be->BeginCopies();

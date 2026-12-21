@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include <strings.h>
 #include "ps4_settings_file.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,3 +109,9 @@ bool ps4_settings_file_load(const char *dir, const char *key, const char *base, 
     fclose(f);
     return false;
 }
+
+int ps4_settings_metal_sanitize(int v) { return (v == 3 || v == 4) ? v : 0; }
+
+int ps4_settings_upscale_default(const char *v) { return v && strcasecmp(v, "metalfx") == 0; }
+
+int ps4_settings_metal_auto(bool gpu_has_metal4) { return gpu_has_metal4 ? 4 : 3; }

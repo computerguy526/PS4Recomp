@@ -217,17 +217,18 @@ _Static_assert(PS4_PADMAP_CROSS == ORBIS_PAD_BUTTON_CROSS && PS4_PADMAP_CIRCLE =
 
 // Polls every connected controller and picks the one used last. The mapped read of the picked one
 // is returned in *mapped (NULL when there is none or it has no extended gamepad). Call inside an
-// autorelease pool. Automated background runs (PS4_BACKGROUND_WINDOW) take input only from the
+// autorelease pool. Hidden automated runs (PS4_BACKGROUND_WINDOW other than visible, or PS4_HOST_PAD=0) take input only from the
 // debug scripts: they must neither react to the user's gamepad nor have it override scripted
 // sticks, and they do not rumble it.
 static GCController *pad_controller(ps4_pad_mapped *mapped) {
   static int background = -1;
   if (background < 0) {
-    background = getenv("PS4_BACKGROUND_WINDOW") != NULL;
+    background = !ps4_pad_host_enabled(getenv("PS4_BACKGROUND_WINDOW"), getenv("PS4_HOST_PAD"));
     g_pad_layout = ps4_pad_layout_from_string(getenv("PS4_PAD_LAYOUT"));
     // PS4_PAD_BACKGROUND=1: read the gamepad whether or not the window has the focus (a game started
     // from a script can open without becoming the active app, and macOS then keeps the gamepad's
     // input from it). Off by default: the gamepad would also drive the game while another app is used.
+    // (PS4_BACKGROUND_WINDOW=visible runs keep the gamepad too; PS4_HOST_PAD=0 turns host pads off.)
     if (!background) {
       const char *bg_input = getenv("PS4_PAD_BACKGROUND");
       if (bg_input && !strcmp(bg_input, "1")) {
@@ -880,12 +881,12 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
     // above). PS4_PAD_AUTOPRESS keeps pressing for the whole run unless PS4_PAD_AUTOPRESS_UNTIL
     // ends it, and its presses then confirm whatever a menu has selected.
     typedef struct { long t, dur; uint32_t mask; int lx, ly, rx, ry; int tilt, shake, done; double roll, pitch, yaw, amp, hz; } PadStep;
-    static PadStep steps[256];
+    static PadStep steps[1024];
     static int nsteps = -1;
     if (nsteps < 0) {
       nsteps = 0;
       const char *env = getenv("PS4_PAD_SCRIPT");
-      while (env && *env && nsteps < 256) {
+      while (env && *env && nsteps < 1024) {
         PadStep st = {0, 200, 0, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0};
         char *end;
         st.t = strtol(env, &end, 10);

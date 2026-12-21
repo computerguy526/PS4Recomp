@@ -1,6 +1,8 @@
 #include "ps4_direct_mem.h"
 #include "ps4_hitch.h"
 #include "ps4_kernel_sys.h"
+#include "recomp_vm_index.h"
+#include "ps4_dmap_table.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,14 +34,7 @@ static pthread_mutex_t g_direct_mutex = PTHREAD_MUTEX_INITIALIZER;
 // pages can be mapped at several guest addresses, unmapped and re-mapped elsewhere
 // with their contents intact (Naughty Dog's memory linearizer relies on this).
 // ---------------------------------------------------------------------------------
-typedef struct DirectMapping {
-    uint64_t vaddr;
-    uint64_t size;
-    uint64_t phys;
-    struct DirectMapping *next;
-} DirectMapping;
-
-static DirectMapping *g_dmaps = NULL; // protected by g_direct_mutex
+static Ps4DmapTable g_dmaps; // protected by g_direct_mutex (ps4_dmap_table.h)
 static uint8_t *g_phys_base = NULL;
 static size_t g_phys_size = 0;
 
@@ -76,13 +71,16 @@ static int dm_alias(GuestContext *ctx, uint64_t vaddr, uint64_t phys, size_t len
                 (unsigned long long)vaddr, (unsigned long long)phys, len, kr);
         return -1;
     }
-    DirectMapping *m = (DirectMapping *)calloc(1, sizeof(*m));
-    if (m) {
-        m->vaddr = vaddr;
-        m->size = len;
-        m->phys = phys;
-        m->next = g_dmaps;
-        g_dmaps = m;
+    if (!ps4_dmap_add(&g_dmaps, vaddr, len, phys))
+        fprintf(stderr, "[ps4-mem] WARNING: out of memory for the mapping table (va=0x%llx len=0x%zx)\n",
+                (unsigned long long)vaddr, len);
+    // How many direct mappings a title keeps (each power of two from 4096 once): a growing count with
+    // flat play would mean mappings that are never unmapped.
+    static size_t s_reported = 2048;
+    if (g_dmaps.n >= 2 * s_reported) {
+        s_reported *= 2;
+        fprintf(stderr, "[ps4-mem] direct mappings: %zu (%zu blocks, %llu clipped on map)\n", g_dmaps.n, g_dmaps.nb,
+                (unsigned long long)g_dmaps.clipped);
     }
     if (ps4_gnm_guest_remapped) ps4_gnm_guest_remapped(vaddr, len);
     return 0;
@@ -92,48 +90,28 @@ static int dm_alias(GuestContext *ctx, uint64_t vaddr, uint64_t phys, size_t len
 #endif
 }
 
+struct dm_unmap_arg {
+    uint8_t *mem_base;
+};
+
+// Replaces an overlap with fresh private zero pages.
+static void dm_unmap_piece(void *arg, uint64_t start, uint64_t end) {
+    struct dm_unmap_arg *u = (struct dm_unmap_arg *)arg;
+    PS4_HITCH_TIMED(PS4_HITCH_VM, mmap(u->mem_base + start, end - start, PROT_READ | PROT_WRITE,
+                                       MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0));
+    if (ps4_gnm_guest_remapped) ps4_gnm_guest_remapped(start, end - start);
+}
+
 // Called by recomp_vm_free (without vm_mutex held): detach guest [addr, addr+size) from
 // physical memory so the virtual range no longer aliases it.
 void ps4_direct_mem_on_unmap(GuestContext *ctx, uint64_t addr, size_t size) {
     if (!ctx || size == 0) return;
     GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
-    uint64_t end = addr + size;
+    struct dm_unmap_arg u = {proc->mem_base};
     pthread_mutex_lock(&g_direct_mutex);
-    DirectMapping **pp = &g_dmaps;
-    while (*pp) {
-        DirectMapping *m = *pp;
-        uint64_t mend = m->vaddr + m->size;
-        if (m->vaddr >= end || mend <= addr) { pp = &m->next; continue; }
-        uint64_t ostart = m->vaddr > addr ? m->vaddr : addr;
-        uint64_t oend = mend < end ? mend : end;
-        // Replace the overlap with fresh private zero pages.
-        PS4_HITCH_TIMED(PS4_HITCH_VM, mmap(proc->mem_base + ostart, oend - ostart, PROT_READ | PROT_WRITE,
-                                           MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0));
-        if (ps4_gnm_guest_remapped) ps4_gnm_guest_remapped(ostart, oend - ostart);
-        if (ostart > m->vaddr && oend < mend) {
-            DirectMapping *tail = (DirectMapping *)calloc(1, sizeof(*tail));
-            if (tail) {
-                tail->vaddr = oend;
-                tail->size = mend - oend;
-                tail->phys = m->phys + (oend - m->vaddr);
-                tail->next = m->next;
-                m->next = tail;
-            }
-            m->size = ostart - m->vaddr;
-            pp = &m->next;
-        } else if (ostart > m->vaddr) {
-            m->size = ostart - m->vaddr;
-            pp = &m->next;
-        } else if (oend < mend) {
-            m->phys += oend - m->vaddr;
-            m->size = mend - oend;
-            m->vaddr = oend;
-            pp = &m->next;
-        } else {
-            *pp = m->next;
-            free(m);
-        }
-    }
+    if (!ps4_dmap_unmap(&g_dmaps, addr, size, dm_unmap_piece, &u))
+        fprintf(stderr, "[ps4-mem] WARNING: out of memory splitting a direct mapping (va=0x%llx len=0x%zx)\n",
+                (unsigned long long)addr, size);
     pthread_mutex_unlock(&g_direct_mutex);
 }
 
@@ -141,14 +119,12 @@ void ps4_direct_mem_on_unmap(GuestContext *ctx, uint64_t addr, size_t size) {
 static bool dm_lookup(uint64_t addr, uint64_t *start, uint64_t *end, uint64_t *phys) {
     bool ok = false;
     pthread_mutex_lock(&g_direct_mutex);
-    for (DirectMapping *m = g_dmaps; m; m = m->next) {
-        if (addr >= m->vaddr && addr < m->vaddr + m->size) {
-            *start = m->vaddr;
-            *end = m->vaddr + m->size;
-            *phys = m->phys;
-            ok = true;
-            break;
-        }
+    const Ps4Dmap *m = ps4_dmap_find(&g_dmaps, addr);
+    if (m) {
+        *start = m->vaddr;
+        *end = m->vaddr + m->size;
+        *phys = m->phys;
+        ok = true;
     }
     pthread_mutex_unlock(&g_direct_mutex);
     return ok;
@@ -406,7 +382,7 @@ static int dm_vm_range_state(GuestContext *ctx, uint64_t addr, size_t size) {
     int state = VM_RANGE_ONE, pieces = 0;
     uint64_t cursor = addr;
     pthread_mutex_lock(&proc->vm_mutex);
-    for (GuestVMExtent *e = proc->vm_extents; e && cursor < end; e = e->next) {
+    for (GuestVMExtent *e = recomp_vm_extent_lower(proc, addr); e && cursor < end; e = e->next) {
         const uint64_t e_end = e->addr + e->size;
         if (e_end <= cursor) continue;
         if (e->addr > cursor) break; // a hole at cursor
@@ -588,23 +564,27 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
     }
     // The guest ranges that map the physical range.
     size_t n = 0;
-    for (DirectMapping *m = g_dmaps; m; m = m->next) {
-        if (m->phys < (uint64_t)end && m->phys + m->size > (uint64_t)start) n++;
-    }
+    for (size_t bi = 0; bi < g_dmaps.nb; bi++)
+        for (size_t i = 0; i < g_dmaps.b[bi]->n; i++) {
+            const Ps4Dmap *m = &g_dmaps.b[bi]->v[i];
+            if (m->phys < (uint64_t)end && m->phys + m->size > (uint64_t)start) n++;
+        }
     uint64_t (*unmap)[2] = n ? (uint64_t (*)[2])malloc(n * sizeof *unmap) : NULL;
     if (n && !unmap) {
         pthread_mutex_unlock(&g_direct_mutex);
         return 0x8002000c; // ENOMEM
     }
     size_t k = 0;
-    for (DirectMapping *m = g_dmaps; m && k < n; m = m->next) {
-        const uint64_t pstart = m->phys > (uint64_t)start ? m->phys : (uint64_t)start;
-        const uint64_t pend = m->phys + m->size < (uint64_t)end ? m->phys + m->size : (uint64_t)end;
-        if (pstart >= pend) continue;
-        unmap[k][0] = m->vaddr + (pstart - m->phys);
-        unmap[k][1] = pend - pstart;
-        k++;
-    }
+    for (size_t bi = 0; bi < g_dmaps.nb && k < n; bi++)
+        for (size_t i = 0; i < g_dmaps.b[bi]->n && k < n; i++) {
+            const Ps4Dmap *m = &g_dmaps.b[bi]->v[i];
+            const uint64_t pstart = m->phys > (uint64_t)start ? m->phys : (uint64_t)start;
+            const uint64_t pend = m->phys + m->size < (uint64_t)end ? m->phys + m->size : (uint64_t)end;
+            if (pstart >= pend) continue;
+            unmap[k][0] = m->vaddr + (pstart - m->phys);
+            unmap[k][1] = pend - pstart;
+            k++;
+        }
     pthread_mutex_unlock(&g_direct_mutex);
     // recomp_vm_free detaches the aliasing (ps4_direct_mem_on_unmap takes g_direct_mutex).
     for (size_t i = 0; i < k; i++) {
@@ -807,17 +787,17 @@ int sceKernelVirtualQuery(GuestContext *ctx, const void *addr, int flags, OrbisK
     bool found = false, have_next = false;
     GuestVMExtent next;
     pthread_mutex_lock(&proc->vm_mutex);
-    for (GuestVMExtent *c = proc->vm_extents; c; c = c->next) {
+    // the list ascends: the first mapped extent from the one at vaddr on is the one holding it, or the next above
+    for (GuestVMExtent *c = recomp_vm_extent_lower(proc, vaddr); c; c = c->next) {
         if (c->is_free) continue;
         if (vaddr >= c->addr && vaddr < c->addr + c->size) {
             e = *c;
             found = true;
-            break;
-        }
-        if (c->addr > vaddr && (!have_next || c->addr < next.addr)) {
+        } else if (c->addr > vaddr) {
             next = *c;
             have_next = true;
         }
+        break;
     }
     pthread_mutex_unlock(&proc->vm_mutex);
     if (!found) {
@@ -1373,8 +1353,8 @@ int sceKernelSetVirtualRangeName(GuestContext *ctx, const void *addr, size_t len
     pthread_mutex_lock(&proc->vm_mutex);
     recomp_vm_split_extent_at(proc, vaddr);
     recomp_vm_split_extent_at(proc, vend);
-    GuestVMExtent *curr = proc->vm_extents;
-    while (curr) {
+    GuestVMExtent *curr = recomp_vm_extent_lower(proc, vaddr);
+    while (curr && curr->addr < vend) {
         uint64_t cstart = curr->addr;
         uint64_t cend = curr->addr + curr->size;
         if (!curr->is_free && cstart >= vaddr && cend <= vend) {
@@ -1487,8 +1467,8 @@ int sceKernelMprotect(GuestContext *ctx, const void *addr, size_t size, int prot
 
     GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
     pthread_mutex_lock(&proc->vm_mutex);
-    GuestVMExtent *curr = proc->vm_extents;
-    while (curr) {
+    GuestVMExtent *curr = recomp_vm_extent_lower(proc, aligned_addr);
+    while (curr && curr->addr < aligned_addr + aligned_size) {
         uint64_t cstart = curr->addr;
         uint64_t cend = curr->addr + curr->size;
         if (!curr->is_free && cstart < (aligned_addr + aligned_size) && cend > aligned_addr) {
@@ -1540,7 +1520,7 @@ int sceKernelMtypeprotect(GuestContext *ctx, const void *addr, size_t size, int 
 
     uint64_t covered = 0;
     pthread_mutex_lock(&proc->vm_mutex);
-    for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
+    for (GuestVMExtent *e = recomp_vm_extent_lower(proc, start); e && e->addr < end; e = e->next) {
         if (!e->is_free && e->addr < end && e->addr + e->size > start) covered++;
     }
     if (covered) {
@@ -1548,7 +1528,7 @@ int sceKernelMtypeprotect(GuestContext *ctx, const void *addr, size_t size, int 
             pthread_mutex_unlock(&proc->vm_mutex);
             return 0x8002000c; // ORBIS_KERNEL_ERROR_ENOMEM: bookkeeping for the split is unavailable
         }
-        for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
+        for (GuestVMExtent *e = recomp_vm_extent_lower(proc, start); e && e->addr < end; e = e->next) {
             if (e->is_free || e->addr < start || e->addr + e->size > end) continue;
             e->prot = prot;
             e->mtype = mtype;

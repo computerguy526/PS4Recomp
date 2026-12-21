@@ -17,9 +17,10 @@ func TestMetalShaderPrepare(t *testing.T) {
 	}
 	source := metalTestSource(t, "shader_prepare.mm")
 	bin := filepath.Join(t.TempDir(), "shader-prepare")
-	cmd := exec.Command(clang, "-std=c++20", "-fobjc-arc", "-O2", "-Imodules/libSceGnmDriver", "-Icore", source,
+	cmd := exec.Command(clang, "-std=c++20", "-fobjc-arc", "-O2", "-Imodules/libSceGnmDriver", "-Icore",
+		"-I../../3rdparty/gcn-recompiler/include", source,
 		"modules/libSceGnmDriver/ps4_gnm_prepare.mm", "modules/libSceGnmDriver/ps4_gnm_library_store.mm",
-		"modules/libSceGnmDriver/ps4_gnm_pipeline_archive.mm",
+		"modules/libSceGnmDriver/ps4_gnm_pipeline_archive.mm", "../../tests/gnm_metal_test/shader_cache_quit_stub.mm",
 		"-framework", "Metal", "-framework", "Foundation", "-framework", "QuartzCore", "-o", bin)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build native Metal regression: %v\n%s", err, out)

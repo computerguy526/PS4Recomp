@@ -91,6 +91,19 @@ kernel void main0(device uint* out [[buffer(0)]], uint3 id [[thread_position_in_
 )";
 
 int main() {
+    {
+        // per-shader budgets (PS4_GNM_LOOP_BUDGET_SHADERS)
+        const ps4gnm::LoopBudgets l =
+            ps4gnm::ParseLoopBudgets("7269eaee16a8fcec:64, 0x1234:1,bad,99:0,abc:x,55:7junk,77:3");
+        assert(l.size() == 3 && l.at(0x7269eaee16a8fcecull) == 64 && l.at(0x1234) == 1 && l.at(0x77) == 3);
+        assert(ps4gnm::LoopBudgetFor(l, 0x1234, 65536) == 1);
+        assert(ps4gnm::LoopBudgetFor(l, 0x9999, 65536) == 65536); // not listed: the default
+        assert(ps4gnm::LoopBudgetFor(l, 0x1234, 0) == 0);         // no budget stays no budget
+        assert(ps4gnm::ParseLoopBudgets(nullptr).empty() && ps4gnm::ParseLoopBudgets("").empty());
+        // a listed budget of 4 cuts the 100000-iteration loop at 4 (text level)
+        const std::string small = ps4gnm::AddLoopBudget(kSource, ps4gnm::LoopBudgetFor(l, 0x77, 1000u), false, 0x77);
+        assert(small.find("uint ps4LoopBudget = 3u;") != std::string::npos);
+    }
     @autoreleasepool {
         if (@available(macOS 15.0, *)) {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();

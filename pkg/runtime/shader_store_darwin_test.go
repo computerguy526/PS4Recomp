@@ -29,10 +29,14 @@ func TestMetalShaderStore(t *testing.T) {
 	args := append([]string{"-std=c++17", "-fobjc-arc", "-O2", "-I" + filepath.Join(gcn, "include"),
 		"-Imodules/libSceGnmDriver", "-Icore", source,
 		"modules/libSceGnmDriver/ps4_gnm_library_store.mm", "modules/libSceGnmDriver/ps4_gnm_shader_cache.mm"}, libs...)
-	cmd := exec.Command(clang, append(args, "-framework", "Metal", "-framework", "Foundation", "-lz", "-o", bin)...)
+	cmd := exec.Command(clang, append(args, "-framework", "Metal", "-framework", "Foundation", "-lz", "-o", bin)...) // -lz: the blob cache compresses
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build native Metal regression: %v\n%s", err, out)
 	}
+	// smcache: a process that ends with its translation still queued leaves no entry (the hole Flush at quit closes)
+	lost := t.TempDir()
+	runMetalTestBinary(t, bin, "lose", lost)
+	runMetalTestBinary(t, bin, "readlost", lost)
 	cache := t.TempDir()
 	runMetalTestBinary(t, bin, "write", cache)
 	runMetalTestBinary(t, bin, "read", cache)

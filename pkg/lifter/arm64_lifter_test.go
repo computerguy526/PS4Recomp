@@ -549,6 +549,18 @@ func TestArm64LifterBasic(t *testing.T) {
 			expected: []string{"str q0, [x28, x16]", "str q16, [x28, x16]"},
 		},
 		{
+			name:     "vmovntpd [rax+0xb0], xmm1",
+			bytes:    []byte{0xc5, 0xf9, 0x2b, 0x88, 0xb0, 0x00, 0x00, 0x00}, // the crash site: vmovntpd [rcx+0xb0], xmm1 form
+			pc:       0x1000,
+			expected: []string{"str q1, [x28, x16]"},
+		},
+		{
+			name:     "vdppd xmm3, xmm3, xmm2, 0x31",
+			bytes:    []byte{0xc4, 0xe3, 0x61, 0x41, 0xda, 0x31},
+			pc:       0x1000,
+			expected: []string{"fmul v16.2d, v3.2d, v2.2d", "faddp d17, v16.2d", "mov v3.d[0], v17.d[0]", "movi v19.16b, #0"},
+		},
+		{
 			name:     "vaddsubps xmm0, xmm1, xmm2",
 			bytes:    []byte{0xc5, 0xf3, 0xd0, 0xc2}, // vaddsubps xmm0, xmm1, xmm2
 			pc:       0x1000,

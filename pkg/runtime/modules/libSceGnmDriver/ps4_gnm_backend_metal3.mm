@@ -250,10 +250,14 @@ bool Metal3Backend::BeginRender(const GnmPassDesc& d) {
 // ComputeEncoder (:5745-5747) and EncodeGpuUploadAt's side encoder (:5258)
 void Metal3Backend::BeginCompute(bool serial) {
     TargetState& x = Cur();
+    struct ClearLabel {
+        const char*& l;
+        ~ClearLabel() { l = nullptr; }
+    } const clear_label{next_compute_label_};
     if (x.times) {
         MTLComputePassDescriptor* d = [MTLComputePassDescriptor computePassDescriptor];
         d.dispatchType = serial ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent;
-        EncoderTimes::Attach(*x.times, d);
+        EncoderTimes::Attach(*x.times, d, next_compute_label_);
         x.cenc = [x.cmd computeCommandEncoderWithDescriptor:d];
     } else
         x.cenc = serial ? [x.cmd computeCommandEncoder] : [x.cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -405,6 +409,27 @@ void Metal3Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTL
     [Cur().blit copyFromTexture:src sourceSlice:src_slice sourceLevel:0 sourceOrigin:origin
                    sourceSize:size toBuffer:dst destinationOffset:dst_off destinationBytesPerRow:row_bytes
      destinationBytesPerImage:0];
+}
+
+static MTLBlitOption DepthPlaneOption(id<MTLTexture> tex, bool stencil) {
+    return tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+               ? (stencil ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil)
+               : MTLBlitOptionNone;
+}
+
+bool Metal3Backend::CopyDepthPlane(bool to_texture, id<MTLBuffer> buf, uint64_t off, uint64_t row_bytes,
+                                   uint64_t image_bytes, MTLSize size, id<MTLTexture> tex, uint32_t slice, bool stencil) {
+    BeforeCommand();
+    const MTLBlitOption opt = DepthPlaneOption(tex, stencil);
+    if (to_texture)
+        [Cur().blit copyFromBuffer:buf sourceOffset:off sourceBytesPerRow:row_bytes sourceBytesPerImage:image_bytes
+                        sourceSize:size toTexture:tex destinationSlice:slice destinationLevel:0
+                 destinationOrigin:MTLOriginMake(0, 0, 0) options:opt];
+    else
+        [Cur().blit copyFromTexture:tex sourceSlice:slice sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                         sourceSize:size toBuffer:buf destinationOffset:off destinationBytesPerRow:row_bytes
+            destinationBytesPerImage:image_bytes options:opt];
+    return true;
 }
 
 void Metal3Backend::CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes,

@@ -30,6 +30,23 @@ int main(int argc, char **argv) {
         Check(state.HasSubmitSideFence(), "submit-side fence recorded");
         Check(state.HasCompletionLabel(), "submit-side fence is also a completion signal");
         Check(state.CanSkipPresentDrain(), "submit-side fence permits present simplification");
+    } else if (std::strcmp(argv[1], "present-drain") == 0) {
+        using ps4gnm::EncoderSync;
+        using ps4gnm::SkipPresentDrain;
+        // unset variable: the flip always drains the GPU
+        Check(!SkipPresentDrain(EncoderSync::EverySubmit, false), "unset: drain");
+        // PS4_GNM_ASYNC_NO_FENCE=frame: the encoder wait moves to the flip and the GPU drain stays (the Spider-Man jitter)
+        Check(!SkipPresentDrain(EncoderSync::FrameEnd, false), "frame: drain stays");
+        // any other value: no waits at all (old behaviour of the word)
+        Check(SkipPresentDrain(EncoderSync::Never, false), "never: no drain");
+        // a title that proves its own completion keeps skipping the drain
+        Check(SkipPresentDrain(EncoderSync::EverySubmit, true), "label: skip");
+        Check(SkipPresentDrain(EncoderSync::FrameEnd, true), "label + frame: skip");
+        // PS4_GNM_PRESENT_DRAIN override and the in-run A/B arm (PS4_AB_WHAT=drain)
+        Check(SkipPresentDrain(EncoderSync::FrameEnd, false, 0), "override 0 skips");
+        Check(!SkipPresentDrain(EncoderSync::Never, false, 1), "override 1 drains");
+        Check(SkipPresentDrain(EncoderSync::FrameEnd, false, -1, 0), "ab arm A skips");
+        Check(!SkipPresentDrain(EncoderSync::FrameEnd, false, 0, 1), "ab arm B drains, over the override");
     } else {
         return 2;
     }

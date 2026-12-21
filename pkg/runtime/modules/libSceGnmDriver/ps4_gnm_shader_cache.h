@@ -63,6 +63,13 @@ bool MakeKey(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, uint6
 gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16],
                    gcn_read_guest_fn read, void* ctx);
 
+// True if the cache holds at least one entry for this key's program+rt (a bucket exists; entries named at start-up
+// count even while they load). the preparation re-translates a recorded program whose key has none.
+bool HasKeyEntries(const Key& key);
+
+// Diagnostics: why Lookup finds no entry of this key for the draw (bucket state; each same-key entry's mismatch).
+std::string ExplainMiss(const Key& key, const uint32_t ud[16], gcn_read_guest_fn read, void* ctx);
+
 // PS4_GNM_GCN_AHEAD=1: a command buffer is about to be processed (ps4_gnm_gcn_ahead.h). Returns at once;
 // the words are read on another thread, through the kernel, so they may go away meanwhile.
 bool AheadEnabled();
@@ -70,6 +77,12 @@ void AheadSubmit(const uint8_t* mem_base, uint64_t mem_size, const uint32_t* wor
 
 // Stores a freshly translated shader (any thread). The file is written asynchronously.
 void Store(const Key& key, const gcn_shader* sh);
+
+// smcache: Store writes on its own queue. A process that ends before the queue drained leaves recorded programs
+// without a cache entry (play then translates them live). Queued: files not written yet. Flush: waits until
+// all are written (true) or timeout_s passed (false). The quit path and the preparation's marker call it.
+size_t Queued();
+bool Flush(double timeout_s);
 
 // Debug: true if two shaders give identical results through the whole query API.
 bool SameTranslation(const gcn_shader* a, const gcn_shader* b, std::string* why);

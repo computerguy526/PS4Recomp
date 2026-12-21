@@ -162,6 +162,7 @@ struct Cache {
     std::unordered_map<uint64_t, Bucket> buckets;
     std::unordered_set<std::string> names; // files present or being written
     dispatch_queue_t writer = nullptr;
+    std::atomic<size_t> pending{0}; // smcache: Store files queued on the writer and not yet written
     // statistics (since the last PrintStats)
     std::atomic<uint64_t> lookups{0}, hits{0}, stores{0}, loaded{0}, rejected{0}, not_ready{0}, compared{0};
     std::atomic<uint64_t> load_us{0}, lookup_us{0};
@@ -696,22 +697,30 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
         }
         return hit;
     };
-    // No waiting here: a bucket the startup loader has not finished counts as a miss (the caller
-    // translates). Only a hit reads its file.
+    // a bucket the startup loader has not reached yet is loaded here (its few files, ~0.3 ms
+    // each), one it is loading is waited for: a miss there translated the program live (SotC: 60-80 live
+    // translations in the first seconds once the cache held ~10k entries; warm-up 2-3.5 s).
+    // PS4_GNM_GCN_LOOKUP_LOADS=0: such a bucket counts as a miss (the caller translates), as before.
+    static const bool lookup_loads = !(getenv("PS4_GNM_GCN_LOOKUP_LOADS") && !strcmp(getenv("PS4_GNM_GCN_LOOKUP_LOADS"), "0"));
     const gcn_shader* base = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(C.mu);
-        if (C.ahead) C.asked.insert(key.code_hash[0]);
-        auto it = C.buckets.find(key.bucket);
-        if (it == C.buckets.end()) return done(nullptr);
-        const Bucket& b = it->second;
-        if (b.loading || !b.files.empty()) {
+    for (int pass = 0; pass < 2; ++pass) {
+        {
+            std::lock_guard<std::mutex> lk(C.mu);
+            if (C.ahead && pass == 0) C.asked.insert(key.code_hash[0]);
+            auto it = C.buckets.find(key.bucket);
+            if (it == C.buckets.end()) return done(nullptr);
+            const Bucket& b = it->second;
+            if (!b.loading && b.files.empty()) {
+                if (b.entries.empty()) return done(nullptr);
+                base = b.entries[0].tmpl;
+                break;
+            }
             C.not_ready++;
-            return done(nullptr);
+            if (!lookup_loads || pass == 1) return done(nullptr);
         }
-        if (b.entries.empty()) return done(nullptr);
-        base = b.entries[0].tmpl;
+        LoadBucket(key.bucket); // outside the lock; returns once the bucket's files are in
     }
+    if (!base) return done(nullptr);
     // The draw's specialization, built once outside the lock (it walks guest pointer chains).
     // Templates are immutable once inserted and never removed.
     gcn_draw_spec* ds = gcn_draw_spec_create(base, ud, &key.rt, read, ctx);
@@ -814,6 +823,32 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
     return done(hit);
 }
 
+bool HasKeyEntries(const Key& key) {
+    if (!C.enabled) return true; // no cache: nothing to fill
+    std::lock_guard<std::mutex> lk(C.mu);
+    auto it = C.buckets.find(key.bucket);
+    return it != C.buckets.end() && (it->second.loading || !it->second.files.empty() || !it->second.entries.empty());
+}
+
+std::string ExplainMiss(const Key& key, const uint32_t ud[16], gcn_read_guest_fn read, void* ctx) {
+    if (!C.enabled) return "cache off";
+    std::lock_guard<std::mutex> lk(C.mu);
+    auto it = C.buckets.find(key.bucket);
+    if (it == C.buckets.end()) return "no bucket";
+    const Bucket& b = it->second;
+    if (b.loading || !b.files.empty()) return "bucket not loaded yet";
+    std::string out = std::to_string(b.entries.size()) + " entries";
+    int same = 0;
+    for (const Entry& e : b.entries) {
+        if (!SameKey(e.key, key)) continue;
+        if (++same > 3) continue;
+        char why[1024] = {0};
+        const bool differs = gcn_shader_explain_mismatch(e.tmpl, ud, &key.rt, read, ctx, why, sizeof(why));
+        out += std::string("; ") + e.name.substr(17, 8) + (differs ? ": " : ": compatible") + (differs ? why : "");
+    }
+    return out + " (" + std::to_string(same) + " same key)";
+}
+
 void Store(const Key& key, const gcn_shader* sh) {
     if (!C.enabled || !sh) return;
     void* data = nullptr;
@@ -854,8 +889,13 @@ void Store(const Key& key, const gcn_shader* sh) {
         }
     }
     C.stores++;
+    C.pending++;
     const std::string fname = name, path = C.dir + "/" + name;
+    // PS4_GNM_GCN_WRITE_DELAY_MS (tests): the writer waits first, so a process that ends meanwhile loses the file
+    const char* dly = getenv("PS4_GNM_GCN_WRITE_DELAY_MS");
+    const int delay_ms = dly ? atoi(dly) : 0;
     dispatch_async(C.writer, ^{
+        if (delay_ms > 0) usleep((useconds_t)delay_ms * 1000);
         char tmp[1200];
         snprintf(tmp, sizeof(tmp), "%s.tmp%d", path.c_str(), (int)getpid());
         FILE* f = fopen(tmp, "wb");
@@ -865,6 +905,8 @@ void Store(const Key& key, const gcn_shader* sh) {
         if (!ok) {
             unlink(tmp);
             fprintf(stderr, "[gnm-cache] could not write %s\n", path.c_str());
+            std::lock_guard<std::mutex> lk(C.mu);
+            C.names.erase(fname); // a later Store of the same translation writes it again
         }
         if (C.ram.Enabled()) {
             std::vector<uint8_t> all(sizeof(h) + size);
@@ -873,7 +915,19 @@ void Store(const Key& key, const gcn_shader* sh) {
             C.ram.Put(fname, all.data(), all.size());
         }
         free(data);
+        C.pending--;
     });
+}
+
+size_t Queued() { return C.pending.load(); }
+
+bool Flush(double timeout_s) {
+    const double t0 = CFAbsoluteTimeGetCurrent();
+    while (C.pending.load() != 0) {
+        if (CFAbsoluteTimeGetCurrent() - t0 >= timeout_s) return false;
+        usleep(2000);
+    }
+    return true;
 }
 
 bool SameTranslation(const gcn_shader* a, const gcn_shader* b, std::string* why) {
@@ -929,7 +983,7 @@ void PrintStats() {
     if (!lookups && !stores && !loaded) return;
     fprintf(stderr,
             "[gnm-cache] lookups %llu, hits %llu (%llu this session), new entries %llu, loaded %llu (%.1f ms), "
-            "rejected %llu, lookup time %.1f ms, %llu permutations compared, %llu before their entries were loaded\n",
+            "rejected %llu, lookup time %.1f ms, %llu permutations compared, %llu waited for their bucket to load\n",
             (unsigned long long)lookups, (unsigned long long)hits, (unsigned long long)C.total_hits.load(),
             (unsigned long long)stores, (unsigned long long)loaded, load_us / 1000.0, (unsigned long long)rejected,
             lookup_us / 1000.0, (unsigned long long)compared, (unsigned long long)not_ready);

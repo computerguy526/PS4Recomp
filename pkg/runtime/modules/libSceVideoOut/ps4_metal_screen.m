@@ -1,3 +1,5 @@
+#include "ps4_dump_io.h"
+#include "ps4_frame_timeline.h"
 #include <stdatomic.h>
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
@@ -13,6 +15,7 @@
 #include "ps4_metal_screen.h"
 #include "ps4_mouse.h"
 #include "ps4_output_gamma.h"
+#include "ps4_present_downscale.h"
 #include "ps4_present_queue.h"
 #include "ps4_present_stats.h"
 #include "ps4_compile_notice_view.h"
@@ -440,6 +443,7 @@ volatile int g_ps4_screenshot_request;
 // line shows how late a shot is. Otherwise every PS4_SCREENSHOT_EVERY-th flip (default 600) and a
 // debug request are saved as frame_<flip>.png.
 #define PS4_SHOT_REQ_BIT (1L << 40) // in a time-mode index: a debug request, not a cadence shot
+#define PS4_SHOT_MS_MASK ((1L << 40) - 1)
 static _Atomic bool g_shot_time_mode;
 static _Atomic long g_shot_flip;   // flips counted by the frame cadence
 static long g_shot_every_sec;      // the time cadence's period (set once, before any time-mode index)
@@ -529,22 +533,34 @@ static void write_screenshot_png(uint8_t *buf, size_t w, size_t h, size_t row, l
         CGImageRef img = bc ? CGBitmapContextCreateImage(bc) : NULL;
         if (img && dir) {
             const bool timed = atomic_load_explicit(&g_shot_time_mode, memory_order_relaxed);
-            const long ms = n & ~PS4_SHOT_REQ_BIT; // time mode: milliseconds since the first flip
+            const long ms = n & PS4_SHOT_MS_MASK; // time mode: milliseconds since the first flip
             NSString *path =
                 !timed                   ? [NSString stringWithFormat:@"%s/frame_%06ld.png", dir, n]
                 : (n & PS4_SHOT_REQ_BIT) ? [NSString stringWithFormat:@"%s/sec_%06ld_req.png", dir, ms / 1000]
                                          : [NSString stringWithFormat:@"%s/sec_%06ld.png", dir,
                                                                       ps4_shot_cadence_name(g_shot_every_sec, ms)];
-            CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
-                (__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.png"), 1, NULL);
-            if (dst) {
-                CGImageDestinationAddImage(dst, img, NULL);
-                CGImageDestinationFinalize(dst);
-                CFRelease(dst);
-                if (timed)
-                    fprintf(stderr, "[metal-screen] saved %s (%.3f s after the first flip)\n", path.UTF8String, ms / 1000.0);
-                else
-                    fprintf(stderr, "[metal-screen] saved %s\n", path.UTF8String);
+            // The folder is made first (a missing PS4_SCREENSHOT_DIR used to lose every frame without a word); a file that
+            // was not written is reported and gets no "saved" line.
+            bool wrote = false;
+            int err = ENOENT;
+            if (ps4_mkdir_parent(path.UTF8String)) {
+                CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+                    (__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.png"), 1, NULL);
+                if (dst) {
+                    CGImageDestinationAddImage(dst, img, NULL);
+                    wrote = CGImageDestinationFinalize(dst);
+                    CFRelease(dst);
+                    if (!wrote) err = EIO;
+                }
+            } else {
+                err = errno;
+            }
+            if (!wrote) {
+                ps4_dump_report_failure(path.UTF8String, err);
+            } else if (timed) {
+                fprintf(stderr, "[metal-screen] saved %s (%.3f s after the first flip)\n", path.UTF8String, ms / 1000.0);
+            } else {
+                fprintf(stderr, "[metal-screen] saved %s\n", path.UTF8String);
             }
         }
         if (img) CGImageRelease(img);
@@ -750,6 +766,24 @@ typedef struct Upscaler {
 } Upscaler;
 static Upscaler g_up = {.mode = -1};
 
+// PS4_AB_WHAT=even (default) | upscale | spin | none: the switch the in-run A/B (PS4_AB_FRAMES) alternates
+// (ps4_ab_what_is). Only "even" and "upscale" are presenter switches.
+static bool ab_is_even(void) {
+    static int v = -1;
+    if (v < 0) v = ps4_ab_what_is("even");
+    return v == 1;
+}
+static bool ab_is_upscale(void) {
+    static int v = -1;
+    if (v < 0) {
+        v = ps4_ab_what_is("upscale");
+        if (v && ps4_ab_arm() >= 0) fprintf(stderr, "[ab] in-run A/B of the MetalFX upscale (arm A = 1:1)\n");
+    }
+    return v == 1;
+}
+// presenter thread: the frame being encoded is in arm A of an upscale A/B
+static bool g_up_ab_off;
+
 static void upscale_init(void) {
     if (g_up.mode >= 0) return;
     g_up.mode = 0;
@@ -796,7 +830,7 @@ static void upscale_backing_size(NSUInteger *w, NSUInteger *h) {
 // Encodes the MetalFX pass; returns the upscaled texture (or nil to present `src` 1:1).
 // *dw/*dh: drawable size to use.
 static id<MTLTexture> upscale_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, NSUInteger *dw, NSUInteger *dh) {
-    if (!ps4_host_setting_upscale()) return nil;
+    if (!ps4_host_setting_upscale() || g_up_ab_off) return nil;
     upscale_init();
     if (g_up.mode != 1) return nil;
     g_up.frames++;
@@ -846,7 +880,28 @@ static id<MTLTexture> upscale_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src
             return nil;
         }
         fprintf(stderr, "[metal-screen] MetalFX: %lux%lu -> %lux%lu (window %lux%lu)\n", (unsigned long)iw,
-                (unsigned long)ih, (unsigned long)ow, (unsigned long)oh, (unsigned long)tw, (unsigned long)th);
+                (unsigned long)ih, (unsigned long)ow, (unsigned long)oh, (unsigned long)tw, (unsigned long)th);        // PS4_UPSCALE_BENCH=1 (test word): GPU time of the scaler alone, 3 x 10 passes on its own queue,
+        // once per scaler (a one-time stall of the presenter)
+        const char *bench = getenv("PS4_UPSCALE_BENCH");
+        if (bench && !strcmp(bench, "1")) {
+            static id<MTLCommandQueue> bq;
+            if (!bq) bq = [g_device newCommandQueue];
+            double best = 1e9;
+            for (int r = 0; r < 3; r++) {
+                id<MTLCommandBuffer> b = [bq commandBuffer];
+                g_up.scaler.colorTexture = src;
+                g_up.scaler.outputTexture = g_up.out;
+                g_up.scaler.inputContentWidth = iw;
+                g_up.scaler.inputContentHeight = ih;
+                for (int k = 0; k < 10; k++) [g_up.scaler encodeToCommandBuffer:b];
+                [b commit];
+                [b waitUntilCompleted];
+                const double ms = (b.GPUEndTime - b.GPUStartTime) * 1000.0 / 10.0;
+                if (ms > 0 && ms < best) best = ms;
+            }
+            fprintf(stderr, "[metal-screen] MetalFX GPU cost: %.2f ms per frame (%lux%lu -> %lux%lu, best of 3 x 10 passes)\n",
+                    best, (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh);
+        }
     }
     g_up.scaler.colorTexture = src;
     g_up.scaler.outputTexture = g_up.out;
@@ -1068,6 +1123,81 @@ static bool screenshot_after_gamma(void) {
     return v == 1;
 }
 
+// Window downscale (ps4_present_downscale.h): the window's backing size, refreshed from the main
+// thread every 15 frames (covers resizes, Retina scale and moves between screens), and the
+// area-filter pipeline.
+static _Atomic uint64_t g_ds_backing;
+static _Atomic bool g_ds_query_queued;
+static uint64_t g_ds_frames;
+static id<MTLRenderPipelineState> g_ds_pso;
+
+static bool downscale_backing(NSUInteger *bw, NSUInteger *bh) {
+    uint64_t v = atomic_load(&g_ds_backing);
+    if (!v) {
+        __block uint64_t q = 0;
+        run_on_main(^{
+            q = query_backing_main();
+        });
+        atomic_store(&g_ds_backing, q);
+        v = q;
+    } else if ((++g_ds_frames % 15) == 0 && !atomic_exchange(&g_ds_query_queued, true)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            atomic_store(&g_ds_backing, query_backing_main());
+            atomic_store(&g_ds_query_queued, false);
+        });
+    }
+    *bw = (NSUInteger)(v & 0xFFFFFFFFu);
+    *bh = (NSUInteger)(v >> 32);
+    return true;
+}
+
+static id<MTLRenderPipelineState> downscale_pipeline(void) {
+    if (g_ds_pso) return g_ds_pso;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [g_device newLibraryWithSource:@PS4_DOWNSCALE_MSL options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "[metal-screen] downscale shader: %s\n", err.localizedDescription.UTF8String);
+        return nil;
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"ds_vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@"ds_fs"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    g_ds_pso = [g_device newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!g_ds_pso) fprintf(stderr, "[metal-screen] downscale pipeline: %s\n", err.localizedDescription.UTF8String);
+    return g_ds_pso;
+}
+
+// PS4_PRESENT_DUMP=<dir>:<skip s>:<count> (test word): after `skip` seconds, the next `count` presents
+// are also written as <dir>/dd_<n>_<w>x<h>.raw (BGRA8, what the window gets, before CoreAnimation).
+static bool present_dump_due(char *dir, size_t dir_sz, long *n) {
+    static int init;
+    static char d[512];
+    static long count, seen;
+    static double skip, t0;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("PS4_PRESENT_DUMP");
+        if (e) {
+            char *c1 = strchr(e, ':');
+            if (c1) {
+                snprintf(d, sizeof d, "%.*s", (int)MIN((size_t)(c1 - e), sizeof d - 1), e);
+                skip = atof(c1 + 1);
+                char *c2 = strchr(c1 + 1, ':');
+                count = c2 ? atol(c2 + 1) : 0;
+            }
+        }
+    }
+    if (!d[0] || count <= 0) return false;
+    const double now = CACurrentMediaTime();
+    if (t0 == 0) t0 = now;
+    if (now - t0 < skip || seen >= count) return false;
+    const long k = seen++;
+    snprintf(dir, dir_sz, "%s", d);
+    *n = k;
+    return true;
+}
+
 // Presenter thread: encodes the presentation of `src` into `cb`: the frame (MetalFX-upscaled if
 // enabled) is copied into the window's drawable, which is presented when `cb` has executed, at
 // least `min_duration` seconds after the previous frame appeared (0 = next refresh). shot_idx
@@ -1078,6 +1208,26 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
         NSUInteger dw = src.width, dh = src.height;
         id<MTLTexture> up = upscale_encode(cb, src, &dw, &dh);
         id<MTLTexture> img = up ? up : src;
+        // window smaller than the frame (no MetalFX upscale): draw at the window's backing size with an
+        // area filter instead of letting CoreAnimation minify bilinearly
+        bool ds = false;
+        if (!up) {
+            static int ds_mode = -1;
+            if (ds_mode < 0) ds_mode = ps4_downscale_mode(getenv("PS4_PRESENT_DOWNSCALE"));
+            NSUInteger bw = 0, bh = 0, fw = 0, fh = 0;
+            if (ds_mode == PS4_DS_AREA && downscale_backing(&bw, &bh)) {
+                unsigned ow2, oh2;
+                if (ps4_downscale_fit((unsigned)src.width, (unsigned)src.height, (unsigned)bw, (unsigned)bh, &ow2, &oh2)) {
+                    fw = ow2;
+                    fh = oh2;
+                    ds = downscale_pipeline() != nil;
+                }
+            }
+            if (ds) {
+                dw = fw;
+                dh = fh;
+            }
+        }
         if ((int)dw != g_width || (int)dh != g_height) {
             g_width = (int)dw;
             g_height = (int)dh;
@@ -1110,7 +1260,55 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
         id<MTLRenderPipelineState> present_pso = drawable ? (gamma_pso ? gamma_pso : gamma_pipeline(true)) : nil;
         if (drawable && !present_pso) drawable = nil;
         NSUInteger ox = 0, oy = 0;
-        if (drawable && present_pso) {
+        if (drawable && ds) {
+            const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
+            char ddir[512];
+            long dn = 0;
+            id<MTLTexture> dd = nil;
+            if (present_dump_due(ddir, sizeof ddir, &dn)) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                              width:tw
+                                                                                             height:th
+                                                                                          mipmapped:NO];
+                td.storageMode = MTLStorageModeShared;
+                td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                dd = [g_device newTextureWithDescriptor:td];
+            }
+            for (int pass = 0; pass < (dd ? 2 : 1); pass++) {
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = pass ? dd : drawable.texture;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc setRenderPipelineState:g_ds_pso];
+                [enc setViewport:(MTLViewport){0.0, 0.0, (double)tw, (double)th, 0.0, 1.0}];
+                const float prm[4] = {0.0f, 0.0f, gamma_prm_z, is_srgb_format(img.pixelFormat) ? 1.0f : 0.0f};
+                const float dsp[4] = {(float)iw / (float)tw, (float)ih / (float)th, gamma_pso ? 1.0f : 0.0f, 0.0f};
+                [enc setFragmentBytes:prm length:sizeof(prm) atIndex:0];
+                [enc setFragmentBytes:dsp length:sizeof(dsp) atIndex:1];
+                [enc setFragmentTexture:img atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+            }
+            if (dd) {
+                NSString *dpath = [NSString stringWithUTF8String:ddir];
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    (void)done;
+                    const size_t row = tw * 4;
+                    void *b = malloc(row * th);
+                    if (!b) return;
+                    [dd getBytes:b bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, tw, th) mipmapLevel:0];
+                    NSString *f = [NSString stringWithFormat:@"%@/dd_%ld_%lux%lu.raw", dpath, dn, (unsigned long)tw, (unsigned long)th];
+                    FILE *fp = fopen(f.UTF8String, "wb");
+                    if (fp) {
+                        fwrite(b, 1, row * th, fp);
+                        fclose(fp);
+                    }
+                    free(b);
+                }];
+            }
+        } else if (drawable && present_pso) {
             // copy with the output gamma applied (letterbox bars cleared by the same pass)
             const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
             ox = (tw - MIN(iw, tw)) / 2;
@@ -1142,6 +1340,37 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
             [se setFragmentTexture:img atIndex:0];
             [se drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [se endEncoding];
+        }
+        if (drawable && !ds && getenv("PS4_PRESENT_DUMP")) {
+            // bilinear arm / frame not larger than the window: the frame itself is what the layer gets
+            char ddir[512];
+            long dn = 0;
+            if (present_dump_due(ddir, sizeof ddir, &dn) && img.pixelFormat == MTLPixelFormatBGRA8Unorm) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                              width:iw
+                                                                                             height:ih
+                                                                                          mipmapped:NO];
+                td.storageMode = MTLStorageModeShared;
+                id<MTLTexture> dd = [g_device newTextureWithDescriptor:td];
+                id<MTLBlitCommandEncoder> db = [cb blitCommandEncoder];
+                [db copyFromTexture:img toTexture:dd];
+                [db endEncoding];
+                NSString *dpath = [NSString stringWithUTF8String:ddir];
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    (void)done;
+                    const size_t row = iw * 4;
+                    void *b = malloc(row * ih);
+                    if (!b) return;
+                    [dd getBytes:b bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, iw, ih) mipmapLevel:0];
+                    NSString *f = [NSString stringWithFormat:@"%@/dd_%ld_%lux%lu_src.raw", dpath, dn, (unsigned long)iw, (unsigned long)ih];
+                    FILE *fp = fopen(f.UTF8String, "wb");
+                    if (fp) {
+                        fwrite(b, 1, row * ih, fp);
+                        fclose(fp);
+                    }
+                    free(b);
+                }];
+            }
         }
         if (drawable || shot) {
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -1238,6 +1467,16 @@ void ps4_metal_screen_set_guest_flip_rate(int flip_rate) {
     atomic_store(&g_guest_flip_rate, flip_rate);
 }
 
+// The rate the presenter paces by: the guest's, or PS4_FLIP_RATE_MIN when that is slower.
+static int paced_flip_rate(void) {
+    static int min_rate = -1;
+    if (min_rate < 0) {
+        min_rate = ps4_flip_rate_min_parse(getenv("PS4_FLIP_RATE_MIN"));
+        if (min_rate) fprintf(stderr, "[metal-screen] PS4_FLIP_RATE_MIN=%d: flips at most %d Hz\n", min_rate, 60 / (min_rate + 1));
+    }
+    return ps4_flip_rate_effective(atomic_load(&g_guest_flip_rate), min_rate);
+}
+
 void ps4_metal_screen_set_guest_flip_mode(int flip_mode) {
     atomic_store(&g_guest_flip_mode, flip_mode);
 }
@@ -1306,6 +1545,23 @@ void ps4_metal_screen_next_frame(uint64_t seq, uint64_t pace_word) {
     g_pace.next.steps = ps4_step_counter_next(&g_pace.counter, (uint32_t)pace_word, spec->lag);
 }
 
+// PS4_PRESENT_EVEN=0|1|2 (ps4_present_queue.h); with PS4_AB_FRAMES the arm of the frame decides
+// (arm A = 0, arm B = the setting).
+static int present_even(uint64_t seq) {
+    static int setting = -2;
+    if (setting == -2) {
+        setting = ps4_present_even_parse(getenv("PS4_PRESENT_EVEN"));
+        if (setting < 0) {
+            fprintf(stderr, "[metal-screen] unknown PS4_PRESENT_EVEN=%s (0, 1, 2); using 0\n", getenv("PS4_PRESENT_EVEN"));
+            setting = 0;
+        }
+        if (setting) fprintf(stderr, "[metal-screen] PS4_PRESENT_EVEN=%d: frames held to the flip cadence by the display%s\n",
+                             setting, setting == 2 ? " (no timeline wait)" : "");
+    }
+    const int arm = ab_is_even() ? ps4_ab_arm_of(seq) : -1;
+    return arm == 0 ? 0 : setting;
+}
+
 // Presenter thread: the presentation plan of the frame it is about to encode, which is rendered
 // once `ev` reaches `ready`. When the guest's flips are paced on its vblank timeline (or by the
 // title's steps) this waits (sleeping) until the frame is due.
@@ -1322,7 +1578,7 @@ static double pace_frame(const FrameStamp *st, id<MTLSharedEvent> ev, uint64_t r
         const uint64_t done = ps4_vblank_now_ns();
         const ps4_step_pacer before = g_pr.step_pacer;
         uint64_t due = ps4_step_pacer_plan(&g_pr.step_pacer, st->steps, done);
-        due = ps4_step_pacer_cap(&g_pr.step_pacer, &before, due, atomic_load(&g_guest_flip_rate),
+        due = ps4_step_pacer_cap(&g_pr.step_pacer, &before, due, paced_flip_rate(),
                                  atomic_load(&g_guest_flip_mode));
         if (!in_time) { // a GPU that is that late: shown as soon as it is there, not held as well
             due = done;
@@ -1335,6 +1591,7 @@ static double pace_frame(const FrameStamp *st, id<MTLSharedEvent> ev, uint64_t r
         g_pr.pacer.has_last = true;
     } else {
         g_pr.pacer.late_now = kind != PS4_PACE_VBLANK;
+        g_pr.pacer.even = present_even(st->seq);
         min_duration = pace_vblank();
         g_pr.step_pacer.has_last = true;
         g_pr.step_pacer.last_ns = ps4_vblank_now_ns();
@@ -1345,7 +1602,7 @@ static double pace_frame(const FrameStamp *st, id<MTLSharedEvent> ev, uint64_t r
 // The plan on the guest's vblank timeline, or the display's.
 static double pace_vblank(void) {
     const ps4_display_info d = {(double)atomic_load(&g_pr.display_hz), atomic_load(&g_pr.display_variable)};
-    const int rate = atomic_load(&g_guest_flip_rate);
+    const int rate = paced_flip_rate();
     if (g_pr.mode == PS4_PRESENT_VSYNC) {
         // logged when the display or the guest's flip rate changes which one paces
         static int s_paced_by = -1;
@@ -1400,11 +1657,51 @@ static void present_held(int h, id<CAMetalDrawable> drawable);
 static void held_init(void);
 static void presented_one(void);
 
+// PS4_FRAME_TIMELINE (ps4_frame_timeline.h): one P line per frame the presenter took: when the
+// renderer encoded it, when the presenter took it, when it was due (after the pacing wait), when
+// the renderer's GPU work for it was done, when the display showed it (0 = dropped).
+enum { kTlRing = 64 };
+static struct {
+    _Atomic double ready_ms[kTlRing];
+    _Atomic uint64_t ready_seq[kTlRing];
+    MTLSharedEventListener *listener;
+    dispatch_once_t once;
+} g_tlp;
+
+static void tl_present(const FrameStamp *st, id<MTLSharedEvent> ev, uint64_t ready, id<CAMetalDrawable> drawable,
+                       double take_ms, int held) {
+    if (!ps4_tl_enabled() || !drawable) return;
+    dispatch_once(&g_tlp.once, ^{
+        g_tlp.listener = [[MTLSharedEventListener alloc]
+            initWithDispatchQueue:dispatch_queue_create("ps4.timeline", DISPATCH_QUEUE_SERIAL)];
+    });
+    const uint64_t seq = st->seq;
+    const double render_ms = st->render_ns / 1e6, due_ms = ps4_tl_now_ms();
+    const int k = (int)(seq % kTlRing);
+    atomic_store(&g_tlp.ready_seq[k], seq);
+    atomic_store(&g_tlp.ready_ms[k], 0.0);
+    [ev notifyListener:g_tlp.listener
+               atValue:ready
+                 block:^(id<MTLSharedEvent> e, uint64_t v) {
+                     (void)e;
+                     (void)v;
+                     if (atomic_load(&g_tlp.ready_seq[k]) == seq) atomic_store(&g_tlp.ready_ms[k], ps4_tl_now_ms());
+                 }];
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+        const double r = atomic_load(&g_tlp.ready_seq[k]) == seq ? atomic_load(&g_tlp.ready_ms[k]) : 0.0;
+        ps4_tl_printf("P %llu %.3f %.3f %.3f %.3f %.3f %d %d\n", (unsigned long long)seq, render_ms, take_ms, due_ms, r,
+                      shown.presentedTime * 1000.0, held, ps4_ab_arm_of(seq));
+    }];
+}
+
 static void present_slot(int s, id<CAMetalDrawable> drawable) {
     PresentSlot *ps = &g_pr.slot[s];
     id<MTLCommandBuffer> cb = [g_pr.queue commandBuffer];
+    const double tl_take = ps4_tl_now_ms();
     [cb encodeWaitForEvent:g_pr.ready value:ps->ready];
     const double min_duration = pace_frame(&ps->stamp, g_pr.ready, ps->ready, drawable);
+    tl_present(&ps->stamp, g_pr.ready, ps->ready, drawable, tl_take, 0);
+    g_up_ab_off = ab_is_upscale() && ps4_ab_arm_of(ps->stamp.seq) == 0;
     present_encode(cb, ps->tex, ps->shot_idx, min_duration, drawable);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         (void)done;
@@ -1794,7 +2091,10 @@ static void present_held(int i, id<CAMetalDrawable> drawable) {
     pthread_mutex_unlock(&g_held.mu);
     id<MTLCommandBuffer> cb = [g_pr.queue commandBuffer];
     [cb encodeWaitForEvent:g_held.ev value:ready]; // the renderer has written the frame
+    const double tl_take = ps4_tl_now_ms();
     const double min_duration = pace_frame(&stamp, g_held.ev, ready, drawable);
+    tl_present(&stamp, g_held.ev, ready, drawable, tl_take, 1);
+    g_up_ab_off = ab_is_upscale() && ps4_ab_arm_of(stamp.seq) == 0;
     present_encode(cb, tex, shot, min_duration, drawable);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
         (void)c;

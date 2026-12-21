@@ -16,6 +16,7 @@
 //           the 72-byte SceKernelVirtualQueryInfo with the name at 0x21.
 
 #include "ps4_direct_mem.h"
+#include "recomp_vm_index.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,6 +63,7 @@ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size, size_t al
         pp = &(*pp)->next;
     }
     *pp = e;
+    recomp_vm_index_invalidate(ctx);
     return a;
 }
 uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr, size_t size, int prot, int flags,

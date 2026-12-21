@@ -62,4 +62,18 @@ inline bool SyncEncoderAtPresent(EncoderSync m, bool submit_side_fence, bool ab_
     return !submit_side_fence && (m != EncoderSync::Never || !ab_on);
 }
 
+// The GPU drain at the flip (WaitAll): the guest's frame N+1 writes (camera matrices, dynamic buffers) over memory the
+// GPU reads in place (guest memory is mapped no-copy), so the flip must wait for the GPU unless the title proves its own
+// completion (a label or a submit-side fence: can_skip). PS4_GNM_ASYNC_NO_FENCE=frame only drops the per-submit wait for the
+// ENCODER; it used to drop this drain too (any value did), and Spider-Man then flickered/jittered where the camera moved
+// (matrices rewritten while the previous frame still drew). Only a value other than "frame" (Never) skips it now.
+//   drain_override: PS4_GNM_PRESENT_DRAIN (-1 unset, 0 skip the drain, 1 drain); ab_arm: the in-run A/B arm when
+//   PS4_AB_WHAT=drain (-1 none, 0 skip, 1 drain).
+inline bool SkipPresentDrain(EncoderSync m, bool can_skip, int drain_override = -1, int ab_arm = -1) {
+    if (can_skip) return true;
+    if (m == EncoderSync::EverySubmit) return false;
+    int drain = ab_arm >= 0 ? ab_arm : drain_override >= 0 ? drain_override : (m == EncoderSync::FrameEnd ? 1 : 0);
+    return drain == 0;
+}
+
 } // namespace ps4gnm

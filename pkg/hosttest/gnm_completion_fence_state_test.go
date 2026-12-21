@@ -22,5 +22,5 @@ func TestGnmCompletionFenceState(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("building %s: %v\n%s", name, err, out)
 	}
-	runHostCases(t, bin, []string{"initial", "completion-label", "submit-fence"})
+	runHostCases(t, bin, []string{"initial", "completion-label", "submit-fence", "present-drain"})
 }

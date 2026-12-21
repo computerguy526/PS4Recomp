@@ -26,6 +26,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include <memory>
 #include <string>
@@ -52,6 +54,9 @@ enum GnmCaps : uint32_t {
     // hardware tessellation: SetTessellationFactorBuffer, DrawPatches (Metal 4 has none: the
     // renderer then tessellates with compute, ps4_gnm_tessellator.h)
     kGnmCapPatchDraws = 1u << 5,
+    // object + mesh draws (DrawMesh): the vertex stage's bindings also reach the object and mesh
+    // stages (the mesh tessellator, ps4_gnm_tessellator.h)
+    kGnmCapMeshDraws = 1u << 6,
 };
 
 // A Metal 3 queue holds at most this many uncompleted command buffers; the Metal 4 backend applies
@@ -268,6 +273,20 @@ public:
     // scope: GnmScopeBits (Metal 3). Nothing when no encoder is open (encoder boundaries are
     // ordered by the backend: Metal 3 tracking, Metal 4 a barrier at each encoder start).
     virtual void Barrier(uint32_t after, uint32_t before, uint8_t scope) = 0;
+    // dispatch batching on the open compute encoder (ps4_gnm_dispatch_batch.h; Metal 4 only, else
+    // DeferBegin says no). Between DeferBegin and DeferEnd, dispatches and barriers are recorded (binds and
+    // pipelines take effect at once, as always) and run at the next flush: phase by phase across the groups,
+    // one barrier between phases. Any other command on the encoder flushes first, except dispatches and
+    // barriers inside DeferKeep(true) .. DeferKeep(false), which run at once without flushing (work the
+    // deferred groups do not depend on, and that does not depend on them). DeferFlush: now.
+    virtual bool DeferBegin() { return false; }
+    virtual void DeferEnd() {}
+    virtual void DeferKeep(bool) {}
+    virtual void DeferFlush() {}
+    // the open compute encoder orders every dispatch (BeginCompute(true)): nothing to batch in it
+    virtual bool OpenSerial() const { return false; }
+    // whether DeferBegin can say yes at all (switches), for a backend in front of this one (ReplayBackend)
+    virtual bool DeferConfigured() const { return false; }
     // A fragment shader of the open render pass may store to memory or an image (Metal 4: the next
     // pass's vertex work waits for it, kGpuOptEarlyVertex).
     virtual void NoteFragmentStores() {}
@@ -340,6 +359,13 @@ public:
     virtual void DrawPatches(uint32_t num_control_points, uint32_t patch_start, uint32_t patch_count,
                              id<MTLBuffer> patch_index_buffer, uint64_t patch_index_buffer_offset,
                              uint32_t instance_count, uint32_t base_instance) = 0;
+    // kGnmCapMeshDraws only: object_groups object threadgroups of object_threads threads, each
+    // launching the mesh threadgroups (mesh_threads threads) its payload asks for
+    virtual void DrawMesh(uint32_t object_groups, uint32_t object_threads, uint32_t mesh_threads) {
+        (void)object_groups, (void)object_threads, (void)mesh_threads;
+        fprintf(stderr, "[gnm-draw] FATAL: DrawMesh on a backend without kGnmCapMeshDraws\n");
+        abort();
+    }
     virtual void Dispatch(MTLSize groups, MTLSize threads_per_group) = 0;
     virtual void DispatchThreads(MTLSize threads, MTLSize threads_per_group) = 0;
     virtual void DispatchIndirect(id<MTLBuffer> args, uint64_t off, MTLSize threads_per_group) = 0;
@@ -358,6 +384,17 @@ public:
     virtual void CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes,
                                      MTLSize size, id<MTLTexture> dst, uint32_t slice, uint32_t level,
                                      MTLOrigin origin) = 0;
+    // One plane of a depth/stencil texture to or from a buffer of row_bytes rows: the depth plane
+    // (stencil false: 4-byte floats of Depth32Float(_Stencil8), 2-byte Depth16Unorm) or the stencil
+    // plane (1 byte), as MTLBlitOptionDepthFromDepthStencil / StencilFromDepthStencil select for a
+    // combined format. Inside BeginCopies ... EndEncoder. False: this backend cannot (nothing encoded).
+    virtual bool CopyDepthPlane(bool to_texture, id<MTLBuffer> buf, uint64_t off, uint64_t row_bytes,
+                                uint64_t image_bytes, MTLSize size, id<MTLTexture> tex, uint32_t slice,
+                                bool stencil) {
+        (void)to_texture, (void)buf, (void)off, (void)row_bytes, (void)image_bytes, (void)size, (void)tex;
+        (void)slice, (void)stencil;
+        return false;
+    }
     // One RGBA32Uint texel holds one 16-byte BC block; Metal cannot blit between their formats.
     void CopyPackedMipLevel(id<MTLTexture> blocks, id<MTLBuffer> staging, id<MTLTexture> dst,
                             uint32_t level, MTLSize size) {
@@ -380,6 +417,23 @@ public:
     // frame (the allocator trim); Metal 3 does nothing.
     virtual void NoteFrameEnd() {}
     virtual void PrintEncoderTimes(uint64_t) {} // PS4_GNM_ENCODER_TIMES, Metal 3
+    // GPU timestamps (Metal 4): Timestamp writes one into slot `index` (< TimestampSlots()) of the
+    // backend's timestamp heap at this point of the open part, precisely (Metal may split the open
+    // encoder there: diagnostics only), after the open render encoder's earlier draws or the open
+    // compute encoder's earlier dispatches; false: none written (no heap, no open part).
+    // ReadTimestamps: slots [first, first + n) as ns on the CPU timeline once the work that wrote
+    // them completed (the caller's to know); 0 = not written. Metal 3: none.
+    virtual uint32_t TimestampSlots() const { return 0; }
+    virtual bool Timestamp(uint32_t index) {
+        (void)index;
+        return false;
+    }
+    virtual bool ReadTimestamps(uint32_t first, uint32_t n, uint64_t* ns) {
+        (void)first, (void)n, (void)ns;
+        return false;
+    }
+    // The label the next BeginCompute's encoder is timed under (PS4_GNM_ENCODER_TIMES; static string)
+    virtual void SetNextComputeLabel(const char*) {}
 
 protected:
     GnmBindOps ops_{};

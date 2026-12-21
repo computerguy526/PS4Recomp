@@ -172,6 +172,29 @@ public:
         if (direct_) inner_->BeginCompute(serial);
         else ring_.Reserve(kBeginCompute, serial, 0, 0);
         NoteEncoderOpened(GnmEncoder::Compute);
+        serial_[(int)Target() & 7] = serial;
+    }
+    // dispatch batching: decided on this side (the switches and the open encoder's kind), the
+    // group recorded in the stream; the real backend batches when it is replayed
+    bool OpenSerial() const override { return OpenEncoder() == GnmEncoder::Compute && serial_[(int)Target() & 7]; }
+    bool DeferConfigured() const override { return inner_->DeferConfigured(); }
+    bool DeferBegin() override {
+        if (!inner_->DeferConfigured() || OpenEncoder() != GnmEncoder::Compute || OpenSerial()) return false;
+        if (direct_) return inner_->DeferBegin();
+        ring_.Reserve(kDefer, 0, 0, 0);
+        return true;
+    }
+    void DeferEnd() override {
+        if (direct_) return inner_->DeferEnd();
+        ring_.Reserve(kDefer, 1, 0, 0);
+    }
+    void DeferKeep(bool on) override {
+        if (direct_) return inner_->DeferKeep(on);
+        ring_.Reserve(kDefer, on ? 2 : 3, 0, 0);
+    }
+    void DeferFlush() override {
+        if (direct_) return inner_->DeferFlush();
+        ring_.Reserve(kDefer, 4, 0, 0);
     }
     void BeginCopies() override {
         shadow_.BeforeWork();
@@ -255,6 +278,18 @@ public:
         ring_.Drain();
         inner_->DrawPatches(points, start, count, ib, ib_off, instances, base_instance);
     }
+    void DrawMesh(uint32_t object_groups, uint32_t object_threads, uint32_t mesh_threads) override {
+        ring_.Drain(); // rare (tessellated draws): in order, on this thread
+        inner_->DrawMesh(object_groups, object_threads, mesh_threads);
+    }
+    uint32_t TimestampSlots() const override { return inner_->TimestampSlots(); }
+    bool Timestamp(uint32_t index) override {
+        ring_.Drain(); // diagnostics (sampled): in order, on this thread
+        return inner_->Timestamp(index);
+    }
+    bool ReadTimestamps(uint32_t first, uint32_t n, uint64_t* ns) override {
+        return inner_->ReadTimestamps(first, n, ns);
+    }
     void Dispatch(MTLSize groups, MTLSize tpt) override {
         BeforeCommand();
         if (direct_) return inner_->Dispatch(groups, tpt);
@@ -324,6 +359,16 @@ public:
         c.src_origin = origin;
         TextureCopy(kCopyToBuffer, src, nil, c);
     }
+    bool CopyDepthPlane(bool to_texture, id<MTLBuffer> buf, uint64_t off, uint64_t row_bytes, uint64_t image_bytes,
+                        MTLSize size, id<MTLTexture> tex, uint32_t slice, bool stencil) override {
+        BeforeCommand();
+        if (direct_) return inner_->CopyDepthPlane(to_texture, buf, off, row_bytes, image_bytes, size, tex, slice, stencil);
+        Copy c;
+        c.buf = Bits(buf), c.buf_off = off, c.row_bytes = row_bytes, c.image_bytes = image_bytes, c.size = size;
+        c.dst_slice = slice, c.pad = stencil ? 1u : 0u;
+        TextureCopy(to_texture ? kDepthPlaneFromBuffer : kDepthPlaneToBuffer, nil, tex, c);
+        return true;
+    }
     void CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes, MTLSize size,
                              id<MTLTexture> dst, uint32_t slice, uint32_t level, MTLOrigin origin) override {
         BeforeCommand();
@@ -367,8 +412,10 @@ private:
         kCopyRegion, kCopyToBuffer, kCopyFromBuffer,
         kMakeResident, kEvict, kFrameEnd,
         kBindBuffer, kBindBufferOffset, kBindBytes, kBindTexture, kBindSampler, kUseResource,
+        kDepthPlaneToBuffer, kDepthPlaneFromBuffer, kDefer,
         kNoteFragmentStores, kNoteVertexStores, kNotePassWrites,
     };
+    bool serial_[8] = {};
     struct Copy {
         MTLOrigin src_origin{}, dst_origin{};
         MTLSize size{};
@@ -615,6 +662,12 @@ private:
             break;
         }
         case kBeginCompute: be.BeginCompute(c.a != 0); break;
+        case kDefer:
+            if (c.a == 0) be.DeferBegin(); // a refusal here: the group runs as recorded, unbatched
+            else if (c.a == 1) be.DeferEnd();
+            else if (c.a == 4) be.DeferFlush();
+            else be.DeferKeep(c.a == 2);
+            break;
         case kBeginCopies: be.BeginCopies(); break;
         case kEndEncoder: be.EndEncoder(); break;
         case kLabel:
@@ -644,6 +697,15 @@ private:
             else
                 be.CopyBufferToTexture(Obj(k.buf), k.buf_off, k.row_bytes, k.image_bytes, k.size, dst, k.dst_slice,
                                        k.dst_level, k.dst_origin);
+            Release(p[0]);
+            Release(p[1]);
+            break;
+        }
+        case kDepthPlaneToBuffer:
+        case kDepthPlaneFromBuffer: {
+            const Copy k = Read<Copy>(p + 2);
+            be.CopyDepthPlane(c.op == kDepthPlaneFromBuffer, Obj(k.buf), k.buf_off, k.row_bytes, k.image_bytes, k.size,
+                              Obj(p[1]), k.dst_slice, k.pad != 0);
             Release(p[0]);
             Release(p[1]);
             break;

@@ -23,7 +23,8 @@ func TestMetalGuestRecord(t *testing.T) {
 	const mod = "modules/libSceGnmDriver/"
 	args := []string{"-std=c++20", "-fobjc-arc", "-O2", "-I" + filepath.Join(gcn, "include"), "-I" + mod, "-Icore", source,
 		mod + "ps4_gnm_guest_record.cpp", mod + "ps4_gnm_prepare.mm", mod + "ps4_gnm_library_store.mm",
-		mod + "ps4_gnm_pipeline_archive.mm"}
+		mod + "ps4_gnm_pipeline_archive.mm",
+		filepath.Join(root, "tests", "gnm_metal_test", "shader_cache_quit_stub.mm")}
 	// with the recompiler's library (scripts/build.sh), a recorded shader is translated again too
 	libs := []string{filepath.Join(gcn, "libgcn_recompiler.a"), filepath.Join(root, "3rdparty", "spirv-cross", "libspirv-cross.a")}
 	if _, err := os.Stat(libs[0]); err == nil {

@@ -101,6 +101,20 @@ void ForEachField(Rt& rt, F&& f) {
         f("vs_sw.is_indirect", rt.vs_sw.is_indirect);
         f("vs_sw.tess_emulated_primitive", rt.vs_sw.tess_emulated_primitive);
     }
+    // tessellation stages (set only there: the ids of the other stages stay as they were)
+    if (rt.sw_stage == GCN_SW_TESS_CONTROL) {
+        f("tcs.num_input_control_points", rt.tcs.num_input_control_points);
+        f("tcs.num_threads", rt.tcs.num_threads);
+        f("tcs.tess_type", rt.tcs.tess_type);
+        f("tcs.offchip_lds_enable", rt.tcs.offchip_lds_enable);
+    }
+    if (rt.sw_stage == GCN_SW_TESS_EVAL) {
+        f("tes.tess_type", rt.tes.tess_type);
+        f("tes.tess_topology", rt.tes.tess_topology);
+        f("tes.tess_partitioning", rt.tes.tess_partitioning);
+        f("tcs.offchip_lds_enable", rt.tcs.offchip_lds_enable); // the domain shader's too (VS_PROGRAM OC_LDS_EN)
+    }
+    if (rt.hw_stage == GCN_HW_LS) f("ls.ls_stride", rt.ls.ls_stride);
     if (rt.hw_stage == GCN_HW_VS) {
         f("vs.num_outputs", rt.vs.num_outputs);
         for (int i = 0; i < 3; ++i)
@@ -167,6 +181,16 @@ void ForEachField(Rt& rt, F&& f) {
 inline bool Covered(uint32_t hw, uint32_t sw) {
     return (hw == GCN_HW_VS && sw == GCN_SW_VERTEX) || hw == GCN_HW_PS || hw == GCN_HW_CS;
 }
+
+// The stages of a tessellation set: the LS, the HS and the domain shader (on the VS stage). Each is
+// recorded like the others, but translated only as a set (gcn_compile_tess_shaders_msl), which a
+// tessellation set record (kind kTessSet, ps4_gnm_guest_record.h) names.
+inline bool TessCovered(uint32_t hw, uint32_t sw) {
+    return (hw == GCN_HW_LS && sw == GCN_SW_VERTEX) || (hw == GCN_HW_HS && sw == GCN_SW_TESS_CONTROL) ||
+           (hw == GCN_HW_VS && sw == GCN_SW_TESS_EVAL);
+}
+// What the record keeps a shader record of.
+inline bool Recorded(uint32_t hw, uint32_t sw) { return Covered(hw, sw) || TessCovered(hw, sw); }
 
 // The program (its bytes), the state and the specialization of a shader.
 inline Id ShaderId(const uint64_t code_hash[2], uint32_t code_size, const gcn_runtime_info& rt, uint64_t spec,

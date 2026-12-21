@@ -24,6 +24,8 @@
 #include "ps4_gnm_shader_cache.h"
 #include "ps4_gnm_ib.h"
 #include "ps4_gnm_lod_stats.h"
+#include "ps4_gnm_gpu_clock.h"
+#include "ps4_frame_timeline.h"
 #include "ps4_gnm_wait_queue.h"
 #include "ps4_gnmdriver.h"
 #include "ps4_videoout.h"
@@ -154,9 +156,37 @@ static inline void *GuestMemPtr(GuestContext *ctx, uint64_t addr, size_t len) {
     return ctx->mem_base + addr;
 }
 
-static inline uint64_t GpuClock64() {
-    // shadPS4 reports nanoseconds for GpuClock64 / PerfCounter.
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+// Rates of the end-of-pipe clock labels (ps4_gnm_gpu_clock.h): PS4_GNM_GPU_CLOCKS=hw = the console's 100 MHz global
+// clock (data_sel 3) and 800 MHz GPU core clock (data_sel 4); default nanoseconds for both.
+static const ps4gnm_clock::Rates &GpuClockRates() {
+    static const ps4gnm_clock::Rates r = [] {
+        const ps4gnm_clock::Rates v = ps4gnm_clock::ParseRates(getenv("PS4_GNM_GPU_CLOCKS"), getenv("PS4_GNM_GPU_CORE_HZ"));
+        if (v.hw())
+            fprintf(stderr, "[ps4-gnm] GPU clock labels: data_sel 3 at %llu Hz, data_sel 4 at %llu Hz (PS4_GNM_GPU_CLOCKS=hw)\n",
+                    (unsigned long long)v.sel3_hz, (unsigned long long)v.sel4_hz);
+        return v;
+    }();
+    return r;
+}
+}  // namespace
+extern "C" uint32_t ps4_gnm_core_clock_frequency(void) { return ps4gnm_clock::CoreClockFrequency(GpuClockRates()); }
+namespace {
+
+static std::atomic<bool> s_logged_first_clock[2];
+static inline uint64_t GpuClock64(uint32_t data_sel) {
+    if (LogOnce(s_logged_first_clock[data_sel == ps4gnm_clock::kSelPerfCounter]))
+        fprintf(stderr, "[ps4-gnm] first GPU clock label: data_sel=%u (logged once per selector)\n", data_sel);
+    const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    // in-run A/B (PS4_AB_FRAMES + PS4_AB_WHAT=gpuclock): arm A nanoseconds, arm B the console rates
+    static const bool ab = ps4_ab_what_is("gpuclock") && ps4_ab_arm_of(0) >= 0;
+    if (ab) {
+        static const ps4gnm_clock::Rates hw = ps4gnm_clock::ParseRates("hw", getenv("PS4_GNM_GPU_CORE_HZ"));
+        static std::mutex mu;
+        static ps4gnm_clock::AbClock clk;
+        std::lock_guard<std::mutex> lk(mu);
+        return clk.Value(hw, data_sel, ns, ps4_ab_arm() == 1 ? 1 : 0);
+    }
+    return ps4gnm_clock::LabelClock(GpuClockRates(), data_sel, ns);
 }
 
 // Performs the memory write selected by data_sel. Returns true if a write happened.
@@ -174,7 +204,7 @@ static bool WriteFenceData(GuestContext *ctx, uint64_t addr, uint32_t data_sel,
     case kDataSel64:
     case kDataSelGpuClock64:
     case kDataSelPerfCounter: {
-        uint64_t value = (data_sel == kDataSel64) ? ((uint64_t)data_lo | ((uint64_t)data_hi << 32)) : GpuClock64();
+        uint64_t value = (data_sel == kDataSel64) ? ((uint64_t)data_lo | ((uint64_t)data_hi << 32)) : GpuClock64(data_sel);
         // 64-bit fences must be qword aligned on HW; the low bits are ignored there.
         uint64_t *dst = (uint64_t *)GuestMemPtr(ctx, addr & ~7ULL, 8);
         if (!dst) return false;
@@ -835,6 +865,42 @@ static void DumpShaderAtDraw(GuestContext *ctx, const char *stage, uint32_t pgm_
     for (uint32_t r = 0x2C00; r < 0x10000; r++) {
         if (g_liverpool_regs[r] != 0 && (r < 0x3000 || r >= 0xA000)) fprintf(f, "%04x %08x\n", r, g_liverpool_regs[r]);
     }
+    // The guest memory behind the stage's user data, so gcn_test translates it with the draw's real sharps
+    // ("mem" lines): pointers in user data (SRT tables, 4 KiB each) and one level of buffer descriptors
+    // inside those tables (up to 4 KiB of each buffer).
+    const uint32_t ud0 = pgm_lo_reg == 0x2E0C ? 0x2E40 : pgm_lo_reg + 4; // SPI_SHADER_USER_DATA_*_0
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+    const auto add_span = [&](uint64_t a, uint64_t sz) {
+        if (a < 0x10000 || (a & 3) || a >= ctx->mem_size || spans.size() >= 64) return false;
+        if (sz > ctx->mem_size - a) sz = ctx->mem_size - a;
+        for (const auto& sp : spans)
+            if (sp.first == a) return false;
+        spans.push_back({a, sz});
+        return true;
+    };
+    for (uint32_t i = 0; i + 1 < 16; ++i) {
+        const uint64_t ptr = (uint64_t)g_liverpool_regs[ud0 + i] | ((uint64_t)(g_liverpool_regs[ud0 + i + 1] & 0xFFFF) << 32);
+        add_span(ptr, 4096);
+    }
+    const size_t tables = spans.size();
+    for (size_t t = 0; t < tables; ++t) {
+        const uint32_t *w = (const uint32_t *)(ctx->mem_base + spans[t].first);
+        for (size_t k = 0; k + 4 <= spans[t].second / 4; k += 4) {
+            const uint64_t base = (uint64_t)w[k] | ((uint64_t)(w[k + 1] & 0xFFF) << 32);
+            const uint32_t stride = (w[k + 1] >> 16) & 0x3FFF, records = w[k + 2];
+            const uint64_t bytes = (uint64_t)records * (stride ? stride : 1);
+            if (records && bytes <= (64u << 20)) add_span(base, bytes < 4096 ? bytes : 4096);
+        }
+    }
+    for (size_t i = 0; i < spans.size(); ++i) {
+        char mp[1024];
+        snprintf(mp, sizeof(mp), "%s/%s_%llx.m%zu.bin", dir, stage, (unsigned long long)addr, i);
+        if (FILE *m = fopen(mp, "wb")) {
+            fwrite(ctx->mem_base + spans[i].first, 1, spans[i].second, m);
+            fclose(m);
+            fprintf(f, "mem %llx %s_%llx.m%zu.bin\n", (unsigned long long)spans[i].first, stage, (unsigned long long)addr, i);
+        }
+    }
     fclose(f);
 }
 
@@ -842,12 +908,15 @@ static void DumpShadersForDraw(GuestContext *ctx, const char *draw, bool compute
     if (compute) {
         DumpShaderAtDraw(ctx, "cs", 0x2E0C, draw);
     } else {
-        DumpShaderAtDraw(ctx, "vs", 0x2C48, draw);
+        // only the stages VGT_SHADER_STAGES_EN enables (the others' registers are stale); a VS that
+        // runs as the domain shader (VS_EN = 1) is named "ds", gcn_test translates it as such
+        const uint32_t en = g_liverpool_regs[0xA2D5];
+        DumpShaderAtDraw(ctx, ((en >> 6) & 3) == 1 ? "ds" : "vs", 0x2C48, draw);
         DumpShaderAtDraw(ctx, "ps", 0x2C08, draw);
-        DumpShaderAtDraw(ctx, "es", 0x2CC8, draw);
-        DumpShaderAtDraw(ctx, "gs", 0x2C88, draw);
-        DumpShaderAtDraw(ctx, "ls", 0x2D48, draw);
-        DumpShaderAtDraw(ctx, "hs", 0x2D08, draw);
+        if ((en >> 3) & 3) DumpShaderAtDraw(ctx, "es", 0x2CC8, draw);
+        if ((en >> 5) & 1) DumpShaderAtDraw(ctx, "gs", 0x2C88, draw);
+        if (en & 3) DumpShaderAtDraw(ctx, "ls", 0x2D48, draw);
+        if ((en >> 2) & 1) DumpShaderAtDraw(ctx, "hs", 0x2D08, draw);
     }
 }
 

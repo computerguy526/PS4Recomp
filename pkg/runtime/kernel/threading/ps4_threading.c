@@ -630,9 +630,15 @@ static void guest_worker_apply_qos(const char *name) {
       [PS4_QOS_INITIATED] = QOS_CLASS_USER_INITIATED,
       [PS4_QOS_INTERACTIVE] = QOS_CLASS_USER_INTERACTIVE,
   };
-  const Ps4GuestQos q =
-      ps4_guest_thread_qos(name, getenv("PS4_GUEST_WORKER_QOS"), getenv("PS4_GUEST_LOADER_QOS"));
+  const Ps4GuestQos q = ps4_guest_thread_qos_named(name, getenv("PS4_GUEST_WORKER_QOS"), getenv("PS4_GUEST_LOADER_QOS"),
+                                                  getenv("PS4_GUEST_WORKER_NAMES"), getenv("PS4_GUEST_LOADER_NAMES"));
   if (q != PS4_QOS_UNCHANGED) pthread_set_qos_class_self_np(kClass[q], 0);
+  static int log_on = -1;
+  if (log_on < 0) log_on = getenv("PS4_GUEST_QOS_LOG") && !strcmp(getenv("PS4_GUEST_QOS_LOG"), "1");
+  if (log_on) {
+    static const char *const kName[] = {"default", "utility", "initiated", "interactive"};
+    fprintf(stderr, "[ps4-qos] thread \"%s\": %s\n", name, kName[q]);
+  }
 }
 #endif
 

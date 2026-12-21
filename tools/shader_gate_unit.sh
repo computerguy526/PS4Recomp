@@ -20,4 +20,7 @@ printf '%s\n' "z $P" > $T/log;                      check "a line that only quot
 printf '[gnm-live-key] library 0123456789abcdef: new program\n[gnm-live-key] library fedcba9876543210: new program\n%s\n' "$F" > $T/log
                                                     check "what was compiled, counted" 1 "2 library: new program" $T/log
 printf '\xff\xfe binary\n%s\n' "$P" > $T/log;       check "bytes that are no text" 0 "PASS" $T/log
+# tessellation/mesh functions compiled in the background in play count as live (live_tess, in live)
+M='[gnm-gate] live=2 live_libs=0 live_render=0 live_compute=0 live_tess=2 ready_libs=9 skipped_draws=0 compile_ms_in_frames=0 pso_waits=0 pso_waits_met=0 verdict=FAIL'
+printf '%s\n' "$M" > $T/log;                        check "mesh live compiles fail the gate" 1 "live_tess=2" $T/log
 echo "shader_gate_unit: $n checks$([ $bad = 0 ] && echo ': passed' || echo ': FAILED')"; exit $bad

@@ -198,8 +198,13 @@ int32_t sceGnmGetOffChipTessellationBufferSize(void) {
     return (int32_t)GNM_TESSELLATION_RING_SIZE;
 }
 
+uint32_t ps4_gnm_core_clock_frequency(void); // ps4_gnm_metal.mm (PS4_GNM_GPU_CLOCKS)
 uint32_t sceGnmGetGpuCoreClockFrequency(void) {
-    return 800u; // Liverpool GPU base clock: 800 MHz
+    // Liverpool GPU base clock: 800 MHz. Default the old 800; PS4_GNM_GPU_CLOCKS=hw reports Hz (800000000) like the SDK.
+    static int logged = 0;
+    const uint32_t hz = ps4_gnm_core_clock_frequency();
+    if (logged++ < 2) fprintf(stderr, "[ps4-gnm] sceGnmGetGpuCoreClockFrequency -> %u\n", hz);
+    return hz;
 }
 
 int32_t sceGnmAreSubmitsAllowed(void) {

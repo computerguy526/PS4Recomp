@@ -298,6 +298,38 @@ static void case_flip_rate_30(void) {
     exact_display(60, 2, 3);
 }
 
+// PS4_FLIP_RATE_MIN: a floor on the guest's flip rate. A guest at 60 Hz with floor 1 is paced as one at 30 Hz
+// (every second vblank of the unchanged 60 Hz timeline); a slower guest keeps its own rate.
+static void case_flip_rate_min(void) {
+    CHECK(ps4_flip_rate_min_parse(NULL) == 0 && ps4_flip_rate_min_parse("") == 0, "unset: no floor");
+    CHECK(ps4_flip_rate_min_parse("0") == 0 && ps4_flip_rate_min_parse("1") == 1 && ps4_flip_rate_min_parse("2") == 2,
+          "0, 1, 2");
+    CHECK(ps4_flip_rate_min_parse("3") == 0 && ps4_flip_rate_min_parse("12") == 0 && ps4_flip_rate_min_parse("x") == 0,
+          "anything else: no floor");
+    CHECK(ps4_flip_rate_effective(0, 0) == 0 && ps4_flip_rate_effective(1, 0) == 1, "no floor: the guest's rate");
+    CHECK(ps4_flip_rate_effective(0, 1) == 1 && ps4_flip_rate_effective(0, 2) == 2, "a faster guest is held to the floor");
+    CHECK(ps4_flip_rate_effective(2, 1) == 2, "a slower guest keeps its rate");
+    CHECK(ps4_flip_rate_effective(7, 1) == 1 && ps4_flip_rate_effective(0, -1) == 0, "unknown values as 60 Hz");
+    const int r = ps4_flip_rate_effective(0, 1);
+    exact_display(60, r, 2);
+    exact_display(120, r, 4);
+    paced_display(72, false, r, 30, 2, 3);
+    // the flips land on every second tick of the same 60 Hz timeline the guest's vblanks use
+    ps4_flip_pacer p;
+    ps4_flip_pacer_init(&p, kEpoch);
+    const ps4_display_info d = {72, false};
+    uint64_t now = ps4_vblank_tick_ns(kEpoch, 100) + 100000, prev = 0;
+    for (int i = 0; i < 10; i++) {
+        ps4_present_plan a = ps4_flip_pacer_plan(&p, PS4_PRESENT_VSYNC, r, PS4_FLIP_MODE_VSYNC, d, now);
+        const uint64_t tick = ps4_vblank_ticks_at(kEpoch, a.not_before_ns);
+        CHECK(a.not_before_ns == ps4_vblank_tick_ns(kEpoch, tick), "flip %d on a vblank tick", i);
+        if (i) CHECK(tick == prev + 2, "flip %d two vblanks after the last (%llu, %llu)", i, (unsigned long long)tick,
+                     (unsigned long long)prev);
+        prev = tick;
+        now = a.not_before_ns + 1000000;
+    }
+}
+
 // No drift: over an hour at 72 Hz the guest shows exactly 60 frames a second.
 static void case_no_drift(void) {
     const sim_display d = {72, false, 0.5 / 72};
@@ -471,6 +503,7 @@ static const struct {
     {"144hz", case_144hz},
     {"promotion", case_promotion},
     {"flip-rate-30", case_flip_rate_30},
+    {"flip-rate-min", case_flip_rate_min},
     {"no-drift", case_no_drift},
     {"late-frame", case_late_frame},
     {"unpaced", case_unpaced},

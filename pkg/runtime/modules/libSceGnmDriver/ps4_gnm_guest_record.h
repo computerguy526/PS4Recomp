@@ -59,6 +59,9 @@ struct Shader {
     uint32_t ud[16] = {};
     std::vector<Span> reads; // guest memory read besides the program; sorted, not overlapping
     std::vector<Id> pool;    // the permutations it was translated beside, in order
+    // a later record of the same identity that replaces an earlier one (its record did not translate
+    // back to this identity: Recorder::SetStale); kept by Merge and compaction
+    bool replaces = false;
 };
 
 struct Variant {
@@ -103,6 +106,7 @@ struct Contents {
 // The state of a recorded pipeline (ps4_gnm_pipeline_state.h) with its shaders named as in `texts` (one build's
 // of Contents::texts). Empty: a shader of it has none there.
 inline std::string PipelineState(const Pipeline& p, const std::unordered_map<Id, TextKey, IdHash>& texts) {
+    if (p.kind != 'r' && p.kind != 'c') return {}; // a tessellation set (kTessSet) is no pipeline state
     auto v = texts.find(p.vs);
     if (v == texts.end()) return {};
     std::string state((const char*)&v->second.h1, 8);
@@ -116,6 +120,76 @@ inline std::string PipelineState(const Pipeline& p, const std::unordered_map<Id,
         state.append((const char*)&ps, 8);
     }
     return state + p.rest;
+}
+
+// A tessellation set the renderer met (pipeline kind kTessSet): vs = the LS, ps = the HS, rest = the domain
+// shader's id and the LS index mode (0 none, 1 u16, 2 u32). Prepare translates the three together and
+// compiles the LS (of that mode), HS and domain texts, so a fresh cache with the record does not compile them
+// in frames.
+constexpr char kTessSet = 't';
+inline Pipeline TessSet(const Id& ls, const Id& hs, const Id& ds, uint8_t index_mode) {
+    Pipeline p;
+    if (!ls || !hs || !ds || index_mode > 2) return p;
+    p.kind = kTessSet;
+    p.vs = ls;
+    p.ps = hs;
+    p.rest.assign((const char*)&ds.a, 8);
+    p.rest.append((const char*)&ds.b, 8);
+    p.rest.push_back((char)index_mode);
+    p.id = PipelineId(p.kind, p.vs, p.ps, p.rest.data(), p.rest.size());
+    return p;
+}
+// False if p is no tessellation set.
+inline bool ParseTessSet(const Pipeline& p, Id* ls, Id* hs, Id* ds, uint8_t* index_mode) {
+    if (p.kind != kTessSet || p.rest.size() != 17 || !p.vs || !p.ps) return false;
+    *ls = p.vs;
+    *hs = p.ps;
+    memcpy(&ds->a, p.rest.data(), 8);
+    memcpy(&ds->b, p.rest.data() + 8, 8);
+    *index_mode = (uint8_t)p.rest[16];
+    return *ds && *index_mode <= 2;
+}
+
+// A tessellation set recorded before its stages kept their tessellation state (rt-a 75b4717a): the HS without
+// tcs.* (no control points, no threads) or a domain shader whose off-chip flag is not its HS's. Such a record
+// cannot be translated (the hull/domain transforms find no tess-constants V# or tess factor store they know:
+// hull_shader_transform.cpp asserts), and every one has a twin record of the same programs with the state.
+inline bool TessSetStale(const Shader& hs, const Shader& ds) {
+    return hs.rt.tcs.num_threads == 0 || hs.rt.tcs.num_input_control_points == 0 ||
+           ds.rt.tcs.offchip_lds_enable != hs.rt.tcs.offchip_lds_enable;
+}
+
+// The tessellation sets of c (indices into c.pipelines, file order) that build `abi` is to translate again:
+// all but those it already failed to make (text kFailed) and stale ones (TessSetStale). A set that fails is
+// marked, so it costs no time and no translator asserts in later sessions. *known_failed (optional): those left
+// out as failed; *stale (optional): those left out as stale (never translated, no asserts).
+inline std::vector<size_t> TessSetsToPrepare(const Contents& c, uint64_t abi, size_t* known_failed = nullptr,
+                                             size_t* stale = nullptr) {
+    std::vector<size_t> out;
+    size_t skipped = 0, old = 0;
+    const auto t = c.texts.find(abi);
+    for (size_t i = 0; i < c.pipelines.size(); ++i) {
+        const Pipeline& p = c.pipelines[i];
+        Id ls, hs, ds;
+        uint8_t mode = 0;
+        if (!ParseTessSet(p, &ls, &hs, &ds, &mode)) continue;
+        const auto h = c.shader_at.find(hs), d = c.shader_at.find(ds);
+        if (h != c.shader_at.end() && d != c.shader_at.end() && TessSetStale(c.shaders[h->second], c.shaders[d->second])) {
+            ++old;
+            continue;
+        }
+        if (t != c.texts.end()) {
+            auto f = t->second.find(p.id);
+            if (f != t->second.end() && f->second.stage == kFailed) {
+                ++skipped;
+                continue;
+            }
+        }
+        out.push_back(i);
+    }
+    if (known_failed) *known_failed = skipped;
+    if (stale) *stale = old;
+    return out;
 }
 
 // Adds the records in data to *c. Damaged stretches are skipped.
@@ -169,8 +243,15 @@ public:
     bool Enabled() const { return fd_ >= 0; }
     uint64_t abi() const { return abi_; }
 
-    // True if the permutation is recorded already (then nothing has to be traced).
+    // True if the permutation is recorded already (then nothing has to be traced); not for a stale one.
     bool Known(const Id& id);
+    // the shader's record does not translate back to its identity (the preparation's translation of it
+    // has another specialization: its user data and reads are of another draw), so play's translations of it
+    // were live in every new build. Known() says no from now on, and the next Add() of it replaces the record.
+    void SetStale(const Id& id);
+    bool Stale(const Id& id);
+    // A copy of the recorded shader (false: none).
+    bool Find(const Id& id, Shader* out);
     // Appends the shader (and its program) unless it is known.
     void Add(const Shader& s, const uint8_t* code, size_t n);
     void AddVariant(const Variant& v);
@@ -194,6 +275,7 @@ private:
     std::mutex mu_;
     Contents c_;
     std::unordered_set<Id, IdHash> used_; // this session
+    std::unordered_set<Id, IdHash> stale_; // SetStale, not replaced yet
     uint64_t abi_ = 0;
     int fd_ = -1;
     double t0_ = 0;

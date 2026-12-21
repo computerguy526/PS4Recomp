@@ -111,6 +111,12 @@ static void file(void) {
 
     write_text("CUSA1.cfg", "lang=1\nmetal=4\nother=x\n");
     CHECK(ps4_settings_file_load(g_dir, "CUSA1", "game", &s) && s.lang == 1 && s.metal == 4);
+    CHECK(ps4_settings_metal_sanitize(0) == 0 && ps4_settings_metal_sanitize(3) == 3 && ps4_settings_metal_sanitize(4) == 4);
+    CHECK(ps4_settings_metal_sanitize(5) == 0 && ps4_settings_metal_sanitize(-1) == 0); // unknown = automatic
+    CHECK(ps4_settings_metal_auto(true) == 4 && ps4_settings_metal_auto(false) == 3);
+    CHECK(ps4_settings_upscale_default("metalfx") == 1 && ps4_settings_upscale_default("MetalFX") == 1);
+    CHECK(ps4_settings_upscale_default(NULL) == 0 && ps4_settings_upscale_default("off") == 0 &&
+          ps4_settings_upscale_default("") == 0);
     s.lang = 10;
     s.vibration = 1;
     char p[512], buf[256] = {0};

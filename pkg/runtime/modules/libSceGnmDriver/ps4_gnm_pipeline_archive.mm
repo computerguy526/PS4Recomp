@@ -1,5 +1,6 @@
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_library_store.h"
+#include "ps4_gnm_shader_cache.h"
 #import <Foundation/Foundation.h>
 #include <algorithm>
 #include <atomic>
@@ -736,6 +737,11 @@ extern "C" void ps4_gnm_pso_archive_save_for_quit(double timeout_s) {
     // (PrepareBeforePlay in ps4_gnm_draw.mm), so the quit does not wait for more than timeout_s.
     const double t0 = CFAbsoluteTimeGetCurrent();
     const size_t queued = ps4gnm_lib_store::Queued();
+    // smcache: the GCN translation cache writes on its own queue too; a program recorded in this session
+    // and not written would be translated live by the next start
+    if (!ps4gnm_shader_cache::Flush(timeout_s * 0.5))
+        fprintf(stderr, "[gnm-cache] quit: %zu translations not written in time (the next start translates them)\n",
+                ps4gnm_shader_cache::Queued());
     ps4gnm_lib_store::Hurry();
     if (ps4gnm_pso_archive::Enabled() && !ps4gnm_pso_archive::SaveNow(timeout_s * 0.5))
         fprintf(stderr, "[gnm-pso-archive] quit: save failed or did not finish in %.1f s\n", timeout_s * 0.5);

@@ -14,6 +14,24 @@
 // with a dispatch barrier between them, then an indexed indirect draw of `result.draw` over
 // `indices` (uint32) with the pull variant of the domain shader, which reads
 // points[vertex_id] = (u, v, w, as_type<float>(patch)) (quads: w = 0).
+//
+// Mesh tessellator (PS4_GNM_TESS=mesh; object + mesh stages, no patch draws needed): per draw one
+// object + mesh draw replaces count / offsets / emit and the indirect draw.
+//   object stage  ps4_tess_object, one thread per patch (kObjectThreads patches per threadgroup at
+//                 most): the patch's factors processed as the tessellator does, its units (one
+//                 stitch each: an edge of a ring, the center) packed in order into mesh threadgroups
+//                 of at most max_v points and MeshMaxPrimitives(max_v) triangles -> the payload;
+//                 a patch of at most prestitch_max triangles also stitched (point indices of the
+//                 patch, storage order) into the draw's scratch
+//   mesh stage    the domain shader's mesh function (MakeMeshSource, from its pull variant): the
+//                 threadgroup's triangles (read from the scratch, or else each thread stitches every
+//                 kMeshThreads-th unit, only the triangles in the threadgroup's range kept), its
+//                 points numbered locally (a hash),
+//                 each point placed (closed form, the tessellator's own fixed point math) and run
+//                 through the domain shader once; triangles out in the tessellator's order and winding.
+// Culled patches (a zero / NaN edge factor) make no threadgroup. The output is the compute
+// tessellator's: the same domain points bit for bit, the same triangles (tests/gnm_metal_test/
+// mesh_tessellator.mm). Points output (point mode) is not supported (MakeMeshSource fails).
 #ifndef PS4_GNM_TESSELLATOR_H
 #define PS4_GNM_TESSELLATOR_H
 
@@ -21,6 +39,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace ps4gnm_tess {
 
@@ -41,6 +60,15 @@ enum Domain : uint32_t { kTriangle = 0, kQuad = 1 };
 enum Partitioning : uint32_t { kInteger = 0, kPow2 = 1, kFractionalOdd = 2, kFractionalEven = 3 };
 // D3D11_TESSELLATOR_OUTPUT_PRIMITIVE (lines only exist for isolines, which Metal cannot run)
 enum Output : uint32_t { kPoints = 0, kTrianglesCw = 2, kTrianglesCcw = 3 };
+
+// Threads of the one threadgroup of ps4_tess_offsets (at most; its threadgroup arrays hold 1024).
+constexpr uint32_t kOffsetsThreads = 1024;
+// The threadgroup width for ps4_tess_offsets over patch_count patches.
+inline uint32_t OffsetsThreads(uint32_t patch_count, uint32_t pso_max) {
+    uint32_t n = 32;
+    while (n < patch_count && n < kOffsetsThreads) n <<= 1;
+    return n < pso_max ? n : pso_max;
+}
 
 // The most points / indices one patch can produce (D3D11 MAX_POINT_COUNT / MAX_INDEX_COUNT).
 constexpr uint32_t kMaxPointsPerPatch = 65 * 65;
@@ -74,9 +102,92 @@ struct Kernels {
     id<MTLComputePipelineState> count = nil;
     id<MTLComputePipelineState> offsets = nil;
     id<MTLComputePipelineState> emit = nil;
+    id<MTLFunction> object = nil; // the mesh tessellator's object function
 };
 
-// The kernels' MSL (for tests and diagnostics).
+// ---- mesh tessellator
+// Buffer slots of the object and mesh stages (the mesh stage's other slots are the domain shader's).
+enum : uint32_t {
+    kMeshParamsSlot = 20,   // MeshParams (bytes)
+    kMeshFeedbackSlot = 21, // MeshFeedback, kept across draws (atomics)
+    kMeshFactorsSlot = 22,  // the HS's factors, as kFactorsSlot
+    kMeshScratchSlot = 23,  // the pre-stitch scratch of the draw (kMeshScratchHeaderBytes, then ushorts)
+};
+constexpr uint32_t kObjectThreads = 32;  // threads per object threadgroup (one SIMD group)
+constexpr uint32_t kMeshThreads = 128;   // threads per mesh threadgroup
+constexpr uint32_t kMaxMeshGroups = 1024; // mesh threadgroups per object threadgroup (Metal's limit)
+
+struct MeshParams {
+    uint32_t domain;
+    uint32_t partitioning;
+    uint32_t output;
+    uint32_t patch_count;
+    uint32_t patches_per_object; // PatchesPerObject
+    uint32_t max_v;              // the mesh function's MeshConfig::max_v
+    uint32_t max_p;              // MeshMaxPrimitives(max_v)
+    uint32_t base_instance;
+    uint32_t scratch_capacity; // point indices (ushorts) after the scratch's header
+    uint32_t prestitch_max;    // patches of at most this many triangles are pre-stitched (0: none)
+    uint32_t pad[2];
+};
+
+// The scratch's header: a counter the object stage bumps (zero before the draw), padding.
+constexpr uint32_t kMeshScratchHeaderBytes = 16;
+// Pre-stitch (PS4_GNM_MESH_PRESTITCH overrides): the object stage stitches the triangles of patches
+// with at most this many (one thread per patch, its connectivity walked once) into the draw's
+// scratch, and their mesh threadgroups read them; other patches (and threadgroups whose patches did
+// not fit the scratch) are stitched by the mesh threadgroups' threads (each walks the patch's
+// connectivity, stitching every kMeshThreads-th unit). Bench (mesh_tessellator --bench, 11 draws x
+// 27 patches): pre-stitching is 4-9x faster at every factor (the mesh stage's walk, once per mesh
+// threadgroup, kept few threadgroups in flight), so the default is every patch (64 x 64 x 2).
+constexpr uint32_t kMeshDefaultPrestitchMax = 8192;
+
+struct MeshFeedback {
+    uint32_t max_groups_per_patch; // atomic max over the draws
+    uint32_t dropped_patches;      // patches whose groups did not fit an object threadgroup's payload
+    uint32_t dropped_groups;       // mesh threadgroups over max_v points (the packing's bound failed)
+    uint32_t triangles;            // statistics (wrap): triangles, patches, mesh threadgroups
+    uint32_t patches;
+    uint32_t groups;
+    uint32_t scratch_needed; // atomic max over the draws: scratch ushorts one draw's pre-stitch needed
+    uint32_t pad;
+};
+
+// The payload's bytes (MTLMeshRenderPipelineDescriptor.payloadMemoryLength).
+constexpr uint32_t kMeshPayloadBytes = 4 + 4 * kMaxMeshGroups + 4 * kObjectThreads;
+
+// The most points one mesh threadgroup holds: Metal limits a mesh threadgroup's vertices to 256 and
+// their bytes to 32 KiB, so a domain shader with large outputs gets 128 or 64 (the caller tries
+// kMeshMaxVertices first and halves while the pipeline is refused).
+constexpr uint32_t kMeshMaxVertices = 256;
+// The renderer's start (PS4_GNM_MESH_MAX_V overrides): smaller threadgroups run more at once per core.
+constexpr uint32_t kMeshDefaultMaxVertices = 128; // bench (mesh_tessellator --bench): best of 64..256 at factors 1..64
+inline uint32_t MeshMaxPrimitives(uint32_t max_v) { return 2 * max_v; }
+
+struct MeshConfig {
+    uint32_t domain = kTriangle;
+    uint32_t partitioning = kInteger;
+    uint32_t output = kTrianglesCw;
+    uint32_t max_v = kMeshMaxVertices;
+    // tests: every triangle's domain points (MeshPoint, float4 x 3) to buffer(26) at an index
+    // from the atomic counter buffer(25)[0], while below buffer(25)[1]
+    bool capture = false;
+};
+
+// The mesh function `main0` (with the tessellator) from the pull variant of a domain shader
+// (gcn_tess_shader_set.vs_pull_msl after the renderer's own text passes): its entry point becomes
+// spvTessDS(arguments, domain point), which the mesh function calls once per local point. The
+// mesh function binds the domain shader's resources at their slots (bound for the vertex stage:
+// Metal 4 shares the vertex stage's argument table with the object and mesh stages) and the
+// kMesh*Slot buffers. MeshConfig::capture: buffers 25 (counter, capacity) and 26 (points). False (why): the shader cannot run as a mesh function (point output, a
+// vertex-only input, a clash with the kMesh*Slot slots).
+bool MakeMeshSource(const std::string& ds_pull, const MeshConfig& cfg, std::string* out, std::string* why);
+
+// Patches per object threadgroup so that the most mesh threadgroups one patch needed so far fit
+// the payload (kObjectThreads, halved as needed, at least 1).
+uint32_t PatchesPerObject(const MeshFeedback& fb);
+
+// The kernels' MSL, with the object function (for tests and diagnostics).
 const char* KernelSource();
 // Compiles the kernels (IEEE float math: the reference's clamps rely on NaN semantics).
 bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why);

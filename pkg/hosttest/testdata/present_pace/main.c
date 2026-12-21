@@ -92,6 +92,40 @@ static void test_flip_pacer(void) {
     CHECK(pl.not_before_ns == 0 && pl.min_duration > 0.024 && pl.min_duration < 0.026);
 }
 
+// PS4_PRESENT_EVEN: the least time on screen on a display that does not pace the guest
+static void test_even(void) {
+    CHECK(ps4_present_even_parse(NULL) == 0 && ps4_present_even_parse("") == 0);
+    CHECK(ps4_present_even_parse("0") == 0 && ps4_present_even_parse("1") == 1 && ps4_present_even_parse("2") == 2);
+    CHECK(ps4_present_even_parse("3") == -1 && ps4_present_even_parse("12") == -1 && ps4_present_even_parse("x") == -1);
+    ps4_flip_pacer p;
+    ps4_flip_pacer_init(&p, 0);
+    CHECK(p.even == 0);
+    // off: no least time on the adaptive display (as before)
+    CHECK(ps4_flip_pacer_plan(&p, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_VSYNC, kPro, 100 * MS).min_duration == 0);
+    // 1: 30 Hz guest on 120 Hz: 33.3 - 4.2 = 29.2 ms, and still the timeline wait
+    ps4_flip_pacer_init(&p, 0);
+    p.even = 1;
+    ps4_present_plan pl = ps4_flip_pacer_plan(&p, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_VSYNC, kPro, 100 * MS);
+    CHECK(pl.min_duration > 0.0290 && pl.min_duration < 0.0293 && pl.not_before_ns > 100ull * MS);
+    // 60 Hz guest on 120 Hz: 16.7 - 4.2 = 12.5 ms
+    pl = ps4_flip_pacer_plan(&p, PS4_PRESENT_VSYNC, 0, PS4_FLIP_MODE_VSYNC, kPro, 200 * MS);
+    CHECK(pl.min_duration > 0.0124 && pl.min_duration < 0.0126);
+    // 2: least time only, no wait
+    ps4_flip_pacer_init(&p, 0);
+    p.even = 2;
+    for (int i = 1; i < 10; i++) {
+        pl = ps4_flip_pacer_plan(&p, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_VSYNC, kPro, (uint64_t)i * 31 * MS);
+        CHECK(pl.not_before_ns == 0 && pl.min_duration > 0.029);
+    }
+    // a 60 Hz guest on a 60 Hz adaptive display: the refresh already spaces it, no least time
+    const ps4_display_info a60 = {60, true};
+    pl = ps4_flip_pacer_plan(&p, PS4_PRESENT_VSYNC, 0, PS4_FLIP_MODE_VSYNC, a60, 400 * MS);
+    CHECK(pl.min_duration == 0);
+    // immediate flips and uncapped are untouched
+    CHECK(ps4_flip_pacer_plan(&p, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_HSYNC, kPro, 500 * MS).min_duration == 0);
+    CHECK(ps4_flip_pacer_plan(&p, PS4_PRESENT_UNCAPPED, 1, PS4_FLIP_MODE_VSYNC, kPro, 500 * MS).min_duration == 0);
+}
+
 static void test_step_pacer(void) {
     ps4_step_pacer p = {0};
     CHECK(ps4_step_pacer_plan(&p, 3, 1000 * MS) == 1000ull * MS); // the first frame: at once
@@ -280,6 +314,7 @@ int main(void) {
     test_parse();
     test_steps();
     test_flip_pacer();
+    test_even();
     test_step_pacer();
     test_replay();
     if (!fails) puts("present_pace: OK");

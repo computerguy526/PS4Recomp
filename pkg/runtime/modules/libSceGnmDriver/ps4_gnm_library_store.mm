@@ -255,7 +255,7 @@ void LoadAliases() {
     for (size_t at = 0; at + sizeof(AliasRecord) <= b.size(); at += sizeof(AliasRecord)) {
         AliasRecord r;
         memcpy(&r, b.data() + at, sizeof(r));
-        if (r.stage < kVertex || r.stage > kKernel) continue;
+        if (!KnownStage(r.stage)) continue;
         Key k;
         k.h1 = r.h1;
         k.h2 = r.h2;
@@ -918,6 +918,18 @@ void StoreCompute(const Key& cs, MTLComputePipelineDescriptor* d) {
     dispatch_async(Writer(), ^{
         WriteEntries(items, ^BOOL(id<MTLBinaryArchive> a, NSError** e) {
             return [a addComputePipelineFunctionsWithDescriptor:c error:e];
+        });
+    });
+}
+
+void StoreMesh(const Key& mesh, MTLMeshRenderPipelineDescriptor* d) {
+    if (!G.enabled || !d || !d.meshFunction) return;
+    std::vector<Item> items{{mesh, kMesh}};
+    if (!Claim(items)) return;
+    MTLMeshRenderPipelineDescriptor* c = [d copy];
+    dispatch_async(Writer(), ^{
+        WriteEntries(items, ^BOOL(id<MTLBinaryArchive> a, NSError** e) {
+            return [a addMeshRenderPipelineFunctionsWithDescriptor:c error:e];
         });
     });
 }

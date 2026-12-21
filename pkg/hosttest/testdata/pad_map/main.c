@@ -275,6 +275,16 @@ static void case_select(void) {
     CHECK(ps4_pad_select(last, 3, 0) == 1, "three");
 }
 
+static void case_host(void) {
+    CHECK(ps4_pad_host_enabled(NULL, NULL) == 1, "normal run reads pads");
+    CHECK(ps4_pad_host_enabled("visible", NULL) == 1, "visible background window reads pads");
+    CHECK(ps4_pad_host_enabled("1", NULL) == 0, "hidden background window: scripts only");
+    CHECK(ps4_pad_host_enabled("visible", "0") == 0, "opt-out");
+    CHECK(ps4_pad_host_enabled(NULL, "0") == 0, "opt-out without background");
+    CHECK(ps4_pad_host_enabled("1", "1") == 1, "forced on");
+    CHECK(ps4_pad_host_enabled("visible", "") == 1, "empty value is not an opt-out");
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         printf("usage: %s case\n", argv[0]);
@@ -282,7 +292,7 @@ int main(int argc, char **argv) {
     }
     static const struct { const char *name; void (*fn)(void); } cases[] = {
         {"kind", case_kind}, {"faces", case_faces}, {"buttons", case_buttons}, {"triggers", case_triggers},
-        {"sticks", case_sticks}, {"touchpad", case_touchpad}, {"select", case_select},
+        {"sticks", case_sticks}, {"touchpad", case_touchpad}, {"select", case_select}, {"host", case_host},
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         if (!strcmp(argv[1], cases[i].name)) {

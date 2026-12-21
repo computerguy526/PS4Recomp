@@ -187,6 +187,182 @@ void TestPipelineIds() {
     Check(all.insert(pg::PipelineId('r', v, p, "abc", 3)).second, "the length counts");
 }
 
+// Tessellation sets: which stages are recorded, the set record, and that it is no pipeline state.
+void TestTessSets() {
+    Check(pg::TessCovered(GCN_HW_LS, GCN_SW_VERTEX) && pg::TessCovered(GCN_HW_HS, GCN_SW_TESS_CONTROL) &&
+              pg::TessCovered(GCN_HW_VS, GCN_SW_TESS_EVAL),
+          "LS, HS and the domain shader are tessellation stages");
+    Check(!pg::TessCovered(GCN_HW_VS, GCN_SW_VERTEX) && !pg::TessCovered(GCN_HW_PS, GCN_SW_FRAGMENT) &&
+              !pg::TessCovered(GCN_HW_CS, GCN_SW_COMPUTE) && !pg::TessCovered(GCN_HW_ES, GCN_SW_VERTEX),
+          "the other stages are not");
+    Check(!pg::Covered(GCN_HW_LS, GCN_SW_VERTEX) && !pg::Covered(GCN_HW_VS, GCN_SW_TESS_EVAL),
+          "tessellation stages have no text of their own");
+    Check(pg::Recorded(GCN_HW_LS, GCN_SW_VERTEX) && pg::Recorded(GCN_HW_PS, GCN_SW_FRAGMENT) &&
+              !pg::Recorded(GCN_HW_GS, GCN_SW_GEOMETRY),
+          "recorded: covered and tessellation stages");
+    const pg::Id ls{1, 2}, hs{3, 4}, ds{5, 6};
+    const pg::Pipeline t = pg::TessSet(ls, hs, ds, 2);
+    Check(t.kind == pg::kTessSet && t.id && t.rest.size() == 17, "a set record");
+    pg::Id a, b, c;
+    uint8_t m = 9;
+    Check(pg::ParseTessSet(t, &a, &b, &c, &m) && a == ls && b == hs && c == ds && m == 2, "read back");
+    Check(pg::TessSet(ls, hs, ds, 1).id != t.id && pg::TessSet(ls, hs, pg::Id{5, 7}, 2).id != t.id &&
+              pg::TessSet(hs, ls, ds, 2).id != t.id,
+          "index mode and each shader count");
+    Check(!pg::TessSet(ls, hs, {}, 0).id && !pg::TessSet(ls, {}, ds, 0).id && !pg::TessSet(ls, hs, ds, 3).id,
+          "no set without its three shaders or with a bad index mode");
+    pg::Pipeline bad = t;
+    bad.rest.pop_back();
+    Check(!pg::ParseTessSet(bad, &a, &b, &c, &m), "a short set record is no set");
+    pg::Pipeline r;
+    r.kind = 'r';
+    r.vs = ls;
+    r.rest = std::string(17, 'x');
+    Check(!pg::ParseTessSet(r, &a, &b, &c, &m), "a render pipeline is no set");
+    std::unordered_map<pg::Id, pg::TextKey, pg::IdHash> texts{{ls, {7, 8, 9, 3}}, {hs, {7, 8, 9, 3}}};
+    Check(pg::PipelineState(t, texts).empty(), "a set is no pipeline state");
+    // through a file and a merge
+    const std::string f = Path("tess.rec"), out = Path("tess-out.rec");
+    {
+        pg::Recorder rec;
+        Check(rec.Open(f, 5), "record opened");
+        rec.AddPipeline(t);
+        rec.AddPipeline(t); // once
+        rec.Used('p', t.id);
+    }
+    pg::Contents got;
+    Check(pg::Load(f, &got) && got.pipelines.size() == 1, "the set is in the file once");
+    Check(!got.pipelines.empty() && pg::ParseTessSet(got.pipelines[0], &a, &b, &c, &m) && c == ds && m == 2,
+          "and reads back");
+    pg::Contents merged;
+    Check(pg::Merge(out, {f}, true, &merged) && merged.pipelines.size() == 1 && merged.pipelines[0].id == t.id,
+          "a merge keeps it");
+    // A set this build cannot make (a record without its stages' tessellation state) is marked once by the
+    // preparation and left out by this build from then on; other builds try it again.
+    {
+        const std::string g = Path("tess-failed.rec");
+        const pg::Pipeline stale = pg::TessSet(ls, pg::Id{3, 99}, ds, 2); // same programs, HS without state
+        {
+            pg::Recorder rec;
+            rec.Open(g, 5);
+            rec.AddPipeline(stale);
+            rec.AddPipeline(t);
+            rec.AddPipeline(r); // no set
+        }
+        pg::Contents before;
+        pg::Load(g, &before);
+        size_t kf = 9;
+        std::vector<size_t> todo = pg::TessSetsToPrepare(before, 5, &kf);
+        Check(todo.size() == 2 && kf == 0 && before.pipelines[todo[0]].id == stale.id &&
+                  before.pipelines[todo[1]].id == t.id,
+              "every set is prepared until one fails, in file order, render pipelines not");
+        {
+            pg::Recorder rec;
+            rec.Open(g, 5);
+            rec.SetFailed(stale.id, true);
+        }
+        pg::Contents after;
+        pg::Load(g, &after);
+        todo = pg::TessSetsToPrepare(after, 5, &kf);
+        Check(todo.size() == 1 && kf == 1 && after.pipelines[todo[0]].id == t.id,
+              "a set that failed is left out by this build");
+        todo = pg::TessSetsToPrepare(after, 6, &kf);
+        Check(todo.size() == 2 && kf == 0, "another build tries it again");
+        pg::Contents m2;
+        Check(pg::Merge(Path("tess-failed-m.rec"), {g}, false, &m2) && pg::TessSetsToPrepare(m2, 5).size() == 1,
+              "the mark survives a merge");
+    }
+    // the tessellation state of a stage survives the record (its translation needs it) and is part of its id
+    pg::Shader h = MakeShader(7);
+    h.rt = gcn_runtime_info{};
+    h.rt.hw_stage = GCN_HW_HS;
+    h.rt.sw_stage = GCN_SW_TESS_CONTROL;
+    h.rt.tcs.num_input_control_points = 3;
+    h.rt.tcs.num_threads = 3;
+    h.rt.tcs.tess_type = 1;
+    h.rt.tcs.offchip_lds_enable = true;
+    h.id = pg::ShaderId(h.code_hash, h.code_size, h.rt, h.spec);
+    pg::Shader d = MakeShader(8);
+    d.rt = gcn_runtime_info{};
+    d.rt.hw_stage = GCN_HW_VS;
+    d.rt.sw_stage = GCN_SW_TESS_EVAL;
+    d.rt.tes.tess_type = 1;
+    d.rt.tes.tess_topology = 2;
+    d.rt.tes.tess_partitioning = 3;
+    d.rt.tcs.offchip_lds_enable = true; // where the recompiler keeps the domain shader's off-chip flag
+    d.id = pg::ShaderId(d.code_hash, d.code_size, d.rt, d.spec);
+    pg::Shader l = MakeShader(9);
+    l.rt = gcn_runtime_info{};
+    l.rt.hw_stage = GCN_HW_LS;
+    l.rt.sw_stage = GCN_SW_VERTEX;
+    l.rt.ls.ls_stride = 48;
+    l.id = pg::ShaderId(l.code_hash, l.code_size, l.rt, l.spec);
+    gcn_runtime_info h2 = h.rt;
+    h2.tcs.num_input_control_points = 4;
+    Check(pg::ShaderId(h.code_hash, h.code_size, h2, h.spec) != h.id, "the HS state counts in its id");
+    const std::string f2 = Path("tess2.rec");
+    {
+        pg::Recorder rec;
+        rec.Open(f2, 5);
+        rec.Add(h, CodeOf(7).data(), 64);
+        rec.Add(d, CodeOf(8).data(), 64);
+        rec.Add(l, CodeOf(9).data(), 64);
+    }
+    pg::Contents back;
+    pg::Load(f2, &back);
+    bool hs_ok = false, ds_ok = false, ls_ok = false;
+    for (const pg::Shader& x : back.shaders) {
+        if (x.id == h.id)
+            hs_ok = x.rt.tcs.num_input_control_points == 3 && x.rt.tcs.num_threads == 3 && x.rt.tcs.tess_type == 1 &&
+                    x.rt.tcs.offchip_lds_enable;
+        if (x.id == d.id)
+            ds_ok = x.rt.tes.tess_type == 1 && x.rt.tes.tess_topology == 2 && x.rt.tes.tess_partitioning == 3 &&
+                    x.rt.tcs.offchip_lds_enable;
+        if (x.id == l.id) ls_ok = x.rt.ls.ls_stride == 48;
+    }
+    Check(hs_ok && ds_ok && ls_ok, "HS, domain and LS state read back");
+
+    // Records without the stages' tessellation state (written before the stages kept it; 35 of the 68 sets of
+    // CUSA02299, each with a twin that has it) are left out before translation: no translator asserts.
+    Check(!pg::TessSetStale(h, d), "a set with its state is not stale");
+    pg::Shader h0 = h; // the HS as old records have it: no tcs state
+    h0.rt.tcs = {};
+    h0.id = pg::ShaderId(h0.code_hash, h0.code_size, h0.rt, h0.spec);
+    pg::Shader d0 = d; // the domain shader without its off-chip flag
+    d0.rt.tcs.offchip_lds_enable = false;
+    d0.id = pg::ShaderId(d0.code_hash, d0.code_size, d0.rt, d0.spec);
+    Check(pg::TessSetStale(h0, d) && pg::TessSetStale(h, d0), "HS without state, or domain shader without the HS's "
+                                                               "off-chip flag: stale");
+    pg::Shader hs_on_chip = h, ds_on_chip = d; // an on-chip set (both flags off) is not stale
+    hs_on_chip.rt.tcs.offchip_lds_enable = false;
+    ds_on_chip.rt.tcs.offchip_lds_enable = false;
+    Check(!pg::TessSetStale(hs_on_chip, ds_on_chip), "an on-chip set is not stale");
+    const std::string f3 = Path("tess3.rec");
+    const pg::Pipeline good = pg::TessSet(l.id, h.id, d.id, 0), old_hs = pg::TessSet(l.id, h0.id, d.id, 0),
+                       old_ds = pg::TessSet(l.id, h.id, d0.id, 0), no_rec = pg::TessSet(l.id, pg::Id{5, 5}, d.id, 0);
+    {
+        pg::Recorder rec;
+        rec.Open(f3, 5);
+        rec.Add(h, CodeOf(7).data(), 64);
+        rec.Add(h0, CodeOf(7).data(), 64);
+        rec.Add(d, CodeOf(8).data(), 64);
+        rec.Add(d0, CodeOf(8).data(), 64);
+        rec.Add(l, CodeOf(9).data(), 64);
+        rec.AddPipeline(old_hs);
+        rec.AddPipeline(good);
+        rec.AddPipeline(old_ds);
+        rec.AddPipeline(no_rec);
+    }
+    pg::Contents c3;
+    pg::Load(f3, &c3);
+    size_t kf = 9, st = 9;
+    const std::vector<size_t> todo = pg::TessSetsToPrepare(c3, 5, &kf, &st);
+    Check(todo.size() == 2 && st == 2 && kf == 0 && c3.pipelines[todo[0]].id == good.id &&
+              c3.pipelines[todo[1]].id == no_rec.id,
+          "stale sets are left out before translation (a set without a shader record is still tried: it fails as "
+          "before)");
+}
+
 // ---- 2. The record ----
 void TestRecord() {
     const std::string f = Path("a.rec");
@@ -537,6 +713,131 @@ void TestMerge() {
     Check(pg::Merge(lists, {a}, false, &lc) && lc.shaders.size() == 4 && lc.Code(lc.shaders[lc.shader_at[s.id]]) &&
               lc.shaders[lc.shader_at[s.id]].reads.size() == 1,
           "a full record merged into a list completes it");
+}
+
+// a record that does not translate back to its identity (another draw's user data and reads under it)
+// is marked stale by the preparation; play's next translation of it replaces it, in the file, through
+// compaction and merges, and a plain record never undoes that.
+void TestStaleReplace() {
+    const std::string f = Path("stale.rec");
+    pg::Shader bad = MakeShader(60);
+    bad.ud[0] = 1;
+    bad.reads = {{0x7000, {1, 1}}};
+    pg::Shader good = bad; // same identity, the draw's own state
+    good.ud[0] = 2;
+    good.reads = {{0x7000, {2, 2}}, {0x7100, {3}}};
+    {
+        pg::Recorder r;
+        r.Open(f, 1);
+        r.Add(bad, CodeOf(60).data(), 64);
+        r.SetStale(pg::Id{123, 456}); // not recorded: nothing
+        Check(!r.Stale(pg::Id{123, 456}), "only a recorded shader can be stale");
+        r.Add(good, CodeOf(60).data(), 64);
+        Check(r.Known(bad.id), "a plain second record does not replace");
+        pg::Shader got;
+        Check(r.Find(bad.id, &got) && got.ud[0] == 1, "the first record stays");
+        r.SetStale(bad.id);
+        Check(r.Stale(bad.id) && !r.Known(bad.id), "a stale record is not known (play records it again)");
+        r.Add(good, CodeOf(60).data(), 64);
+        Check(!r.Stale(bad.id) && r.Known(bad.id), "known again once replaced");
+        Check(r.Find(bad.id, &got) && got.ud[0] == 2 && got.reads.size() == 2 && got.replaces, "replaced in this session");
+    }
+    pg::Contents c;
+    pg::Load(f, &c);
+    Check(c.shaders.size() == 1 && c.shaders[0].ud[0] == 2 && c.shaders[0].reads.size() == 2 && c.shaders[0].replaces,
+          "the file's later replacing record wins");
+    {
+        pg::Recorder r; // a later session's plain record of the old state cannot undo it
+        r.Open(f, 2);
+        Check(r.Known(bad.id), "known to the next session");
+    }
+    // every kind of shader record (VS, PS, CS and the tessellation stages LS, HS, DS) is re-recorded the same
+    // way, and what names it (render / compute pipeline, tessellation set by stage ids, variant) still finds it
+    {
+        const struct {
+            uint32_t hw, sw;
+            const char* name;
+        } kinds[] = {{GCN_HW_VS, GCN_SW_VERTEX, "VS"},       {GCN_HW_PS, GCN_SW_FRAGMENT, "PS"},
+                     {GCN_HW_CS, GCN_SW_COMPUTE, "CS"},      {GCN_HW_LS, GCN_SW_VERTEX, "LS"},
+                     {GCN_HW_HS, GCN_SW_TESS_CONTROL, "HS"}, {GCN_HW_VS, GCN_SW_TESS_EVAL, "DS"}};
+        const std::string kf = Path("stale_kinds.rec");
+        std::vector<pg::Id> ids;
+        {
+            pg::Recorder r;
+            r.Open(kf, 1);
+            uint32_t n = 70;
+            for (const auto& k : kinds) {
+                pg::Shader a = MakeShader(n++);
+                a.rt = Rt(k.hw, k.sw);
+                a.id = pg::ShaderId(a.code_hash, a.code_size, a.rt, a.spec);
+                a.ud[0] = 1;
+                Check(pg::Recorded(k.hw, k.sw), std::string(k.name) + " is a recorded stage");
+                r.Add(a, CodeOf(n).data(), 64);
+                r.SetStale(a.id);
+                Check(!r.Known(a.id), std::string(k.name) + ": stale is not known");
+                pg::Shader b = a;
+                b.ud[0] = 2;
+                r.Add(b, CodeOf(n).data(), 64);
+                pg::Shader got;
+                Check(r.Known(a.id) && r.Find(a.id, &got) && got.ud[0] == 2, std::string(k.name) + ": replaced");
+                ids.push_back(a.id);
+            }
+            pg::Pipeline rp, cp;
+            rp.kind = 'r', rp.vs = ids[0], rp.ps = ids[1], rp.rest = "r";
+            rp.id = pg::PipelineId('r', rp.vs, rp.ps, rp.rest.data(), rp.rest.size());
+            cp.kind = 'c', cp.vs = ids[2], cp.rest = "c";
+            cp.id = pg::PipelineId('c', cp.vs, cp.ps, cp.rest.data(), cp.rest.size());
+            r.AddPipeline(rp);
+            r.AddPipeline(cp);
+            pg::Variant v;
+            v.base = ids[0];
+            v.id = pg::VariantId(v.base, v.expand, v.triangles, v.locations, v.barycentrics);
+            r.AddVariant(v);
+        }
+        pg::Contents kc;
+        pg::Load(kf, &kc);
+        bool all = kc.shaders.size() == 6;
+        for (const pg::Id& id : ids) all = all && kc.shader_at.count(id) && kc.shaders[kc.shader_at[id]].ud[0] == 2;
+        Check(all, "every kind replaced in the file");
+        Check(kc.pipelines.size() == 2 && kc.shader_at.count(kc.pipelines[0].vs) && kc.shader_at.count(kc.pipelines[0].ps) &&
+                  kc.shader_at.count(kc.pipelines[1].vs),
+              "render and compute pipelines still name recorded shaders");
+        Check(kc.variants.size() == 1 && kc.shader_at.count(kc.variants[0].base), "a variant still names its base");
+        Check(kc.shader_at.count(ids[3]) && kc.shader_at.count(ids[4]) && kc.shader_at.count(ids[5]),
+              "a tessellation set's three stage ids still resolve");
+    }
+    // merged into a list that holds the bad one first: the replacement still wins, and survives the merge
+    const std::string master = Path("stale_master.rec"), out = Path("stale_out.rec");
+    {
+        pg::Recorder r;
+        r.Open(master, 1);
+        r.Add(bad, CodeOf(60).data(), 64);
+    }
+    pg::Contents m;
+    Check(pg::Merge(master, {f}, false, &m), "merged");
+    Check(m.shaders.size() == 1 && m.shaders[0].ud[0] == 2 && m.shaders[0].replaces, "the replacement wins a merge");
+    {
+        pg::Recorder r;
+        r.Open(out, 1);
+        r.Add(bad, CodeOf(60).data(), 64);
+    }
+    Check(pg::Merge(out, {master}, false, &m) && m.shaders[0].ud[0] == 2, "and the merged list's (serialized) record too");
+    Check(pg::Merge(out, {Path("stale_master.rec")}, true, &m) && m.shaders[0].ud[0] == 2 && m.shaders[0].reads.size() == 2,
+          "a list's replacing record does not wipe a full one");
+    // a merged (serialized) full list keeps it a replacing record
+    std::vector<uint8_t> raw = Bytes(master);
+    const std::string old_first = Path("stale_old_first.rec");
+    {
+        pg::Recorder r;
+        r.Open(old_first, 1);
+        r.Add(bad, CodeOf(60).data(), 64);
+    }
+    std::vector<uint8_t> both = Bytes(old_first);
+    both.insert(both.end(), raw.begin(), raw.end());
+    WriteBytes(old_first, both);
+    pg::Contents kb;
+    pg::Load(old_first, &kb);
+    Check(kb.shaders.size() == 1 && kb.shaders[0].ud[0] == 2, "a serialized list's replacing record wins after an old one");
 }
 
 void TestOrder() {
@@ -1103,12 +1404,14 @@ int main(int argc, char** argv) {
         } tests[] = {
             {"shader ids", TestShaderIds},
             {"pipeline ids", TestPipelineIds},
+            {"tessellation sets", TestTessSets},
             {"record", TestRecord},
             {"variants and failures", TestVariantsAndFailures},
             {"compact", TestCompact},
             {"damage", TestDamage},
             {"killed and at once", TestKilled},
             {"merge", TestMerge},
+            {"stale record replaced", TestStaleReplace},
             {"order", TestOrder},
             {"trace", TestTrace},
             {"nearest", TestNearest},

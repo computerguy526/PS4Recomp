@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// ps4_gnm_dispatch_batch.h: deferred dispatches replay phase by phase with one barrier between
+// phases, each dispatch sees exactly the argument table it was recorded with, and the table and pipeline the
+// renderer last bound are back afterwards. A simulated encoder (synthetic tessellation pre-passes) checks it.
+#include "ps4_gnm_dispatch_batch.h"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+namespace pb = ps4gnm_batch;
+int g_failed = 0;
+void Check(bool ok, const std::string& what) {
+    if (ok) return;
+    std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+    g_failed = 1;
+}
+
+// The encoder: its table, pipeline, and what ran ("D<pso>:<buf0>,<buf1>,<tex0>" or "|" for a barrier).
+struct Enc {
+    pb::Slots table;
+    int pso = 0;
+    std::vector<std::string> ran;
+    size_t writes = 0;
+    void Pso(int p) { pso = p, writes++; }
+    void Buf(int i, uint64_t v) { table.SetBuf(i, v), writes++; }
+    void Tex(int i, uint64_t v) { table.SetTex(i, v), writes++; }
+    void Samp(int i, uint64_t v) { table.SetSamp(i, v), writes++; }
+    std::string Now() const {
+        return "D" + std::to_string(pso) + ":" + std::to_string(table.buf[0]) + "," + std::to_string(table.buf[1]) + "," +
+               std::to_string(table.tex[0]) + "," + std::to_string(table.samp[2]);
+    }
+    void Dispatch(const pb::Item<int>&) { ran.push_back(Now()); }
+    void Barrier() { ran.push_back("|"); }
+};
+
+// A renderer that binds through `mirror` (the backend keeps it beside the real table) and either runs at once
+// (live) or records into the batch.
+struct Renderer {
+    Enc e;
+    pb::Slots mirror;
+    pb::Batch<int> batch;
+    int cur = 0;
+    void Pso(int p) { cur = p, e.Pso(p); }
+    void Buf(int i, uint64_t v) { mirror.SetBuf(i, v), e.Buf(i, v); }
+    void Tex(int i, uint64_t v) { mirror.SetTex(i, v), e.Tex(i, v); }
+    void Samp(int i, uint64_t v) { mirror.SetSamp(i, v), e.Samp(i, v); }
+    void Dispatch() {
+        static const uint64_t one[3] = {1, 1, 1};
+        if (batch.Recording()) batch.Dispatch(cur, pb::Kind::Threads, one, one, mirror);
+        else e.ran.push_back(e.Now());
+    }
+    void Barrier() {
+        if (batch.Recording()) batch.Barrier();
+        else e.ran.push_back("|");
+    }
+    void Flush() { batch.Replay(mirror, cur, e); }
+};
+
+// draw i: LS (pso 1, buf0 = 100 + i), barrier, HS (pso 2, buf0 = 200 + i, buf1 = 300 + i, tex0 = 7, samp2 = i)
+void PrePass(Renderer& r, int i, bool batched) {
+    r.Pso(1);
+    r.Buf(0, 100 + i);
+    r.Dispatch();
+    if (batched) r.batch.Begin();
+    r.Barrier();
+    r.Pso(2);
+    r.Buf(0, 200 + i);
+    r.Buf(1, 300 + i);
+    r.Tex(0, 7);
+    r.Samp(2, i);
+    r.Dispatch();
+    if (batched) r.batch.End();
+}
+
+void TestOrderAndState() {
+    Renderer live, bat;
+    for (int i = 0; i < 4; ++i) PrePass(live, i, false), PrePass(bat, i, true);
+    Check(bat.batch.Items() == 4 && bat.batch.Groups() == 4, "4 HS deferred in 4 groups");
+    bat.Flush();
+    // live: LS0 | HS0 LS1 | HS1 ...; batched: LS0 LS1 LS2 LS3 | HS0 HS1 HS2 HS3
+    std::vector<std::string> want = {"D1:100,0,0,0", "D1:101,300,7,0", "D1:102,301,7,1", "D1:103,302,7,2", "|"};
+    for (int i = 0; i < 4; ++i)
+        want.push_back("D2:" + std::to_string(200 + i) + "," + std::to_string(300 + i) + ",7," + std::to_string(i));
+    Check(bat.e.ran == want, "LS at once, one barrier, then every HS with its own bindings");
+    size_t bars = 0;
+    for (auto& x : live.e.ran) bars += x == "|";
+    Check(bars == 4, "the unbatched pre-pass has a barrier per draw");
+    // each HS saw the same bindings as unbatched
+    std::vector<std::string> hs_live, hs_bat;
+    for (auto& x : live.e.ran)
+        if (x.rfind("D2", 0) == 0) hs_live.push_back(x);
+    for (auto& x : bat.e.ran)
+        if (x.rfind("D2", 0) == 0) hs_bat.push_back(x);
+    Check(hs_live == hs_bat, "every HS dispatch sees the table it saw unbatched");
+    // afterwards: what the renderer last bound
+    Check(bat.e.pso == bat.cur && bat.e.table.buf[0] == bat.mirror.buf[0] && bat.e.table.buf[1] == bat.mirror.buf[1] &&
+              bat.e.table.tex[0] == bat.mirror.tex[0] && bat.e.table.samp[2] == bat.mirror.samp[2],
+          "table and pipeline restored");
+    Check(bat.batch.Empty(), "empty after the flush");
+    bat.Flush();
+    Check(bat.e.ran.size() == want.size(), "an empty flush does nothing");
+}
+
+void TestSlotsOnlyLaterBound() {
+    // a slot first bound after a deferred dispatch must read as unbound (0) during that dispatch's replay
+    Renderer r;
+    r.batch.Begin();
+    r.Pso(3);
+    r.Buf(0, 5);
+    r.Dispatch();
+    r.batch.End();
+    r.Buf(4, 99); // bound later, by live work
+    r.Tex(9, 42);
+    r.Flush();
+    Check(r.e.ran.size() == 1 && r.e.ran[0] == "D3:5,0,0,0", "replayed as recorded");
+    Check(r.e.table.buf[4] == 99 && r.e.table.tex[9] == 42, "later binds back after the replay");
+}
+
+void TestPhasesAndMinimalWrites() {
+    // three phases (two barriers) per group, groups of different length
+    Renderer r;
+    for (int g = 0; g < 3; ++g) {
+        r.batch.Begin();
+        for (int ph = 0; ph <= g; ++ph) {
+            if (ph) r.Barrier();
+            r.Pso(10 + ph);
+            r.Buf(0, 1000 * g + ph);
+            r.Dispatch();
+        }
+        r.batch.End();
+    }
+    r.e.writes = 0;
+    r.Flush();
+    const std::vector<std::string> want = {"D10:0,0,0,0", "D10:1000,0,0,0", "D10:2000,0,0,0", "|", "D11:1001,0,0,0",
+                                           "D11:2001,0,0,0", "|", "D12:2002,0,0,0"};
+    Check(r.e.ran == want, "phase-major, group order kept within a phase");
+    Check(r.e.writes <= 8 + 2 + 1, "only changed slots are written: " + std::to_string(r.e.writes));
+}
+
+void TestEncoderEndsMidGroup() {
+    // the encoder ends between a group's barrier and its dispatch: the flush runs the barrier; the dispatch
+    // goes into the next batch as phase 0 (the new encoder's start orders it)
+    Renderer r;
+    r.batch.Begin();
+    r.Barrier();
+    r.Flush();
+    Check(r.e.ran == std::vector<std::string>({"|"}), "the recorded barrier ran");
+    r.Pso(4);
+    r.Buf(0, 8);
+    r.Dispatch();
+    r.batch.End();
+    Check(r.batch.Items() == 1, "still recording after the flush");
+    r.Flush();
+    Check(r.e.ran.size() == 2 && r.e.ran[1] == "D4:8,0,0,0", "then the dispatch");
+}
+} // namespace
+
+int main() {
+    TestOrderAndState();
+    TestSlotsOnlyLaterBound();
+    TestPhasesAndMinimalWrites();
+    TestEncoderEndsMidGroup();
+    std::printf("dispatch_batch: %s\n", g_failed ? "FAILED" : "PASS");
+    return g_failed;
+}

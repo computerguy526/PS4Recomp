@@ -1,4 +1,7 @@
 #include "recomp_runtime.h"
+#include "recomp_vm_ranges.h"
+#include "recomp_vm_index.h"
+#include "ps4_frame_timeline.h"
 #include "ps4_direct_mem.h"
 #include "ps4_sysmodule.h"
 #include "ps4_vfs.h"
@@ -513,15 +516,7 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
     pool_extent->addr = 0x1000000000ULL;
     pool_extent->size = guest_mem_sz - 0x1000000000ULL;
     pool_extent->is_free = true;
-    GuestVMExtent *tail = ctx->vm_extents;
-    while (tail && tail->next)
-      tail = tail->next;
-    if (tail) {
-      tail->next = pool_extent;
-      pool_extent->prev = tail;
-    } else {
-      ctx->vm_extents = pool_extent;
-    }
+    recomp_vm_list_insert_sorted(ctx, pool_extent);
   }
 
   // Set up guest stack at top of low memory region (growing downwards)
@@ -538,15 +533,8 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
     stack_extent->is_free = false;
     stack_extent->prot = PROT_READ | PROT_WRITE;
     strncpy(stack_extent->name, "main_stack", sizeof(stack_extent->name) - 1);
-    GuestVMExtent *tail = ctx->vm_extents;
-    while (tail && tail->next)
-      tail = tail->next;
-    if (tail) {
-      tail->next = stack_extent;
-      stack_extent->prev = tail;
-    } else {
-      ctx->vm_extents = stack_extent;
-    }
+    // in address order (it used to be appended after the pool extent, which broke every ordered walk)
+    recomp_vm_list_insert_sorted(ctx, stack_extent);
   }
 
   ctx->thread_id = 1000;
@@ -1332,6 +1320,7 @@ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
     best->prev = prefix;
     best->addr = best_aligned_addr;
     best->size -= prefix->size;
+    recomp_vm_index_insert(proc, prefix);
   }
 
   // Split trailing remainder
@@ -1348,6 +1337,7 @@ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
       }
       best->next = split;
       best->size = aligned_size;
+      recomp_vm_index_insert(proc, split);
     }
   }
 
@@ -1397,15 +1387,11 @@ uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr,
 
   pthread_mutex_lock(&proc->vm_mutex);
 
-  GuestVMExtent *curr = proc->vm_extents;
-  while (curr) {
-    if ((curr->is_free || curr->is_reserved || (curr->name[0] && strstr(curr->name, "reserved"))) &&
-        curr->addr <= aligned_addr &&
-        (curr->addr + curr->size) >= (aligned_addr + aligned_size)) {
-      break;
-    }
-    curr = curr->next;
-  }
+  // the one extent that holds the whole range (extents never overlap), by index
+  GuestVMExtent *curr = recomp_vm_extent_lower(proc, aligned_addr);
+  if (curr && !(curr->addr <= aligned_addr && (curr->addr + curr->size) >= (aligned_addr + aligned_size) &&
+                (curr->is_free || curr->is_reserved || (curr->name[0] && strstr(curr->name, "reserved")))))
+    curr = NULL;
 
   if (!curr) {
     pthread_mutex_unlock(&proc->vm_mutex);
@@ -1441,6 +1427,7 @@ uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr,
     curr->prev = prefix;
     curr->addr = aligned_addr;
     curr->size -= prefix->size;
+    recomp_vm_index_insert(proc, prefix);
   }
 
   // Split trailing part if curr->size > aligned_size
@@ -1461,6 +1448,7 @@ uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr,
       }
       curr->next = suffix;
       curr->size = aligned_size;
+      recomp_vm_index_insert(proc, suffix);
     }
   }
 
@@ -1486,16 +1474,9 @@ GuestVMExtent *recomp_vm_find(GuestContext *ctx, uint64_t addr) {
     return NULL;
   GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
   pthread_mutex_lock(&proc->vm_mutex);
-  GuestVMExtent *curr = proc->vm_extents;
-  while (curr) {
-    if (addr >= curr->addr && addr < (curr->addr + curr->size)) {
-      pthread_mutex_unlock(&proc->vm_mutex);
-      return curr;
-    }
-    curr = curr->next;
-  }
+  GuestVMExtent *curr = recomp_vm_extent_at(proc, addr);
   pthread_mutex_unlock(&proc->vm_mutex);
-  return NULL;
+  return curr;
 }
 
 // ---- Provably unmapped guest ranges, for readers that must not take vm_mutex per query ----
@@ -1567,9 +1548,10 @@ void ps4_direct_mem_on_unmap(GuestContext *ctx, uint64_t addr, size_t size);
 // halves keep every attribute (name, prot, flags, mtype). Caller holds vm_mutex. Returns false
 // only when memory for the second half is unavailable (nothing is changed then).
 bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at) {
-  for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
-    if (e->is_free || at <= e->addr || at >= e->addr + e->size)
-      continue;
+  {
+    GuestVMExtent *e = recomp_vm_extent_at(proc, at);
+    if (!e || e->is_free || at <= e->addr)
+      return true; // no extent to split: the boundary already exists (or is in a hole)
     GuestVMExtent *tail = (GuestVMExtent *)calloc(1, sizeof(*tail));
     if (!tail)
       return false;
@@ -1581,17 +1563,15 @@ bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at) {
     e->next = tail;
     if (tail->next)
       tail->next->prev = tail;
+    recomp_vm_index_insert(proc, tail);
     return true;
   }
-  return true; // no extent to split: the boundary already exists (or is in a hole)
 }
 
 // Merges free extents that touch, for the extents overlapping [start, end] plus one neighbour
 // on each side. Caller holds vm_mutex.
 static void vm_coalesce_free(GuestContext *proc, uint64_t start, uint64_t end) {
-  GuestVMExtent *e = proc->vm_extents;
-  while (e && e->addr + e->size < start)
-    e = e->next;
+  GuestVMExtent *e = recomp_vm_extent_lower(proc, start ? start - 1 : 0); // first with end >= start
   if (e && e->prev)
     e = e->prev;
   while (e && e->next && e->addr <= end) {
@@ -1601,6 +1581,7 @@ static void vm_coalesce_free(GuestContext *proc, uint64_t start, uint64_t end) {
       e->next = n->next;
       if (n->next)
         n->next->prev = e;
+      recomp_vm_index_remove(proc, n);
       free(n);
     } else {
       e = n;
@@ -1630,20 +1611,24 @@ int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, 
     pthread_mutex_unlock(&proc->vm_mutex);
     return -1;
   }
-  for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
+  for (GuestVMExtent *e = recomp_vm_extent_lower(proc, start); e && e->addr < end; e = e->next) {
     if (e->is_free || e->addr < start || e->addr + e->size > end ||
         (!e->is_reserved && strncmp(e->name, "pool_", 5) != 0))
       continue;
     e->is_reserved = !committed;
     snprintf(e->name, sizeof(e->name), "%s", committed ? "pool_committed" : "pool_reserved");
   }
-  for (GuestVMExtent *e = proc->vm_extents; e && e->next && e->addr <= end;) {
+  GuestVMExtent *pe = recomp_vm_extent_lower(proc, start ? start - 1 : 0);
+  if (pe && pe->prev)
+    pe = pe->prev;
+  for (GuestVMExtent *e = pe; e && e->next && e->addr <= end;) {
     GuestVMExtent *n = e->next;
     if (e->addr + e->size >= start && vm_pool_alike(e, n)) {
       e->size += n->size;
       e->next = n->next;
       if (n->next)
         n->next->prev = e;
+      recomp_vm_index_remove(proc, n);
       free(n);
     } else {
       e = n;
@@ -1682,22 +1667,20 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
     return -1;
   }
   size_t n = 0;
-  for (GuestVMExtent *e = proc->vm_extents; e; e = e->next)
+  for (GuestVMExtent *e = recomp_vm_extent_lower(proc, start); e && e->addr < end; e = e->next)
     if (!e->is_free && e->addr >= start && e->addr + e->size <= end)
       n++;
   if (n == 0) {
     pthread_mutex_unlock(&proc->vm_mutex);
     return 0;
   }
-  struct Range {
-    uint64_t addr, size;
-  } *ranges = (struct Range *)malloc(n * sizeof(*ranges));
+  RecompVmRange *ranges = (RecompVmRange *)malloc(n * sizeof(*ranges));
   if (!ranges) {
     pthread_mutex_unlock(&proc->vm_mutex);
     return -1;
   }
   size_t k = 0;
-  for (GuestVMExtent *e = proc->vm_extents; e && k < n; e = e->next)
+  for (GuestVMExtent *e = recomp_vm_extent_lower(proc, start); e && e->addr < end && k < n; e = e->next)
     if (!e->is_free && e->addr >= start && e->addr + e->size <= end) {
       ranges[k].addr = e->addr;
       ranges[k].size = e->size;
@@ -1705,7 +1688,11 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
     }
   pthread_mutex_unlock(&proc->vm_mutex);
 
-  for (size_t i = 0; i < k; i++) {
+  // Touching pieces are handled as one range (same union, one direct-memory walk and one madvise each).
+  bool sorted = false;
+  const size_t merged = recomp_vm_merge_ranges((RecompVmRange *)ranges, k, &sorted);
+  const size_t nr = sorted ? merged : k;
+  for (size_t i = 0; i < nr; i++) {
     ps4_direct_mem_on_unmap(proc, ranges[i].addr, ranges[i].size);
     if (proc->mem_base && ranges[i].addr + ranges[i].size <= proc->mem_size) {
 #if defined(__APPLE__) || defined(__linux__)
@@ -1715,13 +1702,23 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
   }
 
   pthread_mutex_lock(&proc->vm_mutex);
-  for (size_t i = 0; i < k; i++)
-    for (GuestVMExtent *e = proc->vm_extents; e; e = e->next)
-      if (!e->is_free && e->addr >= ranges[i].addr && e->addr + e->size <= ranges[i].addr + ranges[i].size) {
+  if (sorted) {
+    size_t j = 0; // one pass: the extent list and the ranges both ascend
+    for (GuestVMExtent *e = recomp_vm_extent_lower(proc, start); e && e->addr < end; e = e->next)
+      if (!e->is_free && recomp_vm_range_contains((const RecompVmRange *)ranges, nr, &j, e->addr, e->size)) {
         e->is_free = true;
         e->is_reserved = false;
         e->name[0] = '\0';
       }
+  } else {
+    for (size_t i = 0; i < nr; i++)
+      for (GuestVMExtent *e = recomp_vm_extent_lower(proc, ranges[i].addr); e && e->addr < ranges[i].addr + ranges[i].size; e = e->next)
+        if (!e->is_free && e->addr >= ranges[i].addr && e->addr + e->size <= ranges[i].addr + ranges[i].size) {
+          e->is_free = true;
+          e->is_reserved = false;
+          e->name[0] = '\0';
+        }
+  }
   vm_coalesce_free(proc, start, end);
   recomp_vm_note_change();
   pthread_mutex_unlock(&proc->vm_mutex);
@@ -2120,6 +2117,15 @@ __attribute__((weak)) double ps4_savedata_write_age(void) { return -1.0; }
 // throttle and leaves PAUSE as a plain hint. PS4_SPIN_PAUSE_STREAK sets how many PAUSEs pass
 // between sleeps (default 64).
 //
+// The count alone runs across waits: it is not reset when a wait ends, so a thread that waits often
+// for short times (a game's main thread syncing with its job threads; Insomniac's backoff is 20
+// PAUSEs per poll) sleeps every ~3rd poll even when the work it waits for is microseconds away, and
+// each such sleep is >= 20 us late. PS4_SPIN_GRACE_US=<us> (default 0 = off) makes the throttle
+// time-based: a spin starts when a PAUSE comes more than PS4_SPIN_GAP_US (default 200) after the
+// thread's previous one; for the first <us> of a spin PAUSE stays a plain hint, after that the count
+// throttle applies as before. With PS4_AB_FRAMES and PS4_AB_WHAT=spin the grace is active in arm B only. The counter is
+// read with mrs cntvct_el0 (no call, general registers only).
+//
 // recomp_spin_pause_impl is called for every guest PAUSE, so it must not run any code of its own
 // that may use vector registers: the assembly bridge then has to preserve only x8 and NZCV, not the
 // 32 vector registers that hold the guest's xmm/ymm state. The configuration therefore happens in a
@@ -2127,6 +2133,29 @@ __attribute__((weak)) double ps4_savedata_write_age(void) { return -1.0; }
 // them in, is a separate function that runs only when the throttle fires.
 static int32_t g_spin_sleep_ns;
 static int32_t g_spin_streak_limit = 64;
+static uint64_t g_spin_grace_ticks; // PS4_SPIN_GRACE_US in counter ticks; 0 = off
+static uint32_t g_spin_gap_ticks;   // PS4_SPIN_GAP_US in counter ticks
+static bool g_spin_grace_ab;        // in-run A/B of the grace (PS4_AB_FRAMES + PS4_AB_WHAT=spin): off in arm A
+
+static inline uint64_t spin_counter(void) {
+#if defined(__aarch64__)
+  uint64_t v;
+  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+  return v;
+#else
+  return 0;
+#endif
+}
+
+static inline uint64_t spin_counter_hz(void) {
+#if defined(__aarch64__)
+  uint64_t v;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+  return v;
+#else
+  return 0;
+#endif
+}
 
 __attribute__((constructor)) static void recomp_spin_throttle_init(void) {
   const char *ns_env = getenv("PS4_SPIN_SLEEP_NS");
@@ -2134,6 +2163,21 @@ __attribute__((constructor)) static void recomp_spin_throttle_init(void) {
   g_spin_sleep_ns = ns_env ? (int32_t)atoi(ns_env) : 20000;
   if (streak_env) g_spin_streak_limit = (int32_t)atoi(streak_env);
   if (g_spin_streak_limit < 1) g_spin_streak_limit = 1;
+  const char *grace_env = getenv("PS4_SPIN_GRACE_US");
+  const char *gap_env = getenv("PS4_SPIN_GAP_US");
+  const long grace_us = grace_env ? atol(grace_env) : 0;
+  const long gap_us = gap_env ? atol(gap_env) : 200;
+  const uint64_t hz = spin_counter_hz();
+  if (grace_us > 0 && hz) {
+    g_spin_grace_ticks = recomp_spin_us_to_ticks((uint64_t)grace_us, hz);
+    g_spin_gap_ticks = (uint32_t)recomp_spin_us_to_ticks((uint64_t)(gap_us > 0 ? gap_us : 200), hz);
+    if (!g_spin_grace_ticks) g_spin_grace_ticks = 1;
+    const char *abf = getenv("PS4_AB_FRAMES");
+    g_spin_grace_ab = abf && atol(abf) > 0 && ps4_ab_what_is("spin");
+    if (g_spin_grace_ab) fprintf(stderr, "[ab] in-run A/B of the guest PAUSE grace (arm A = off)\n");
+    fprintf(stderr, "[recomp] guest PAUSE grace: plain hint for the first %ld us of a spin (new spin after a %ld us gap)\n",
+            grace_us, gap_us > 0 ? gap_us : 200);
+  }
   if (g_spin_sleep_ns > 0) {
     fprintf(stderr, "[recomp] guest PAUSE throttled: %d ns sleep every %d pauses\n", g_spin_sleep_ns,
             g_spin_streak_limit);
@@ -2142,6 +2186,11 @@ __attribute__((constructor)) static void recomp_spin_throttle_init(void) {
 
 __attribute__((target("general-regs-only"))) bool recomp_spin_pause_impl(GuestContext *ctx) {
   if (g_spin_sleep_ns <= 0) return false;
+  if (g_spin_grace_ticks &&
+      (!g_spin_grace_ab || atomic_load_explicit(&g_ps4_ab_arm, memory_order_relaxed) != 0) &&
+      recomp_spin_in_grace(&ctx->spin_start_tick, &ctx->spin_last_tick, &ctx->spin_pause_streak, spin_counter(),
+                           g_spin_grace_ticks, g_spin_gap_ticks))
+    return false;
   if (++ctx->spin_pause_streak < (uint32_t)g_spin_streak_limit) return false;
   ctx->spin_pause_streak = 0;
   return true;

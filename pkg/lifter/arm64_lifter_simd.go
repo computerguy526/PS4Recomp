@@ -3303,6 +3303,76 @@ func (l *Arm64Lifter) liftDpps(inst disasm.Instruction, nextPC uint64, lines []s
 	return lines, nil
 }
 
+// liftDppd handles DPPD and VDPPD dst_xmm, [src1_xmm], src2_xmm/m128, imm8 (Intel SDM: imm8 bits 4-5 select
+// which products enter the sum, bits 0-1 which destination lanes receive it; the others are zero). The VEX
+// form zeroes bits 255:128 of the destination, the SSE form leaves them. There is no 256-bit form.
+func (l *Arm64Lifter) liftDppd(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, error) {
+	var dstReg, src1Reg x86asm.Reg
+	var src2 x86asm.Arg
+	var immArg x86asm.Imm
+	var okImm bool
+
+	isVex := inst.Inst.Op == x86asm.VDPPD
+	if isVex {
+		var okDst, okSrc1 bool
+		dstReg, okDst = inst.Inst.Args[0].(x86asm.Reg)
+		src1Reg, okSrc1 = inst.Inst.Args[1].(x86asm.Reg)
+		src2 = inst.Inst.Args[2]
+		immArg, okImm = inst.Inst.Args[3].(x86asm.Imm)
+		if !okDst || !okSrc1 || !okImm {
+			return append(lines, l.emitUnsupported(inst, "vdppd invalid operands")...), nil
+		}
+	} else {
+		var okDst bool
+		dstReg, okDst = inst.Inst.Args[0].(x86asm.Reg)
+		src1Reg = dstReg
+		src2 = inst.Inst.Args[1]
+		immArg, okImm = inst.Inst.Args[2].(x86asm.Imm)
+		if !okDst || !okImm {
+			return append(lines, l.emitUnsupported(inst, "dppd invalid operands")...), nil
+		}
+	}
+
+	isYmm, _, _, dLowV, dHighV, _, _, okD := getVectorDesc(dstReg)
+	_, _, _, s1LowV, _, _, _, okS1 := getVectorDesc(src1Reg)
+	if !okD || !okS1 || isYmm {
+		return append(lines, l.emitUnsupported(inst, "dppd vector reg not found")...), nil
+	}
+	imm8 := uint8(immArg)
+
+	s2Low := ""
+	if mem, okMem := src2.(x86asm.Mem); okMem {
+		lines = append(lines, computeEffAddr(mem, nextPC, "x16")...)
+		lines = append(lines, "    ldr q20, [x28, x16]")
+		s2Low = "v20"
+	} else if src2Reg, okSrc2 := src2.(x86asm.Reg); okSrc2 {
+		_, _, _, s2LowV, _, _, _, okS2 := getVectorDesc(src2Reg)
+		if !okS2 {
+			return append(lines, l.emitUnsupported(inst, "dppd invalid src2 reg")...), nil
+		}
+		s2Low = s2LowV
+	} else {
+		return append(lines, l.emitUnsupported(inst, "dppd invalid src2")...), nil
+	}
+
+	lines = append(lines, fmt.Sprintf("    fmul v16.2d, %s.2d, %s.2d", s1LowV, s2Low))
+	for i := 0; i < 2; i++ {
+		if imm8&(1<<(4+i)) == 0 {
+			lines = append(lines, fmt.Sprintf("    mov v16.d[%d], xzr", i))
+		}
+	}
+	lines = append(lines, "    faddp d17, v16.2d", fmt.Sprintf("    movi %s.16b, #0", dLowV))
+	for i := 0; i < 2; i++ {
+		if imm8&(1<<i) != 0 {
+			lines = append(lines, fmt.Sprintf("    mov %s.d[%d], v17.d[0]", dLowV, i))
+		}
+	}
+	if isVex {
+		lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
+	}
+	return lines, nil
+}
+
 // liftMovsdup handles MOVSHDUP, VMOVSHDUP, MOVSLDUP, VMOVSLDUP.
 func (l *Arm64Lifter) liftMovsdup(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, error) {
 	op := inst.Inst.Op
@@ -3709,7 +3779,7 @@ func (l *Arm64Lifter) liftPalignr(inst disasm.Instruction, nextPC uint64, lines 
 	return lines, nil
 }
 
-// liftMovnt handles MOVNTPS, VMOVNTPS, MOVNTDQ, VMOVNTDQ, and VMOVNTDQA.
+// liftMovnt handles MOVNTPS, VMOVNTPS, MOVNTPD, VMOVNTPD, MOVNTDQ, VMOVNTDQ, and VMOVNTDQA.
 func (l *Arm64Lifter) liftMovnt(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, error) {
 	op := inst.Inst.Op
 	dst := inst.Inst.Args[0]

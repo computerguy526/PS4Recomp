@@ -3145,6 +3145,8 @@ struct TextureCache::Entry {
     // written ranges since its last GPU write (sorted, merged, clipped to the surface).
     uint64_t newer_epoch = 0;
     mutable std::vector<std::pair<uint64_t, uint64_t>> newer_cover;
+    // what the buffer writes in newer_cover / the mark stored (PS4_GNM_FILL_CLEAR, ps4_gnm_fill_clear.h)
+    mutable ps4gnm::FillTrack newer_fill;
     bool newer_partial_logged = false;
     uint64_t write_site_seq = 0; // the last GPU write site noted for it (NoteWriteSite)
     // Immutable layout-derived footprint, computed only for a viable partial prefix.
@@ -3210,6 +3212,7 @@ void TextureCache::TouchLocked(const Entry* e) const {
 
 void TextureCache::GpuWroteLocked(const Entry* e) const {
     e->newer_cover.clear();
+    if (!e->newer_epoch) e->newer_fill.Reset();
 }
 
 void TextureCache::StampWriteLocked(const Entry* e) const {
@@ -3231,6 +3234,7 @@ TextureCache::Entry* TextureCache::LastWrittenLocked(uint64_t address, int kind,
 void TextureCache::UnmarkLocked(const Entry* e) {
     if (!e->newer_epoch) return;
     const_cast<Entry*>(e)->newer_epoch = 0;
+    e->newer_fill.Reset();
     guest_newer_n_.fetch_sub(1, std::memory_order_relaxed);
 }
 
@@ -4702,6 +4706,7 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
         e->levels = 1;
         if (guest_write_pending) {
             e->newer_epoch = 1;
+            e->newer_fill.Unknown();
             guest_newer_n_.fetch_add(1, std::memory_order_relaxed);
             guest_newer_marked_.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -5408,7 +5413,7 @@ void TextureCache::GpuEntriesOverlappingLocked(uint64_t addr, uint64_t size, std
         if (gpu_ranges_[j].second > addr) out->push_back(gpu_entries_[j]);
 }
 
-void TextureCache::NoteBufferWrite(uint64_t addr, uint64_t size, uint64_t epoch, uint64_t encoded_at) {
+void TextureCache::NoteBufferWrite(uint64_t addr, uint64_t size, uint64_t epoch, uint64_t encoded_at, const uint32_t* fill) {
     if (!size || addr + size < addr || !HintNear(addr, size)) return;
     TimedLock lk(mutex_);
     GpuEntriesOverlappingLocked(addr, size, &overlap_scratch_);
@@ -5419,6 +5424,7 @@ void TextureCache::NoteBufferWrite(uint64_t addr, uint64_t size, uint64_t epoch,
             guest_newer_superseded_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        e->newer_fill.Note(fill);
         if (e->newer_epoch) { // already marked: its whole range is guest newer
             e->newer_epoch = std::max<uint64_t>(epoch, 1);
             continue;
@@ -5488,6 +5494,8 @@ bool TextureCache::TakeGuestNewer(uint64_t address, id<MTLTexture> tex, GpuUploa
         up->bytes_per_block = pf.bytes_per_block;
         up->block_width = pf.block_width ? pf.block_width : 1;
         up->block_height = pf.block_height ? pf.block_height : 1;
+        up->fill_known = e->newer_fill.Known();
+        up->fill_value = e->newer_fill.value;
         return true;
     }
     return false;
@@ -5655,6 +5663,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
     }
     if (guest_write_pending) {
         e->newer_epoch = 1;
+        e->newer_fill.Unknown();
         guest_newer_n_.fetch_add(1, std::memory_order_relaxed);
         guest_newer_marked_.fetch_add(1, std::memory_order_relaxed);
     } else {

@@ -20,6 +20,7 @@
 // in its profile save, so once a save exists, the in-game Options menu changes the language.
 
 #import <Cocoa/Cocoa.h>
+#import <Metal/Metal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -83,11 +84,18 @@ int ps4_host_ui_language(void) {
     return lang;
 }
 
+// What automatic (metal 0) picks, for the form: Metal 4 on a GPU that has MTLGPUFamilyMetal4 (the renderer
+// then still checks the backend's caps and falls back to Metal 3 with the reason in its log).
+static int auto_metal(void) {
+    id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+    return ps4_settings_metal_auto(d && [d supportsFamily:MTLGPUFamilyMetal4]);
+}
+
 static NSString *text(Ps4SettingsText id) { return @(ps4_settings_text(ps4_host_ui_language(), id)); }
 
 // The stored choice, and the values in use: environment variables override the choice, and a
 // changed language or Pro mode is in use after a restart.
-static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .metal = 3};
+static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .metal = 0}; // metal 0 = automatic
 static int g_lang, g_pro, g_metal;
 static atomic_bool g_upscale, g_hud, g_vibration;
 static bool g_settings_ready;
@@ -175,7 +183,7 @@ static PS4SettingsForm *make_form(const Ps4SettingsFile *s, bool in_game) {
     f.metal.lastItem.tag = 3;
     [f.metal addItemWithTitle:text(ST_METAL4)];
     f.metal.lastItem.tag = 4;
-    [f.metal selectItemWithTag:s->metal];
+    [f.metal selectItemWithTag:s->metal ? s->metal : auto_metal()]; // automatic shows what it picks
     f.metal.enabled = !g_locked.metal;
     f.metal.accessibilityLabel = text(ST_GFX_BACKEND);
 
@@ -210,7 +218,10 @@ static PS4SettingsForm *make_form(const Ps4SettingsFile *s, bool in_game) {
 static void read_form(PS4SettingsForm *f, Ps4SettingsFile *s) {
     if (!g_locked.lang) s->lang = (int)f.lang.selectedTag;
     if (!g_locked.pro) s->pro = f.pro.state == NSControlStateValueOn;
-    if (!g_locked.metal) s->metal = (int)f.metal.selectedTag;
+    if (!g_locked.metal) {
+        const int tag = (int)f.metal.selectedTag;
+        if (!(s->metal == 0 && tag == auto_metal())) s->metal = tag; // untouched automatic stays automatic
+    }
     if (!g_locked.upscale) s->upscale = f.upscale.state == NSControlStateValueOn;
     if (!g_locked.hud) s->hud = f.hud.state == NSControlStateValueOn;
     if (!g_locked.vibration) s->vibration = f.vibration.state == NSControlStateValueOn;
@@ -247,9 +258,10 @@ void ps4_host_settings_init(void) {
     settings_dir(dir, sizeof(dir));
     game_key(key, sizeof(key));
     if (!ps4_game_key_for_root(NULL, ps4_vfs_get_app_root(), base, sizeof(base))) snprintf(base, sizeof(base), "default");
+    if (ps4_settings_upscale_default(getenv("PS4_UPSCALE_DEFAULT"))) g_stored.upscale = 1;
     Ps4SettingsFile s = g_stored;
     const bool stored = ps4_settings_file_load(dir, key, base, &s);
-    if (s.metal != 3 && s.metal != 4) s.metal = 3;
+    s.metal = ps4_settings_metal_sanitize(s.metal);
     if (s.lang < 0 || s.lang >= PS4_LANG_COUNT) s.lang = system_language(available_langs());
 
     // Environment overrides.
@@ -263,7 +275,7 @@ void ps4_host_settings_init(void) {
     g_lang = env_lang;
     g_pro = env_set("PS4_NEO_MODE") ? getenv("PS4_NEO_MODE")[0] == '1'
                                     : g_locked.pro && strcmp(getenv("PS4_PRO"), "0") != 0;
-    g_metal = g_locked.metal && env_set("PS4_GNM_METAL") ? (atoi(getenv("PS4_GNM_METAL")) == 4 ? 4 : 3) : 3;
+    g_metal = g_locked.metal && env_set("PS4_GNM_METAL") ? (atoi(getenv("PS4_GNM_METAL")) == 4 ? 4 : 3) : 0;
     atomic_store(&g_upscale, g_locked.upscale && strcasecmp(getenv("PS4_UPSCALE"), "metalfx") == 0);
     atomic_store(&g_hud, g_locked.hud && strcmp(getenv("MTL_HUD_ENABLED"), "0") != 0);
     atomic_store(&g_vibration, g_locked.vibration && strcmp(getenv("PS4_VIBRATION"), "0") != 0);

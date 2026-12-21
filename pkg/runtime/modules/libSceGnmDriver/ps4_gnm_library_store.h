@@ -45,8 +45,10 @@
 
 namespace ps4gnm_lib_store {
 
-// Function stages, equal to MTLFunctionType values.
-enum Stage : uint32_t { kVertex = 1, kFragment = 2, kKernel = 3 };
+// Function stages, equal to MTLFunctionType values. kMesh: a mesh function (the mesh tessellator's domain
+// shader), archived in a mesh render pipeline with its object function.
+enum Stage : uint32_t { kVertex = 1, kFragment = 2, kKernel = 3, kMesh = 7 };
+inline bool KnownStage(uint32_t s) { return (s >= kVertex && s <= kKernel) || s == kMesh; }
 
 // Identifies one MSL source: two independent 64-bit hashes and its length. h1 is the renderer's
 // MSL hash (ps4_gnm_draw.mm Fnv: FNV-1a steps from the seed 1469598103934665603), h2 a 64-bit
@@ -160,6 +162,9 @@ void SetPreparing(bool on);
 // without an entry (vs or ps may be null). Asynchronous; the descriptor is copied.
 void StoreRender(const Key* vs, const Key* ps, MTLRenderPipelineDescriptor* d);
 void StoreCompute(const Key& cs, MTLComputePipelineDescriptor* d);
+// The mesh function of a mesh render pipeline (its object and fragment functions are not stored: the object
+// function is the renderer's own, the fragment one has its own entry).
+void StoreMesh(const Key& mesh, MTLMeshRenderPipelineDescriptor* d);
 // Waits until queued writes are done (at most timeout_s). False on timeout.
 bool Flush(double timeout_s);
 // Raises the priority of the queued writes without waiting for them.

@@ -42,6 +42,21 @@ bool recomp_pc_in_guest_code(uint64_t pc);
 bool recomp_spin_pause_impl(GuestContext *ctx);
 // The sleeping half of the PAUSE throttle; the bridge saves the vector registers around this call.
 void recomp_spin_pause_sleep(void);
+// PS4_SPIN_GRACE_US decision for one PAUSE at counter tick now (pure; unit-tested): a gap of more than
+// gap ticks since the previous PAUSE starts a new spin (and clears the count); true while the spin is
+// younger than grace ticks (PAUSE stays a plain hint).
+static inline __attribute__((always_inline)) bool recomp_spin_in_grace(uint64_t *start, uint32_t *last, uint32_t *streak,
+                                                                       uint64_t now, uint64_t grace, uint32_t gap) {
+  const uint32_t now32 = (uint32_t)now;
+  if (*start == 0 || (uint32_t)(now32 - *last) > gap) {
+    *start = now;
+    *streak = 0;
+  }
+  *last = now32;
+  return now - *start < grace;
+}
+// Counter ticks for us microseconds at counter frequency hz.
+static inline uint64_t recomp_spin_us_to_ticks(uint64_t us, uint64_t hz) { return us * hz / 1000000u; }
 // Guest longjmp: resumes the matching setjmp recorded by _recomp_guest_setjmp, or reports and
 // aborts when there is none.
 void shim_guest_nonlocal_jump(GuestContext *ctx);
