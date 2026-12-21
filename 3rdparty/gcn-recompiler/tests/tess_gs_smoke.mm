@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "api/gcn_msl.h"
@@ -1290,12 +1291,260 @@ bool TestTextureOverflow(id<MTLDevice> dev) {
 
 } // namespace
 
+uint32_t EncVBfrevB32Inline1(uint32_t vdst) {
+    // v_bfrev_b32 v[vdst], 1 (VOP1 op 56, 0x81 = inline constant 1): 0x80000000
+    return (0x3Fu << 25) | (vdst << 17) | (56u << 9) | 0x81u;
+}
+
+// Off-chip tessellation (SPI_SHADER_PGM_RSRC2_HS/VS.OC_LDS_EN, seen in Insomniac's Spider-Man): the hull
+// stores its output control points and patch constants with buffer stores whose soffset is the off-chip
+// base SGPR (right after the user data; the tess factor buffer base follows), at the offsets the LDS
+// layout gives them, and the domain shader loads them back the same way (its off-chip base comes after the
+// streamout config SGPR). The hull also writes the "dynamic HS control word" 0x80000000 at byte 0 of the
+// tess factor buffer, so its factors start at byte 4. Both must translate, with the four triangle factors
+// (not five) and the outputs as attributes.
+bool TestOffChipTess(id<MTLDevice> dev, uint32_t tess_type) {
+    const bool quad = tess_type == 2;
+    FakeMem mem;
+    const uint64_t ls_addr = 0x100000, fs_addr = 0x101000, hs_addr = 0x102000, vs_addr = 0x103000;
+    const uint64_t vtab_addr = 0x104000, tess_sharp_table_addr = 0x105000, tess_cb_addr = 0x106000;
+    const uint64_t extra_cb_table_addr = 0x107000, extra_cb_addr = 0x108000, vb0_addr = 0x200000;
+    const std::vector<uint32_t> fetch = {0xC0840300u, 0xBF8C007Fu, 0xE00C2000u, 0x80020400u, 0xBF8C0000u, 0xBE802000u};
+    mem.Add32(fs_addr, fetch);
+    mem.Add32(vtab_addr, MakeVSharp(vb0_addr, 16, 64, 14, 7));
+    mem.Add32(extra_cb_table_addr, MakeVSharp(extra_cb_addr, 0, 64, 14, 7));
+    mem.Add32(extra_cb_addr, std::vector<uint32_t>(16, 0x3F800000u));
+    mem.Add32(tess_cb_addr, {16u, 16u, 1u, 48u, 16u, 96u, 48u, 0x3F800000u, 0u});
+    std::vector<uint32_t> tess_sharp_table(8, 0);
+    const auto tess_vsharp = MakeVSharp(tess_cb_addr, 0, 36, 4, 4);
+    std::memcpy(&tess_sharp_table[4], tess_vsharp.data(), 16);
+    mem.Add32(tess_sharp_table_addr, tess_sharp_table);
+
+    std::vector<uint32_t> ls_body = {0xBE802100u, EncVMovB32Imm0(2)};
+    AppendDSWriteB32(ls_body, 2, 4, 0);
+    AppendDSWriteB32(ls_body, 2, 5, 4);
+    AppendDSWriteB32(ls_body, 2, 6, 8);
+    AppendDSWriteB32(ls_body, 2, 7, 12);
+    ls_body.push_back(0xBF8C0000u);
+    ls_body.push_back(0xBF810000u);
+    mem.Add32(ls_addr, WithFooter(ls_body, 0xA101A102A103A104ULL));
+
+    // HS: 6 user SGPRs, s6 = off-chip base, s7 = tess factor buffer base
+    std::vector<uint32_t> hs_body = {
+        EncSMRDLoadDwordx4(8, 2, 4),      // TessConstants V#
+        0xBF8C007Fu,
+        EncSMRDBufferLoadDword(12, 8, 0), // LsStride
+        EncSMRDBufferLoadDword(13, 8, 3), // HsOutputBase
+        EncSMRDBufferLoadDword(14, 8, 5), // PatchConstBase
+        0xBF8C007Fu,
+        EncVMovB32FromSgpr(2, 12),
+        EncVAddF32(2, 128, 2),
+    };
+    AppendDSReadB32(hs_body, 4, 2, 0); // input control point from LDS (on-chip, as on hardware)
+    AppendDSReadB32(hs_body, 5, 2, 4);
+    AppendDSReadB32(hs_body, 6, 2, 8);
+    AppendDSReadB32(hs_body, 7, 2, 12);
+    hs_body.push_back(0xBF8C0000u);
+    hs_body.push_back(EncVMovB32FromSgpr(3, 13)); // output control point: HsOutputBase, off-chip
+    for (uint32_t i = 0; i < 4; ++i) {
+        AppendMubufStoreDword(hs_body, 4 + i, 3, 2, 6 /*s6 = off-chip base*/, uint16_t(4 * i), true, true, false);
+    }
+    hs_body.push_back(EncVMovB32FromSgpr(8, 14)); // patch constant: PatchConstBase, off-chip
+    AppendMubufStoreDword(hs_body, 4, 8, 2, 6, 0, true, true, false);
+    hs_body.push_back(EncVMovB32Imm0(9));
+    hs_body.push_back(EncVBfrevB32Inline1(10)); // the control word, at byte 0, no voffset
+    AppendMubufStoreDword(hs_body, 10, 9, 2, 7 /*s7 = tess factor base*/, 0, false, true, false);
+    const uint32_t factors = quad ? 6 : 4;
+    for (uint32_t i = 0; i < factors; ++i) { // the factors from byte 4
+        AppendMubufStoreDword(hs_body, 4 + (i % 4), 9, 2, 7, uint16_t(4 + 4 * i), true, true, false);
+    }
+    hs_body.push_back(0xBF8C0000u);
+    hs_body.push_back(0xBF810000u);
+    mem.Add32(hs_addr, WithFooter(hs_body, 0xB101B102B103B104ULL + tess_type));
+
+    // DS (HW VS): 6 user SGPRs, s6 = streamout config, s7 = off-chip base
+    std::vector<uint32_t> vs_body = {
+        EncSMRDLoadDwordx4(8, 2, 4),
+        0xBF8C007Fu,
+        EncSMRDBufferLoadDword(12, 8, 3), // HsOutputBase
+        EncSMRDBufferLoadDword(13, 8, 5), // PatchConstBase
+        0xBF8C007Fu,
+        EncVMovB32FromSgpr(4, 12),
+        EncVMovB32FromSgpr(5, 13),
+    };
+    for (uint32_t i = 0; i < 4; ++i) {
+        AppendMubufLoadDword(vs_body, 6 + i, 4, 2, 7 /*s7 = off-chip base*/, uint16_t(4 * i), true, true, false);
+    }
+    AppendMubufLoadDword(vs_body, 10, 5, 2, 7, 0, true, true, false);
+    vs_body.push_back(0xBF8C0000u);
+    vs_body.push_back(EncVAddF32(6, 256, 6));
+    vs_body.push_back(EncVAddF32(7, 257, 7));
+    AppendExp(vs_body, 32, 10, 7, 8, 9, false);
+    AppendExp(vs_body, 12, 6, 7, 8, 9, true);
+    vs_body.push_back(0xBF810000u);
+    mem.Add32(vs_addr, WithFooter(vs_body, 0xC101C102C103C104ULL + tess_type));
+
+    gcn_profile prof;
+    gcn_profile_default_metal(&prof);
+    char err[1024] = {};
+    const auto compile = [&](gcn_hw_stage hw, gcn_sw_stage sw, uint64_t addr, gcn_runtime_info& rt,
+                             const char* what) -> gcn_shader* {
+        rt.hw_stage = hw;
+        rt.sw_stage = sw;
+        rt.num_allocated_vgprs = 16;
+        rt.num_user_data = 6;
+        gcn_compile_desc d{};
+        d.hw_stage = hw;
+        d.sw_stage = sw;
+        d.code_addr = addr;
+        d.user_data[0] = uint32_t(fs_addr);
+        d.user_data[1] = uint32_t(fs_addr >> 32);
+        if (hw != GCN_HW_LS) {
+            d.user_data[2] = uint32_t(tess_sharp_table_addr);
+            d.user_data[3] = uint32_t(tess_sharp_table_addr >> 32);
+        } else {
+            d.user_data[2] = uint32_t(vtab_addr);
+            d.user_data[3] = uint32_t(vtab_addr >> 32);
+        }
+        d.user_data[4] = uint32_t(extra_cb_table_addr);
+        d.user_data[5] = uint32_t(extra_cb_table_addr >> 32);
+        d.runtime = &rt;
+        d.profile = &prof;
+        d.read_guest = FakeMem::Read;
+        d.read_ctx = &mem;
+        d.flags = GCN_COMPILE_EMIT_MSL;
+        gcn_shader* sh = nullptr;
+        if (gcn_compile(&d, &sh, err, sizeof(err)) != GCN_OK || !sh) {
+            std::fprintf(stderr, "[FAIL] off-chip %s (%s) compile failed: %s\n", what, quad ? "quad" : "tri", err);
+            return nullptr;
+        }
+        return sh;
+    };
+    gcn_runtime_info ls_rt{}, hs_rt{}, vs_rt{};
+    ls_rt.num_input_vgprs = 2;
+    ls_rt.ls.ls_stride = 16;
+    hs_rt.tcs.num_input_control_points = quad ? 4 : 3;
+    hs_rt.tcs.num_threads = quad ? 4 : 3;
+    hs_rt.tcs.tess_type = tess_type;
+    hs_rt.tcs.offchip_lds_enable = true;
+    vs_rt.tes.tess_type = tess_type;
+    vs_rt.tes.tess_topology = 2;
+    vs_rt.tcs.offchip_lds_enable = true; // the domain shader's flag rides in tcs (same struct layout)
+    gcn_shader* ls = compile(GCN_HW_LS, GCN_SW_VERTEX, ls_addr, ls_rt, "LS");
+    gcn_shader* hs = ls ? compile(GCN_HW_HS, GCN_SW_TESS_CONTROL, hs_addr, hs_rt, "HS") : nullptr;
+    gcn_shader* vs = hs ? compile(GCN_HW_VS, GCN_SW_TESS_EVAL, vs_addr, vs_rt, "DS") : nullptr;
+    bool ok = vs != nullptr;
+    if (ok) {
+        const char* hs_msl = gcn_shader_msl(hs);
+        const char* vs_msl = gcn_shader_msl(vs);
+        const int edges = quad ? 4 : 3;
+        for (int i = 0; ok && i < edges; ++i) {
+            const std::string e = "edgeTessellationFactor[" + std::to_string(i) + "u]";
+            ok = hs_msl && std::strstr(hs_msl, e.c_str());
+        }
+        const std::string past = "edgeTessellationFactor[" + std::to_string(edges) + "u]";
+        ok = ok && !std::strstr(hs_msl, past.c_str()) && std::strstr(hs_msl, "insideTessellationFactor") &&
+             std::strstr(hs_msl, "out_attrs") && vs_msl && std::strstr(vs_msl, "gl_in[");
+        if (!ok) {
+            std::fprintf(stderr, "[FAIL] off-chip (%s): factors/outputs not as expected\nHS:\n%s\nDS:\n%s\n",
+                         quad ? "quad" : "tri", hs_msl ? hs_msl : "-", vs_msl ? vs_msl : "-");
+        }
+    }
+    if (ok) {
+        GcnMslOptions opts;
+        gcn_msl_options_default(&opts);
+        GcnTessShaderSet set{};
+        ok = gcn_compile_tess_shaders_msl(ls, hs, vs, &opts, &set) &&
+             ValidateMsl(dev, "offchip_hs", set.hs_msl) && ValidateMsl(dev, "offchip_vs", set.vs_msl) &&
+             ValidateMsl(dev, "offchip_vs_pull", set.vs_pull_msl) &&
+             set.domain == (quad ? GCN_TESS_DOMAIN_QUADS : GCN_TESS_DOMAIN_TRIANGLES) &&
+             set.output_control_points == (quad ? 4u : 3u);
+        if (!ok) {
+            std::fprintf(stderr, "[FAIL] off-chip (%s) tess set: %s\n", quad ? "quad" : "tri",
+                         set.error ? set.error : "validation");
+        }
+        gcn_free_tess_shaders_msl(&set);
+    }
+    if (ok) {
+        // the three-step form (gcn_tess_msl_*): prepared from a second translation of the stages, which is gone
+        // before the translation runs on another thread; finished with the first: the same set as in one call
+        gcn_shader* ls2 = compile(GCN_HW_LS, GCN_SW_VERTEX, ls_addr, ls_rt, "LS");
+        gcn_shader* hs2 = ls2 ? compile(GCN_HW_HS, GCN_SW_TESS_CONTROL, hs_addr, hs_rt, "HS") : nullptr;
+        gcn_shader* vs2 = hs2 ? compile(GCN_HW_VS, GCN_SW_TESS_EVAL, vs_addr, vs_rt, "DS") : nullptr;
+        ok = vs2 != nullptr;
+        GcnMslOptions opts;
+        gcn_msl_options_default(&opts);
+        GcnTessMslJob* job = ok ? gcn_tess_msl_prepare(ls2, hs2, vs2, &opts) : nullptr;
+        if (vs2) gcn_shader_destroy(vs2);
+        if (hs2) gcn_shader_destroy(hs2);
+        if (ls2) gcn_shader_destroy(ls2);
+        bool ran = false;
+        std::thread th([&] { ran = gcn_tess_msl_run(job); });
+        th.join();
+        GcnTessShaderSet one{}, three{};
+        const bool ok1 = gcn_compile_tess_shaders_msl(ls, hs, vs, &opts, &one);
+        const bool ok3 = job && gcn_tess_msl_finish(job, ls, hs, vs, &three);
+        auto same = [](const char* a, const char* b) { return a && b && std::strcmp(a, b) == 0; };
+        ok = ok && ran && ok1 && ok3 && same(one.ls_msl, three.ls_msl) && same(one.ls_u16_msl, three.ls_u16_msl) &&
+             same(one.ls_u32_msl, three.ls_u32_msl) && same(one.hs_msl, three.hs_msl) && same(one.vs_msl, three.vs_msl) &&
+             same(one.vs_pull_msl, three.vs_pull_msl) && one.ls_stride == three.ls_stride &&
+             one.cp_stride == three.cp_stride && one.patch_stride == three.patch_stride &&
+             one.hs_input_stride == three.hs_input_stride && one.vs_input_stride == three.vs_input_stride &&
+             one.vs_patch_stride == three.vs_patch_stride && one.output_control_points == three.output_control_points &&
+             one.domain == three.domain && one.spacing == three.spacing && one.clockwise == three.clockwise &&
+             one.point_mode == three.point_mode && one.patch_first == three.patch_first &&
+             one.patch_end == three.patch_end && one.hs_local_size[0] == three.hs_local_size[0] &&
+             one.hs_local_size[1] == three.hs_local_size[1] && one.hs_local_size[2] == three.hs_local_size[2];
+        // a prepared (translated) job stands for a later translation of the same stages: same key, same inputs,
+        // and finishing it again gives the same set (the prepare's jobs serve play's sets)
+        {
+            GcnTessMslJob* again = gcn_tess_msl_prepare(ls, hs, vs, &opts);
+            GcnMslOptions other = opts;
+            other.max_buffer_slots = opts.max_buffer_slots ? opts.max_buffer_slots - 1 : 30;
+            GcnTessMslJob* diff = gcn_tess_msl_prepare(ls, hs, vs, &other);
+            GcnTessMslJob* swapped = gcn_tess_msl_prepare(hs, ls, vs, &opts);
+            GcnTessShaderSet four{};
+            const bool ok4 = gcn_tess_msl_finish(job, ls, hs, vs, &four);
+            ok = ok && again && gcn_tess_msl_ready(job) && !gcn_tess_msl_ready(again) &&
+                 gcn_tess_msl_key(job) == gcn_tess_msl_key(again) && gcn_tess_msl_same_inputs(job, again) &&
+                 gcn_tess_msl_key(job) != gcn_tess_msl_key(diff) && !gcn_tess_msl_same_inputs(job, diff) &&
+                 !gcn_tess_msl_same_inputs(job, swapped) && gcn_tess_msl_bytes(job) > gcn_tess_msl_bytes(again) &&
+                 ok4 && same(three.hs_msl, four.hs_msl) && same(three.ls_u16_msl, four.ls_u16_msl) &&
+                 same(three.vs_pull_msl, four.vs_pull_msl) && three.cp_stride == four.cp_stride &&
+                 gcn_tess_msl_key(nullptr) == 0 && !gcn_tess_msl_same_inputs(job, nullptr);
+            gcn_free_tess_shaders_msl(&four);
+            gcn_tess_msl_free(again);
+            gcn_tess_msl_free(diff);
+            gcn_tess_msl_free(swapped);
+            if (!ok) std::fprintf(stderr, "[FAIL] off-chip (%s): a translated job does not stand for the same stages\n",
+                                  quad ? "quad" : "tri");
+        }
+        gcn_free_tess_shaders_msl(&one);
+        gcn_free_tess_shaders_msl(&three);
+        gcn_tess_msl_free(job);
+        // a job without stages fails with an error, run or not
+        GcnTessMslJob* bad = gcn_tess_msl_prepare(nullptr, hs, vs, &opts);
+        GcnTessShaderSet none{};
+        ok = ok && !gcn_tess_msl_run(bad) && !gcn_tess_msl_finish(bad, ls, hs, vs, &none) && none.error && !none.ls_msl;
+        gcn_free_tess_shaders_msl(&none);
+        gcn_tess_msl_free(bad);
+        if (!ok) std::fprintf(stderr, "[FAIL] off-chip (%s): the three-step translation differs\n", quad ? "quad" : "tri");
+        else std::printf("[OK] three-step tessellation translation on another thread (%s)\n", quad ? "quad" : "triangle");
+    }
+    if (vs) gcn_shader_destroy(vs);
+    if (hs) gcn_shader_destroy(hs);
+    if (ls) gcn_shader_destroy(ls);
+    if (ok) std::printf("[OK] off-chip tessellation with the HS control word (%s)\n", quad ? "quad" : "triangle");
+    return ok;
+}
+
 int main() {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) {
         std::printf("warning: no Metal device available; skipping MTLLibrary compilation check\n");
     }
-    if (!TestImageAtomic(dev) || !TestTextureOverflow(dev) || !TestTessShadersAndStride(dev)) {
+    if (!TestImageAtomic(dev) || !TestTextureOverflow(dev) || !TestTessShadersAndStride(dev) ||
+        !TestOffChipTess(dev, 1) || !TestOffChipTess(dev, 2)) {
         return 1;
     }
     if (!TestGsShaders(dev) || !TestGsLayer(dev)) {

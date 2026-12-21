@@ -2678,6 +2678,11 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
                 ir.ConvertUToF(32, 32, IR::U32{ir.CompositeExtract(dimensions, dim_idx)});
             return ir.FPDiv(coord, dim);
         }
+        if (profile.nan_coords_zero) {
+            // PS4Recomp: GCN turns a NaN coordinate into 0 when it converts it to fixed point; Metal reads
+            // the last slice / edge. A NaN can come out of a log2 of a negative number in the game's shader.
+            return ir.Select(ir.FPIsNan(coord), ir.Imm32(0.f), coord);
+        }
         return coord;
     };
 

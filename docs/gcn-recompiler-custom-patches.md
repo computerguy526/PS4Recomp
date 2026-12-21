@@ -571,3 +571,39 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
 - **Change**: In a compute shader, where the V#'s dword 1 is in the flattened user data (a user SGPR or a flattened SRT dword), the index is multiplied by bits 16..29 of that dword as the shader reads it (with the V# post op's OR mask), not by a constant, and the shortcut that divides stride and offset by the element size beforehand is not taken (the address is shifted after the sum). The text is then the same for every stride. A swizzled V#, a V# whose dword 1 is a constant of the program, a stride changed on the way (`ClearStrideAndBitshiftDw2WithImm`) and other stages keep the constant. The specialization still names the stride, so the renderer translates a new permutation for a new stride (CPU only), which finds the same text and its compiled library.
 - **Test**: `TestGnmExtract` (`TestDynamicStrides`): an indexed store translated for strides 16 and 48 gives two texts, and one with the setting.
 - **Limits**: Kernels only. A stride that is not a multiple of the element size gives the address GCN would (the sum is shifted), where the shortcut was not taken before either.
+
+### 6.41 `gcn_test --tess-set` (tool only)
+
+- **Files**: `tools/gcn_test.mm` (`CompileDumpShader`, `TessSet`).
+- **Rationale**: The mesh tessellator (`PS4_GNM_TESS=mesh`) builds its mesh function from the domain shader's pull variant, which only `gcn_compile_tess_shaders_msl` makes from a whole LS/HS/DS set. To check real domain shaders before a game run, the tool translates a set from stage dumps as the renderer does: the HS, the LS stride from its tessellation-constants V#, the LS, the DS, then the set. It writes the pull variant and `<out>.info` (domain, spacing, clockwise, point mode).
+- **Change**: A tool option; the library is unchanged.
+- **Test**: the 9 dumped Spider-Man DS sets translate; `tests/gnm_metal_test/mesh_tessellator.mm --ds <out>` builds and draws each mesh pipeline.
+
+### 6.42 Tessellation set translation in three steps (`gcn_tess_msl_prepare / run / finish / free`)
+
+- **Files**: `src/api/gcn_msl.cpp`, `include/gcn_recompiler.h`. Renderer: `PS4_GNM_TESS_ASYNC_MSL=1` (with `PS4_GNM_TESS_ASYNC=1`).
+- **Rationale**: `gcn_compile_tess_shaders_msl` (five SPIR-V -> MSL conversions per LS/HS/DS set) took 50-100 ms of the encoder thread for every new set in Spider-Man (Time Profiler): most of the 95-200 ms frames of play and 84 % of the 0.6 s fight-load stall. The conversion reads only the stages' SPIR-V and a few runtime fields; it writes the stages' bindings and texts at the end.
+- **Change**: `prepare` copies what the conversion reads (the caller's thread); `run` converts (any thread, the stages not touched, so they may change or go meanwhile); `finish` writes the stages' bindings/texts and fills the set as before (the stages' owner thread). `gcn_compile_tess_shaders_msl` is the three in a row (same output).
+- **Test**: `gcn_tess_gs_smoke` (`TestOffChipTess`): prepared from a second translation of the stages that is destroyed before `run` runs on another thread, the set equals the one-call set field by field; a job without stages fails with an error.
+
+### 6.43 `s_memtime` without a shader clock: an invocation's own clock (`gcn_profile::memtime_ticks_per_read`, off)
+
+- **Files**: `backend/spirv/emit_spirv_special.cpp` (`EmitMemtime`), `backend/spirv/spirv_emit_context.{h,cpp}` (`memtime_clock`), `profile.h`, `api/gcn_recompiler.cpp`, `api/gcn_shader_cache.cpp` (format 22, `gcn_shader` size tripwire); `gcn_profile::memtime_ticks_per_read`. Renderer: `PS4_GNM_MEMTIME_TICKS=<n>`.
+- **Rationale**: Metal has no shader clock, so `s_memtime` read the constant 1. A guest loop that waits until an amount of GPU time has passed ("now - t0 >= d") then never ends on the host and runs until the loop budget (65536 iterations) stops it: Spider-Man runs such a one-thread kernel every frame, 1.7-3 ms of GPU (GPU timestamps; Metal 3 shader log: "loop budget exhausted (loop 1)").
+- **Change**: With n > 0 an invocation keeps a private 64-bit clock that starts at 1; every `s_memtime` adds n and returns it. A wait for d ticks ends after d / n reads; two reads are n apart. n = 0: as before.
+- **Test**: `TestGcnMemtimeClock` (`tests/gnm_metal_test/memtime_clock.mm`): a one-thread wait for 400 ticks takes 10 reads at n = 40, 1 at n = 1000, and the whole loop budget at n = 0.
+- **Limits**: Not a real clock: time passes per read, not per cycle, and invocations do not share it. Elapsed times the guest measures with it are n per read.
+
+### 6.44 A translated tessellation set job stands for later translations with the same inputs (`gcn_tess_msl_key / same_inputs / ready / bytes`)
+
+- **Files**: `api/gcn_msl.cpp`, `include/gcn_recompiler.h`. Renderer: `ps4_gnm_tess_ready.h`, `PrepareTessSets` / `GetTessPipelines` (`PS4_GNM_TESS_PREP_KEEP=0`: off).
+- **Rationale**: The renderer's preparation translated every recorded tessellation set (SPIR-V -> MSL of LS x3, HS, DS) only to compile its texts, and threw the translation away; play then translated each set it met again on the encoder thread (Spider-Man: 24-28 sets a run, 50-100 ms each, the 95-200 ms flip spikes).
+- **Change**: `gcn_tess_msl_key` hashes a job's inputs (the three stages' SPIR-V, their guest-buffer arguments, the domain/output-vertex fallbacks, the MSL options); `gcn_tess_msl_same_inputs` compares them in full; `gcn_tess_msl_finish` may be called on one translated job any number of times (it copies). The renderer keeps the preparation's jobs and finishes play's set from a kept job whose inputs are equal, so the texts and bindings are the ones play would have made.
+- **Test**: `gcn_tess_gs_smoke`: a job prepared from a second translation of the stages has the same key and inputs as one from the first; other options or swapped stages differ; finishing a job twice gives the same set. `TestGnmTessReady` (the renderer's store: full-input match, colliding keys, twins, threads).
+
+### 6.45 A NaN sample coordinate reads as 0 (`Profile::nan_coords_zero`, off)
+
+- **Files**: `ir/passes/resource_patching_pass.cpp` (`PatchImageSampleArgs`, `get_coord`), `profile.h`, `gcn_recompiler.cpp`, `include/gcn_recompiler.h` (`gcn_profile::nan_coords_zero`), `gcn_shader_cache.cpp` (format 23). Renderer: `PS4_GNM_NAN_COORDS=1`.
+- **Rationale**: GCN converts a float coordinate to fixed point and a NaN becomes 0. Metal clamps a NaN coordinate to the last slice / edge. A fog composite computes its volume slice as `0.5 * log2(0.121937 * depth - 1.93868)`, a NaN for depth below 15.9 m, and expects slice 0 (no fog) there; on Metal every near pixel read the far end of the volume: a light band that moves with the camera (`tests/gnmdriver/nan_coord_metal_probe.mm`: raw 63.00 of 0..63, with the guard 0.00).
+- **Change**: For a sampled image (not MSAA, not an integer or unnormalized coordinate), each float coordinate becomes `isnan(c) ? 0 : c`. `FPIsNan32` is a bit test and survives fast math. Other shaders are translated as before, to the byte.
+- **Test**: `TestGcnNanCoords` (`tests/gnm_metal_test/nan_coords.mm`): `v_log_f32` of a negative value into `image_sample_lz` gets the guard only with the flag on; `tools/nan_coord_probe.sh` measures the hardware rule.

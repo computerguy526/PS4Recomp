@@ -144,6 +144,9 @@ typedef struct gcn_profile {
     bool emulate_absent_lanes;                        /* false; true: a compute workgroup of fewer
                                                          than 64 threads reads the lanes of its wave
                                                          that it leaves out as the console does */
+    bool nan_coords_zero;                             /* false; true: a NaN float coordinate of a sampled
+                                                         image reads as 0, as the console's float-to-fixed
+                                                         step does (Metal reads the last slice / edge) */
     bool lower_lane_pointers;                         /* false; true: scalar loads at an address the
                                                          shader computes from an SRT pointer (an
                                                          array's element) read there; else they
@@ -152,6 +155,11 @@ typedef struct gcn_profile {
                                                          table of T#s a shader reads, its first n are
                                                          bound (an index past them reads 0, as all
                                                          of them do with 0) */
+    uint32_t memtime_ticks_per_read;                  /* 0: s_memtime reads the constant 1 (Metal has no
+                                                         shader clock); n: an invocation's clock starts at 1
+                                                         and each read returns n more than the read before,
+                                                         so a loop waiting for an amount of GPU time ends
+                                                         after (that amount) / n reads instead of never */
     bool dynamic_buffer_strides;                      /* false; true: a compute shader's indexed buffer
                                                          accesses read the V# stride at run time
                                                          (where the user data hold the V#), so its
@@ -1110,6 +1118,26 @@ GCN_API bool gcn_compile_tess_shaders_msl(const GcnShader* ls, const GcnShader* 
                                           const GcnShader* vs, const GcnMslOptions* opts,
                                           GcnTessShaderSet* out);
 GCN_API void gcn_free_tess_shaders_msl(GcnTessShaderSet* set);
+/* The same translation in three steps, so that the slow middle one can run on another thread:
+ * prepare copies what it needs of the shaders (the caller's thread), run translates (any thread; the
+ * shaders are not read), finish gives the shaders their MSL bindings/texts and fills *out like
+ * gcn_compile_tess_shaders_msl (the shaders' owner thread; runs the translation first if not run).
+ * free the job with gcn_tess_msl_free, the set with gcn_free_tess_shaders_msl. */
+typedef struct gcn_tess_msl_job GcnTessMslJob;
+GCN_API GcnTessMslJob* gcn_tess_msl_prepare(const GcnShader* ls, const GcnShader* hs, const GcnShader* vs,
+                                            const GcnMslOptions* opts);
+GCN_API bool gcn_tess_msl_run(GcnTessMslJob* job);
+GCN_API bool gcn_tess_msl_finish(GcnTessMslJob* job, const GcnShader* ls, const GcnShader* hs,
+                                 const GcnShader* vs, GcnTessShaderSet* out);
+GCN_API void gcn_tess_msl_free(GcnTessMslJob* job);
+/* A translated job can stand for the translation of other shaders with the same inputs: key = a hash of
+ * the inputs (SPIR-V of the three stages, their guest-buffer arguments, the fallbacks, the options);
+ * same_inputs compares them in full. finish may be called on one job any number of times (it copies).
+ * ready: run and translated; bytes: what the job holds. */
+GCN_API uint64_t gcn_tess_msl_key(const GcnTessMslJob* job);
+GCN_API bool gcn_tess_msl_same_inputs(const GcnTessMslJob* a, const GcnTessMslJob* b);
+GCN_API bool gcn_tess_msl_ready(const GcnTessMslJob* job);
+GCN_API size_t gcn_tess_msl_bytes(const GcnTessMslJob* job);
 
 GCN_API bool gcn_compile_gs_shaders_msl(const GcnShader* es, const GcnShader* gs,
                                         bool emulate_depth_negative_one_to_one,

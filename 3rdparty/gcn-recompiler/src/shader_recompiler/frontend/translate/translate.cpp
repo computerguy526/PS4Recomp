@@ -280,8 +280,9 @@ IR::Inst* Translator::EmitPrologue(IR::Block* first_block, u32 absent_from) {
                         ir.GetAttributeU32(IR::Attribute::PackedHullInvocationInfo));
 
         if (runtime_info.sw.tcs.offchip_lds_enable) {
-            // No off-chip tessellation has been observed yet. If this survives dead code elim,
-            // revisit
+            // Off-chip tessellation (Insomniac titles use it): the hull writes its outputs with
+            // buffer stores whose soffset is this SGPR; TessellationPreprocess turns them into
+            // LDS-style attribute accesses.
             ir.SetScalarReg(dst_sreg++, ir.GetAttributeU32(IR::Attribute::OffChipLdsBase));
         }
         ir.SetScalarReg(dst_sreg++, ir.GetAttributeU32(IR::Attribute::TessFactorsBufferBase));
@@ -289,6 +290,13 @@ IR::Inst* Translator::EmitPrologue(IR::Block* first_block, u32 absent_from) {
         break;
     }
     case SwStage::TessellationEval:
+        if (runtime_info.sw.tes.offchip_lds_enable) {
+            // PS4Recomp: a domain shader on the VS stage gets the streamout config SGPR (always
+            // there with tessellation, radeonsi declare_streamout_params) and then the off-chip
+            // base, the soffset of its buffer loads of the hull's outputs
+            ir.SetScalarReg(dst_sreg++, ir.Imm32(0u));
+            ir.SetScalarReg(dst_sreg++, ir.GetAttributeU32(IR::Attribute::OffChipLdsBase));
+        }
         ir.SetVectorReg(IR::VectorReg::V0,
                         ir.GetAttribute(IR::Attribute::TessellationEvaluationPointU));
         ir.SetVectorReg(IR::VectorReg::V1,

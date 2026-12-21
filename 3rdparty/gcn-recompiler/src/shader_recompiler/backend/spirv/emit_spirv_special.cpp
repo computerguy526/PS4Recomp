@@ -139,6 +139,12 @@ void EmitDebugPrint(EmitContext& ctx, IR::Inst* inst, Id fmt, Id arg0, Id arg1, 
 Id EmitMemtime(EmitContext& ctx) {
     if (ctx.profile.supports_shader_subgroup_clock) {
         return ctx.OpReadClockKHR(ctx.U64, ctx.ConstU32(std::to_underlying(spv::Scope::Subgroup)));
+    } else if (ctx.memtime_clock.value != 0) {
+        // PS4Recomp: no shader clock; the invocation's own clock advances by a fixed step per read
+        const Id now{ctx.OpIAdd(ctx.U64, ctx.OpLoad(ctx.U64, ctx.memtime_clock),
+                                ctx.Constant(ctx.U64, u64{ctx.profile.memtime_ticks_per_read}))};
+        ctx.OpStore(ctx.memtime_clock, now);
+        return now;
     } else {
         return ctx.Constant(ctx.U64, 1U);
     }

@@ -83,6 +83,12 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     AddCapability(spv::Capability::Shader);
     DefineArithmeticTypes();
     DefineInterfaces();
+    // PS4Recomp: s_memtime without a shader clock: the invocation's own clock (EmitMemtime)
+    if (info.uses_shader_clock && !profile.supports_shader_subgroup_clock && profile.memtime_ticks_per_read) {
+        memtime_clock = DefineVar(U64, spv::StorageClass::Private, Constant(U64, u64{1}));
+        Name(memtime_clock, "memtime_clock");
+        interfaces.push_back(memtime_clock);
+    }
     DefineSharedMemory();
     DefineBuffers();
     DefineImagesAndSamplers();

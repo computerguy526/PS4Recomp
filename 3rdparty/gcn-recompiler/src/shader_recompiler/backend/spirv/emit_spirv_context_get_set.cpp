@@ -286,6 +286,10 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
             return ctx.OpShiftLeftLogical(ctx.U32[1], invocation_id, ctx.ConstU32(8u));
         }
     }
+    case IR::Attribute::OffChipLdsBase:
+        // PS4Recomp: off-chip tessellation. Accesses based on it became attribute accesses
+        // (TessellationPreprocess); a read that survives only contributes a base address.
+        return ctx.u32_zero_value;
     default:
         UNREACHABLE_MSG("Read U32 attribute {}", attr);
     }

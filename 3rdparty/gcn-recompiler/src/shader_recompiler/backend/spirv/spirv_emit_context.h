@@ -385,6 +385,7 @@ public:
     Id vertex_index{};
     Id instance_id{};
     Id push_data_block{};
+    Id memtime_clock{}; // PS4Recomp: Profile::memtime_ticks_per_read (Private u64), else 0
     Id base_vertex{};
     Id base_instance{};
     Id frag_coord{};

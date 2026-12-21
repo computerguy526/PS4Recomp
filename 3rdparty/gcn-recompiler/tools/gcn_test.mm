@@ -8,6 +8,8 @@
 //                                       (.txt = "# <stage> program at 0x<addr>, ..." header and
 //                                        "<reg hex> <value hex>" Liverpool register lines;
 //                                        optional "mem <hexaddr> <file>" lines map guest memory)
+//                                       stage prefixes: vs ps cs, and hs ls ds (tessellation:
+//                                       hull, local, domain = HW VS as tess eval), es gs
 // options:
 //   --zero-mem    unmapped guest reads succeed (zeros; 256-byte code reads return s_setpc_b64,
 //                 32-byte aligned data looks like a 2D RGBA8 T#) - lets shaders whose sharps
@@ -16,8 +18,14 @@
 //   --msl-out D   write <name>.metal (and .spv) into directory D
 //   --no-metal    skip MTLDevice newLibraryWithSource validation
 //   --dump-dir D  write shadPS4 IR dumps into D/dumps
+//   --ls-stride N LS programs: the LS stride (bytes per input control point) the hull's
+//                 TessConstants V# gives (the runtime reads it before translating the LS)
 //   --max-buffer-slots N  lower gcn_msl_options.max_buffer_slots (exercises the argument
 //                 buffer fallback used by shaders with more buffers than Metal slots)
+//   --tess-set LS HS DS OUT  a tessellation set (ls_/hs_/ds_ dumps of one draw) as the runtime
+//                 translates it (HS, the LS stride from its TessConstants V#, LS, DS, then
+//                 gcn_compile_tess_shaders_msl): the DS pull variant to OUT (the mesh tessellator's
+//                 input), OUT.info = "domain spacing clockwise point_mode"
 //
 // Every MSL is validated by compiling it with MTLDevice newLibraryWithSource (the offline
 // `xcrun metal` toolchain is not installed on this machine).
@@ -109,6 +117,7 @@ struct Options {
 
 id<MTLDevice> g_device = nil;
 uint32_t g_max_buffer_slots = 0; // --max-buffer-slots (0 = library default)
+uint32_t g_ls_stride = 0;        // --ls-stride (LS programs: the hull's TessConstants ls_stride)
 
 bool ValidateMsl(const char* src, std::string& err) {
     if (!g_device) {
@@ -1043,6 +1052,21 @@ void RunDump(const std::string& bin, const Options& opt, Result& res) {
     } else if (name.rfind("cs_", 0) == 0) {
         hw = GCN_HW_CS;
         sw = GCN_SW_COMPUTE;
+    } else if (name.rfind("hs_", 0) == 0) { // hull: HW HS as SW tessellation control
+        hw = GCN_HW_HS;
+        sw = GCN_SW_TESS_CONTROL;
+    } else if (name.rfind("ls_", 0) == 0) { // local: HW LS as SW vertex (feeds the hull)
+        hw = GCN_HW_LS;
+        sw = GCN_SW_VERTEX;
+    } else if (name.rfind("ds_", 0) == 0) { // domain: HW VS as SW tessellation evaluation
+        hw = GCN_HW_VS;
+        sw = GCN_SW_TESS_EVAL;
+    } else if (name.rfind("es_", 0) == 0) { // export: HW ES as SW vertex (feeds the GS)
+        hw = GCN_HW_ES;
+        sw = GCN_SW_VERTEX;
+    } else if (name.rfind("gs_", 0) == 0) {
+        hw = GCN_HW_GS;
+        sw = GCN_SW_GEOMETRY;
     } else {
         std::printf("[SKIP] %s: unknown stage prefix\n", name.c_str());
         return;
@@ -1051,6 +1075,9 @@ void RunDump(const std::string& bin, const Options& opt, Result& res) {
     gcn_profile_default_metal(&prof);
     gcn_runtime_info rt;
     gcn_runtime_info_from_regs(regs.data(), regs.size(), hw, sw, &prof, &rt);
+    if (hw == GCN_HW_LS && g_ls_stride) {
+        rt.ls.ls_stride = g_ls_stride; // the runtime reads it from the hull's TessConstants V#
+    }
     gcn_compile_desc d{};
     d.hw_stage = hw;
     d.sw_stage = sw;
@@ -1076,6 +1103,103 @@ void RunDump(const std::string& bin, const Options& opt, Result& res) {
     RunOne(name, d, mem, opt, res);
 }
 
+// One dump as RunDump reads it, compiled; nullptr on failure.
+gcn_shader* CompileDumpShader(const std::string& bin, gcn_hw_stage hw, gcn_sw_stage sw, uint32_t ls_stride, FakeMem& mem,
+                              uint32_t user_data[16]) {
+    std::string base = bin.substr(0, bin.size() - 4);
+    static std::vector<std::vector<uint8_t>> codes; // the shaders keep pointers into their code
+    codes.emplace_back();
+    std::vector<uint8_t>& code = codes.back();
+    if (!LoadFile(bin, code) || code.size() < 8) return nullptr;
+    std::vector<uint32_t> regs(0x10000, 0);
+    uint64_t code_addr = 0;
+    std::ifstream txt(base + ".txt");
+    std::string line;
+    while (std::getline(txt, line)) {
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            const auto p = line.find("at 0x");
+            if (p != std::string::npos) code_addr = std::strtoull(line.c_str() + p + 3, nullptr, 16);
+            continue;
+        }
+        std::istringstream ss(line);
+        std::string a, b, c;
+        ss >> a >> b >> c;
+        if (a == "mem") {
+            std::vector<uint8_t> data;
+            if (LoadFile(c, data) || LoadFile(base.substr(0, base.find_last_of('/') + 1) + c, data))
+                mem.Add(std::strtoull(b.c_str(), nullptr, 16), data.data(), data.size());
+            continue;
+        }
+        const uint32_t r = std::strtoul(a.c_str(), nullptr, 16);
+        if (r < regs.size()) regs[r] = std::strtoul(b.c_str(), nullptr, 16);
+    }
+    static gcn_profile prof;
+    gcn_profile_default_metal(&prof);
+    static std::vector<gcn_runtime_info> rts(16);
+    static size_t rti = 0;
+    gcn_runtime_info& rt = rts[rti++ % rts.size()];
+    gcn_runtime_info_from_regs(regs.data(), regs.size(), hw, sw, &prof, &rt);
+    if (hw == GCN_HW_LS && ls_stride) rt.ls.ls_stride = ls_stride;
+    gcn_compile_desc d{};
+    d.hw_stage = hw;
+    d.sw_stage = sw;
+    uint64_t reg_addr = 0;
+    gcn_stage_from_regs(regs.data(), regs.size(), hw, &reg_addr, d.user_data);
+    d.code_addr = code_addr ? code_addr : reg_addr;
+    mem.Add(d.code_addr, code.data(), code.size());
+    if (std::ifstream tail{base + ".tail.bin", std::ios::binary}) {
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(tail)), {});
+        if (!bytes.empty()) mem.Add(d.code_addr + code.size(), bytes.data(), bytes.size());
+    }
+    d.code = reinterpret_cast<const uint32_t*>(code.data());
+    d.code_size = uint32_t(code.size() & ~3u);
+    d.runtime = &rt;
+    d.profile = &prof;
+    d.read_guest = FakeMem::Read;
+    d.read_ctx = &mem;
+    d.flags = GCN_COMPILE_EMIT_MSL;
+    std::memcpy(user_data, d.user_data, 16 * 4);
+    char err[1024] = {};
+    gcn_shader* sh = nullptr;
+    if (gcn_compile(&d, &sh, err, sizeof(err)) != GCN_OK) {
+        std::printf("[FAIL compile] %s: %s\n", bin.c_str(), err);
+        return nullptr;
+    }
+    return sh;
+}
+
+int TessSet(const std::string& ls_bin, const std::string& hs_bin, const std::string& ds_bin, const std::string& out) {
+    FakeMem mem;
+    uint32_t hs_ud[16], ls_ud[16], ds_ud[16];
+    gcn_shader* hs = CompileDumpShader(hs_bin, GCN_HW_HS, GCN_SW_TESS_CONTROL, 0, mem, hs_ud);
+    if (!hs) return 1;
+    gcn_shader_info hi;
+    gcn_shader_get_info(hs, &hi);
+    gcn_guest_memory gm;
+    gm.read = FakeMem::Read;
+    gm.ctx = &mem;
+    const uint32_t stride = gcn_read_tess_ls_stride(&hi, hs_ud, 16, gm);
+    gcn_shader* ls = CompileDumpShader(ls_bin, GCN_HW_LS, GCN_SW_VERTEX, stride, mem, ls_ud);
+    gcn_shader* ds = CompileDumpShader(ds_bin, GCN_HW_VS, GCN_SW_TESS_EVAL, 0, mem, ds_ud);
+    if (!ls || !ds) return 1;
+    gcn_msl_options mo;
+    gcn_msl_options_default(&mo);
+    gcn_tess_shader_set set{};
+    if (!gcn_compile_tess_shaders_msl(ls, hs, ds, &mo, &set)) {
+        std::printf("[FAIL tess set] %s: %s\n", ds_bin.c_str(), set.error ? set.error : "?");
+        return 1;
+    }
+    std::ofstream(out) << set.vs_pull_msl;
+    std::ofstream(out + ".info") << set.domain << " " << set.spacing << " " << (set.clockwise ? 1 : 0) << " "
+                                 << (set.point_mode ? 1 : 0) << "\n";
+    std::printf("[OK] tess set %s: ls_stride %u, domain %u spacing %u clockwise %d point_mode %d -> %s\n",
+                ds_bin.c_str(), stride, set.domain, set.spacing, set.clockwise ? 1 : 0, set.point_mode ? 1 : 0,
+                out.c_str());
+    gcn_free_tess_shaders_msl(&set);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1094,10 +1218,15 @@ int main(int argc, char** argv) {
             opt.zero_mem = true;
         } else if (a == "--msl-out" && i + 1 < argc) {
             opt.msl_out = argv[++i];
+        } else if (a == "--ls-stride" && i + 1 < argc) {
+            g_ls_stride = uint32_t(std::atoi(argv[++i]));
         } else if (a == "--max-buffer-slots" && i + 1 < argc) {
             g_max_buffer_slots = uint32_t(std::atoi(argv[++i]));
         } else if (a == "--dump-dir" && i + 1 < argc) {
             gcn_set_dump_dir(argv[++i]); // shadPS4 IR dumps into <dir>/dumps
+        } else if (a == "--tess-set" && i + 4 < argc) {
+            gcn_set_log_level(4);
+            return TessSet(argv[i + 1], argv[i + 2], argv[i + 3], argv[i + 4]);
         } else if (a == "--verbose-log") {
             gcn_set_log_level(2);
         } else if (a.size() > 4 && a.substr(a.size() - 4) == ".bin") {

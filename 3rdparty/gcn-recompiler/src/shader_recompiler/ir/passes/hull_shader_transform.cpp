@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <unordered_map>
+#include <vector>
 #include "common/assert.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/attribute.h"
@@ -367,8 +369,71 @@ static IR::F32 ReadTessControlPointAttribute(IR::U32 addr, const u32 stride, IR:
 
 } // namespace
 
+// The tess factor buffer stores of a hull shader: byte offset in the patch's record (instruction
+// offset + immediate voffset), dwords, and whether the address matched the expected pattern.
+struct TessFactorStore {
+    bool is_tf_store = false;
+    bool matched = false;
+    u32 byte_offset = 0;
+    u32 num_dwords = 0;
+};
+
+static TessFactorStore GetTessFactorStore(IR::Inst& inst) {
+    TessFactorStore st{};
+    const auto opcode = inst.GetOpcode();
+    if (opcode != IR::Opcode::StoreBufferU32 && opcode != IR::Opcode::StoreBufferU32x2 &&
+        opcode != IR::Opcode::StoreBufferU32x3 && opcode != IR::Opcode::StoreBufferU32x4) {
+        return st;
+    }
+    IR::Value soffset = IR::GetBufferSOffsetArg(&inst);
+    if (!M_GETATTRIBUTEU32(MatchAttribute(IR::Attribute::TessFactorsBufferBase), MatchIgnore())
+             .Match(soffset)) {
+        return st;
+    }
+    st.is_tf_store = true;
+    IR::Value voffset;
+    st.matched = M_COMPOSITECONSTRUCTU32X3(MatchU32(0), MatchImm(voffset), MatchIgnore())
+                     .Match(inst.Arg(IR::StoreBufferArgs::Address));
+    if (st.matched) {
+        st.byte_offset = inst.Flags<IR::BufferInstInfo>().inst_offset.Value() + voffset.U32();
+    }
+    st.num_dwords = u32(opcode) - u32(IR::Opcode::StoreBufferU32) + 1;
+    return st;
+}
+
+// The "dynamic HS control word" (GCN up to GFX8, radeonsi si_write_tess_factors): the hull
+// shader stores 0x80000000 as the first dword of the tess factor buffer, and the factors of
+// every patch then start 4 bytes later. Such a program writes a lone dword at byte 0 whose value
+// is that constant, and its factor stores start at byte 4. Returns the control word stores (to
+// be dropped: the factors reach the tessellator through patch outputs, not this buffer).
+static std::vector<IR::Inst*> FindTessControlWordStores(IR::Program& program) {
+    std::vector<IR::Inst*> control;
+    bool factors_at_4 = false;
+    for (IR::Block* block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            const TessFactorStore st = GetTessFactorStore(inst);
+            if (!st.is_tf_store || !st.matched) {
+                continue;
+            }
+            const IR::Value data = inst.Arg(IR::StoreBufferArgs::Data);
+            if (st.num_dwords == 1 && st.byte_offset == 0 && data.IsImmediate() &&
+                data.Type() == IR::Type::U32 && data.U32() == 0x80000000u) {
+                control.push_back(&inst);
+            } else if (st.byte_offset == 4) {
+                factors_at_4 = true;
+            }
+        }
+    }
+    if (!factors_at_4) {
+        control.clear(); // 0x80000000 at byte 0 is then a factor (an odd one), not the control word
+    }
+    return control;
+}
+
 void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info) {
     const Info& info = program.info;
+    const std::vector<IR::Inst*> control_words = FindTessControlWordStores(program);
+    const u32 tf_record_base = control_words.empty() ? 0 : 4;
 
     for (IR::Block* block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
@@ -394,7 +459,14 @@ void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info) 
                         .Match(inst.Arg(IR::StoreBufferArgs::Address));
                 ASSERT_MSG(success, "unhandled pattern in tess factor store");
 
-                const u32 gcn_factor_idx = (info.inst_offset.Value() + voffset.U32()) >> 2;
+                if (std::find(control_words.begin(), control_words.end(), &inst) !=
+                    control_words.end()) {
+                    inst.Invalidate(); // the dynamic HS control word, not a factor
+                    break;
+                }
+                const u32 byte_offset = info.inst_offset.Value() + voffset.U32();
+                ASSERT_MSG(byte_offset >= tf_record_base, "tess factor store before the factors");
+                const u32 gcn_factor_idx = (byte_offset - tf_record_base) >> 2;
                 const IR::Value data = inst.Arg(IR::StoreBufferArgs::Data);
 
                 const u32 num_dwords = u32(opcode) - u32(IR::Opcode::StoreBufferU32) + 1;
@@ -607,10 +679,91 @@ void DomainShaderTransform(const IR::Program& program, const RuntimeInfo& runtim
     }
 }
 
+// PS4Recomp: off-chip tessellation. The hull stores its output control points and patch constants
+// with buffer stores to the off-chip buffer (soffset = the off-chip base SGPR), and the domain shader
+// loads them the same way, at the offsets the LDS layout above would give them (inputs, outputs,
+// patch constants, all from the TessConstants V#). Those accesses become LDS accesses at the same
+// offset, which the passes below resolve to attributes like on-chip LDS ones.
+static bool IsOffChipBase(const IR::Value& soffset) {
+    return M_GETATTRIBUTEU32(MatchAttribute(IR::Attribute::OffChipLdsBase), MatchIgnore())
+        .Match(soffset);
+}
+
+void LowerOffChipTessAccesses(IR::Program& program) {
+    for (IR::Block* block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            const auto opcode = inst.GetOpcode();
+            u32 num_dwords = 0;
+            bool is_store = false;
+            switch (opcode) {
+            case IR::Opcode::LoadBufferU32:
+            case IR::Opcode::LoadBufferU32x2:
+            case IR::Opcode::LoadBufferU32x3:
+            case IR::Opcode::LoadBufferU32x4:
+                num_dwords = u32(opcode) - u32(IR::Opcode::LoadBufferU32) + 1;
+                break;
+            case IR::Opcode::StoreBufferU32:
+            case IR::Opcode::StoreBufferU32x2:
+            case IR::Opcode::StoreBufferU32x3:
+            case IR::Opcode::StoreBufferU32x4:
+                num_dwords = u32(opcode) - u32(IR::Opcode::StoreBufferU32) + 1;
+                is_store = true;
+                break;
+            default:
+                continue;
+            }
+            const IR::Value address = inst.Arg(IR::LoadBufferArgs::Address);
+            if (!address.TryInst() ||
+                address.TryInst()->GetOpcode() != IR::Opcode::CompositeConstructU32x3 ||
+                !IsOffChipBase(IR::GetBufferSOffsetArg(&inst))) {
+                continue;
+            }
+            const auto buf = inst.Flags<IR::BufferInstInfo>();
+            if (buf.index_enable || buf.addr64) {
+                continue; // not the off-chip layout
+            }
+            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
+            IR::U32 base = ir.Imm32(u32(buf.inst_offset.Value()));
+            if (buf.voffset_enable) {
+                base = IR::U32{ir.IAdd(IR::GetBufferVOffsetArg(&inst), base)};
+            }
+            const auto dword_addr = [&](u32 i) -> IR::U32 {
+                if (i == 0) {
+                    return base;
+                }
+                return IR::U32{ir.IAdd(base, ir.Imm32(i * 4))};
+            };
+            if (is_store) {
+                const IR::Value data = inst.Arg(IR::StoreBufferArgs::Data);
+                for (u32 i = 0; i < num_dwords; ++i) {
+                    const IR::Value v = num_dwords == 1 ? data : ir.CompositeExtract(data, i);
+                    ir.WriteShared(32, v, dword_addr(i));
+                }
+                inst.Invalidate();
+            } else {
+                boost::container::static_vector<IR::Value, 4> parts;
+                for (u32 i = 0; i < num_dwords; ++i) {
+                    parts.push_back(ir.LoadShared(32, false, dword_addr(i)));
+                }
+                IR::Value result = parts[0];
+                if (num_dwords == 2) {
+                    result = ir.CompositeConstruct(parts[0], parts[1]);
+                } else if (num_dwords == 3) {
+                    result = ir.CompositeConstruct(parts[0], parts[1], parts[2]);
+                } else if (num_dwords == 4) {
+                    result = ir.CompositeConstruct(parts[0], parts[1], parts[2], parts[3]);
+                }
+                inst.ReplaceUsesWithAndRemove(result);
+            }
+        }
+    }
+}
+
 // Run before either hull or domain transform
 void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info) {
     TessellationDataConstantBuffer tess_constants;
     Shader::Info& info = program.info;
+    LowerOffChipTessAccesses(program);
     // Find the TessellationDataConstantBuffer V#
     for (IR::Block* block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {

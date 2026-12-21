@@ -88,9 +88,11 @@ Profile ToProfile(const gcn_profile& p) {
     r.supports_expanded_vertex_params = p.supports_expanded_vertex_params;
     r.supports_shader_stencil_export = p.supports_shader_stencil_export;
     r.emulate_absent_lanes = p.emulate_absent_lanes;
+    r.nan_coords_zero = p.nan_coords_zero;
     r.lower_lane_pointers = p.lower_lane_pointers;
     r.dynamic_buffer_strides = p.dynamic_buffer_strides;
     r.open_table_entries = static_cast<u8>(std::min<u32>(p.open_table_entries, MaxImageTableEntries));
+    r.memtime_ticks_per_read = p.memtime_ticks_per_read;
     r.needs_lds_barriers = p.needs_lds_barriers;
     r.needs_buffer_offsets = p.needs_buffer_offsets;
     r.needs_buffer_bounds_checks = p.needs_buffer_bounds_checks;
@@ -240,6 +242,7 @@ bool ToRuntimeInfo(const gcn_runtime_info& c, RuntimeInfo& r, std::vector<u32>* 
         r.sw.tes.tess_topology = static_cast<AmdGpu::TessellationTopology>(c.tes.tess_topology);
         r.sw.tes.tess_partitioning =
             static_cast<AmdGpu::TessellationPartitioning>(c.tes.tess_partitioning);
+        r.sw.tes.offchip_lds_enable = c.tcs.offchip_lds_enable;
         break;
     default:
         break;
@@ -594,6 +597,8 @@ GCN_API bool gcn_runtime_info_from_regs(const uint32_t* regs_raw, size_t num_reg
         out->tes.tess_type = u32(regs.tess_config.type);
         out->tes.tess_topology = u32(regs.tess_config.topology);
         out->tes.tess_partitioning = u32(regs.tess_config.partitioning);
+        // PS4Recomp: the off-chip flag of the domain shader (HW VS) rides in tcs (same layout)
+        out->tcs.offchip_lds_enable = regs.vs_program.settings.oc_lds_en;
         break;
     default:
         break;

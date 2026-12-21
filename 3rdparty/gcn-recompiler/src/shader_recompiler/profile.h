@@ -62,10 +62,14 @@ struct Profile {
     bool supports_shader_stencil_export{};
     // PS4Recomp: AbsentLanesPass (a compute wave has 64 lanes, also those past a small workgroup)
     bool emulate_absent_lanes{};
+    // PS4Recomp: a NaN float coordinate of a sampled image reads as 0 (ResourcePatchingPass)
+    bool nan_coords_zero{};
     // PS4Recomp: SimplifyReadConstLaneAddress (scalar loads at an address computed in VGPRs)
     bool lower_lane_pointers{};
     // PS4Recomp: entries of a T# table bound where nothing bounds its index (LowerDynamicImageTable; 0: none)
     u8 open_table_entries{};
+    // PS4Recomp: s_memtime advances this much per read within an invocation (0: reads the constant 1)
+    u32 memtime_ticks_per_read{};
     // PS4Recomp: indexed buffer accesses of compute shaders take the V# stride from the user data at
     // run time (resource_patching_pass.cpp RuntimeStride): one text for every stride
     bool dynamic_buffer_strides{};

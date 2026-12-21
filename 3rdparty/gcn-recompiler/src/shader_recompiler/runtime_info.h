@@ -133,6 +133,9 @@ struct SwTessEvalRuntimeInfo {
     AmdGpu::TessellationType tess_type;
     AmdGpu::TessellationTopology tess_topology;
     AmdGpu::TessellationPartitioning tess_partitioning;
+    // PS4Recomp: SPI_SHADER_PGM_RSRC2_VS.OC_LDS_EN: the domain shader reads the hull's outputs
+    // from the off-chip buffer (an SGPR after the user data holds its base)
+    bool offchip_lds_enable;
 
     bool operator==(const SwTessEvalRuntimeInfo&) const = default;
 };

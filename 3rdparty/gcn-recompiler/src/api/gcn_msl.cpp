@@ -828,52 +828,77 @@ uint32_t DomainFromTessType(AmdGpu::TessellationType type) {
 
 extern "C" {
 
-GCN_API bool gcn_compile_tess_shaders_msl(const GcnShader* ls, const GcnShader* hs,
-                                          const GcnShader* vs, const GcnMslOptions* opts,
-                                          GcnTessShaderSet* out) {
-    if (!out) {
-        return false;
-    }
-    std::memset(out, 0, sizeof(*out));
-    if (!ls || !hs || !vs || ls->spirv.empty() || hs->spirv.empty() || vs->spirv.empty()) {
-        out->error = DupStr("invalid tessellation shader arguments");
-        return false;
-    }
-    GcnMslOptions mo;
+// The set's translation in three steps (gcn_tess_msl_*): Prepare copies what it reads of the three
+// shaders, Run translates (any thread, the shaders not touched), Finish gives the shaders their
+// bindings and texts and fills the set (the shaders' owner thread). gcn_compile_tess_shaders_msl
+// is the three in a row.
+struct gcn_tess_msl_job {
+    GcnMslOptions mo{};
+    std::vector<u32> ls_spirv, hs_spirv, vs_spirv;
+    std::vector<uint32_t> ls_args, hs_args, vs_args;
+    uint32_t fallback_domain = 0, fallback_output_vertices = 3;
+    bool ran = false, ok = false;
+    std::string err;
+    std::string ls_msl0, ls_msl1, ls_msl2, hs_msl, vs_msl, vs_pull_msl;
+    GcnMsl::Bindings ls_bnd, hs_bnd, vs_bnd;
+    GcnTessShaderSet set{}; // the strides and the layout (no texts)
+};
+
+GCN_API GcnTessMslJob* gcn_tess_msl_prepare(const GcnShader* ls, const GcnShader* hs, const GcnShader* vs,
+                                            const GcnMslOptions* opts) {
+    auto* j = new gcn_tess_msl_job;
     if (opts) {
-        mo = *opts;
+        j->mo = *opts;
     } else {
-        gcn_msl_options_default(&mo);
+        gcn_msl_options_default(&j->mo);
     }
+    if (!ls || !hs || !vs || ls->spirv.empty() || hs->spirv.empty() || vs->spirv.empty()) {
+        j->err = "invalid tessellation shader arguments";
+        j->ran = true;
+        return j;
+    }
+    j->ls_spirv = ls->spirv;
+    j->hs_spirv = hs->spirv;
+    j->vs_spirv = vs->spirv;
+    j->ls_args = GuestBufferCandidates(ls);
+    j->hs_args = GuestBufferCandidates(hs);
+    j->vs_args = GuestBufferCandidates(vs);
+    j->fallback_domain = DomainFromTessType(vs->runtime.sw_stage == Shader::SwStage::TessellationEval
+                                                ? vs->runtime.sw.tes.tess_type
+                                                : hs->runtime.sw.tcs.tess_type);
+    j->fallback_output_vertices = hs->runtime.sw.tcs.num_threads ? hs->runtime.sw.tcs.num_threads : 3u;
+    return j;
+}
+
+GCN_API bool gcn_tess_msl_run(GcnTessMslJob* j) {
+    if (!j) {
+        return false;
+    }
+    if (j->ran) {
+        return j->ok;
+    }
+    j->ran = true;
     const GcnShim::HostFpEnvScope fp_env;
 
-    const GcnMsl::SpirvScan scan_hs = GcnMsl::ScanSpirv(hs->spirv);
-    const GcnMsl::SpirvScan scan_vs = GcnMsl::ScanSpirv(vs->spirv);
+    const GcnMsl::SpirvScan scan_hs = GcnMsl::ScanSpirv(j->hs_spirv);
+    const GcnMsl::SpirvScan scan_vs = GcnMsl::ScanSpirv(j->vs_spirv);
     if (!scan_hs.valid || !scan_vs.valid) {
-        out->error = DupStr("invalid tessellation SPIR-V module");
+        j->err = "invalid tessellation SPIR-V module";
         return false;
     }
 
     uint32_t domain = scan_vs.domain ? scan_vs.domain : scan_hs.domain;
     if (domain == GCN_TESS_DOMAIN_NONE) {
-        domain = DomainFromTessType(vs->runtime.sw_stage == Shader::SwStage::TessellationEval
-                                        ? vs->runtime.sw.tes.tess_type
-                                        : hs->runtime.sw.tcs.tess_type);
+        domain = j->fallback_domain;
     }
     uint32_t output_vertices =
         scan_hs.output_vertices ? scan_hs.output_vertices : scan_vs.output_vertices;
     if (output_vertices == 0) {
-        output_vertices = hs->runtime.sw.tcs.num_threads ? hs->runtime.sw.tcs.num_threads : 3u;
+        output_vertices = j->fallback_output_vertices;
     }
     const uint32_t patch_first = scan_hs.patch_end ? scan_hs.patch_first : scan_vs.patch_first;
     const uint32_t patch_end = std::max(scan_hs.patch_end, scan_vs.patch_end);
 
-    const std::vector<uint32_t> ls_args = GuestBufferCandidates(ls);
-    const std::vector<uint32_t> hs_args = GuestBufferCandidates(hs);
-    const std::vector<uint32_t> vs_args = GuestBufferCandidates(vs);
-
-    std::string ls_msl0, ls_msl1, ls_msl2, hs_msl, vs_msl, err;
-    GcnMsl::Bindings ls_bnd, hs_bnd, vs_bnd;
     GcnMsl::TessLayout ls_layout, hs_layout, vs_layout;
 
     const GcnMsl::StageVariant v_ls0{GcnMsl::StageRole::TessVertex, 0,           domain,
@@ -887,59 +912,157 @@ GCN_API bool gcn_compile_tess_shaders_msl(const GcnShader* ls, const GcnShader* 
     const GcnMsl::StageVariant v_vs{GcnMsl::StageRole::TessEval, 0,           domain,
                                     output_vertices,             patch_first, patch_end};
 
-    if (!GcnMsl::Convert(ls->spirv, mo, ls_msl0, err, &ls_bnd, &ls_args, &v_ls0, &ls_layout) ||
-        !GcnMsl::Convert(ls->spirv, mo, ls_msl1, err, nullptr, &ls_args, &v_ls1, nullptr) ||
-        !GcnMsl::Convert(ls->spirv, mo, ls_msl2, err, nullptr, &ls_args, &v_ls2, nullptr) ||
-        !GcnMsl::Convert(hs->spirv, mo, hs_msl, err, &hs_bnd, &hs_args, &v_hs, &hs_layout) ||
-        !GcnMsl::Convert(vs->spirv, mo, vs_msl, err, &vs_bnd, &vs_args, &v_vs, &vs_layout)) {
-        out->error = DupStr(err);
+    if (!GcnMsl::Convert(j->ls_spirv, j->mo, j->ls_msl0, j->err, &j->ls_bnd, &j->ls_args, &v_ls0, &ls_layout) ||
+        !GcnMsl::Convert(j->ls_spirv, j->mo, j->ls_msl1, j->err, nullptr, &j->ls_args, &v_ls1, nullptr) ||
+        !GcnMsl::Convert(j->ls_spirv, j->mo, j->ls_msl2, j->err, nullptr, &j->ls_args, &v_ls2, nullptr) ||
+        !GcnMsl::Convert(j->hs_spirv, j->mo, j->hs_msl, j->err, &j->hs_bnd, &j->hs_args, &v_hs, &hs_layout) ||
+        !GcnMsl::Convert(j->vs_spirv, j->mo, j->vs_msl, j->err, &j->vs_bnd, &j->vs_args, &v_vs, &vs_layout)) {
         return false;
     }
-    std::string vs_pull_msl;
-    if (!GcnMsl::MakeTessEvalPull(vs_msl, vs_pull_msl, err)) {
-        out->error = DupStr(err);
+    if (!GcnMsl::MakeTessEvalPull(j->vs_msl, j->vs_pull_msl, j->err)) {
         return false;
     }
 
+    GcnTessShaderSet& out = j->set;
+    out.ls_stride = std::max(ls_layout.output, hs_layout.input);
+    out.cp_stride = std::max(hs_layout.output, vs_layout.input);
+    out.patch_stride = std::max(hs_layout.patch_output, vs_layout.patch_input);
+    out.hs_input_stride = hs_layout.input;
+    out.vs_input_stride = vs_layout.input;
+    out.vs_patch_stride = vs_layout.patch_input;
+    out.output_vertices = output_vertices;
+    out.domain = domain;
+    out.spacing = scan_vs.spacing;
+    out.clockwise = scan_vs.clockwise;
+    out.point_mode = scan_vs.point_mode;
+    out.patch_first = patch_first;
+    out.patch_end = patch_end;
+    for (int i = 0; i < 3; ++i) {
+        out.hs_local_size[i] = scan_hs.local_size[i];
+    }
+    j->ok = true;
+    return true;
+}
+
+GCN_API bool gcn_tess_msl_finish(GcnTessMslJob* j, const GcnShader* ls, const GcnShader* hs, const GcnShader* vs,
+                                 GcnTessShaderSet* out) {
+    if (!out) {
+        return false;
+    }
+    std::memset(out, 0, sizeof(*out));
+    if (!j) {
+        out->error = DupStr("no tessellation translation job");
+        return false;
+    }
+    if (!j->ran) {
+        gcn_tess_msl_run(j);
+    }
+    if (!j->ok) {
+        out->error = DupStr(j->err.empty() ? std::string("tessellation translation failed") : j->err);
+        return false;
+    }
+    if (!ls || !hs || !vs) {
+        out->error = DupStr("invalid tessellation shader arguments");
+        return false;
+    }
+    *out = j->set;
     auto* m_ls = const_cast<GcnShader*>(ls);
     auto* m_hs = const_cast<GcnShader*>(hs);
     auto* m_vs = const_cast<GcnShader*>(vs);
-    m_ls->msl_bindings = ls_bnd;
-    m_hs->msl_bindings = hs_bnd;
-    m_vs->msl_bindings = vs_bnd;
+    m_ls->msl_bindings = j->ls_bnd;
+    m_hs->msl_bindings = j->hs_bnd;
+    m_vs->msl_bindings = j->vs_bnd;
     if (m_ls->msl.empty()) {
-        m_ls->msl = ls_msl0;
+        m_ls->msl = j->ls_msl0;
     }
     if (m_hs->msl.empty()) {
-        m_hs->msl = hs_msl;
+        m_hs->msl = j->hs_msl;
     }
     if (m_vs->msl.empty()) {
-        m_vs->msl = vs_msl;
+        m_vs->msl = j->vs_msl;
     }
-
-    out->ls_msl = DupStr(ls_msl0);
-    out->ls_u16_msl = DupStr(ls_msl1);
-    out->ls_u32_msl = DupStr(ls_msl2);
-    out->hs_msl = DupStr(hs_msl);
-    out->vs_msl = DupStr(vs_msl);
-    out->vs_pull_msl = DupStr(vs_pull_msl);
-    out->ls_stride = std::max(ls_layout.output, hs_layout.input);
-    out->cp_stride = std::max(hs_layout.output, vs_layout.input);
-    out->patch_stride = std::max(hs_layout.patch_output, vs_layout.patch_input);
-    out->hs_input_stride = hs_layout.input;
-    out->vs_input_stride = vs_layout.input;
-    out->vs_patch_stride = vs_layout.patch_input;
-    out->output_vertices = output_vertices;
-    out->domain = domain;
-    out->spacing = scan_vs.spacing;
-    out->clockwise = scan_vs.clockwise;
-    out->point_mode = scan_vs.point_mode;
-    out->patch_first = patch_first;
-    out->patch_end = patch_end;
-    for (int i = 0; i < 3; ++i) {
-        out->hs_local_size[i] = scan_hs.local_size[i];
-    }
+    out->ls_msl = DupStr(j->ls_msl0);
+    out->ls_u16_msl = DupStr(j->ls_msl1);
+    out->ls_u32_msl = DupStr(j->ls_msl2);
+    out->hs_msl = DupStr(j->hs_msl);
+    out->vs_msl = DupStr(j->vs_msl);
+    out->vs_pull_msl = DupStr(j->vs_pull_msl);
     return true;
+}
+
+GCN_API void gcn_tess_msl_free(GcnTessMslJob* j) { delete j; }
+
+extern "C++" {
+namespace {
+bool SameMslOptions(const GcnMslOptions& a, const GcnMslOptions& b) {
+    return a.msl_version_major == b.msl_version_major && a.msl_version_minor == b.msl_version_minor &&
+           a.argument_buffers == b.argument_buffers &&
+           a.pad_fragment_output_components == b.pad_fragment_output_components &&
+           a.enable_point_size_builtin == b.enable_point_size_builtin &&
+           a.invariant_float_math == b.invariant_float_math && a.max_buffer_slots == b.max_buffer_slots;
+}
+template <typename T>
+uint64_t FnvMix(uint64_t h, const std::vector<T>& v) {
+    const auto* p = reinterpret_cast<const uint8_t*>(v.data());
+    const size_t n = v.size() * sizeof(T);
+    for (size_t i = 0; i < n; ++i) {
+        h = (h ^ p[i]) * 1099511628211ull;
+    }
+    return (h ^ n) * 1099511628211ull;
+}
+} // namespace
+} // extern "C++"
+
+GCN_API uint64_t gcn_tess_msl_key(const GcnTessMslJob* j) {
+    if (!j) {
+        return 0;
+    }
+    uint64_t h = 1469598103934665603ull;
+    h = FnvMix(h, j->ls_spirv);
+    h = FnvMix(h, j->hs_spirv);
+    h = FnvMix(h, j->vs_spirv);
+    h = FnvMix(h, j->ls_args);
+    h = FnvMix(h, j->hs_args);
+    h = FnvMix(h, j->vs_args);
+    const std::vector<uint32_t> tail{j->fallback_domain, j->fallback_output_vertices, j->mo.msl_version_major,
+                                     j->mo.msl_version_minor, j->mo.max_buffer_slots,
+                                     (uint32_t)j->mo.argument_buffers | (uint32_t)j->mo.pad_fragment_output_components << 1 |
+                                         (uint32_t)j->mo.enable_point_size_builtin << 2 |
+                                         (uint32_t)j->mo.invariant_float_math << 3};
+    return FnvMix(h, tail);
+}
+
+GCN_API bool gcn_tess_msl_same_inputs(const GcnTessMslJob* a, const GcnTessMslJob* b) {
+    if (!a || !b) {
+        return false;
+    }
+    return a->ls_spirv == b->ls_spirv && a->hs_spirv == b->hs_spirv && a->vs_spirv == b->vs_spirv &&
+           a->ls_args == b->ls_args && a->hs_args == b->hs_args && a->vs_args == b->vs_args &&
+           a->fallback_domain == b->fallback_domain && a->fallback_output_vertices == b->fallback_output_vertices &&
+           SameMslOptions(a->mo, b->mo);
+}
+
+GCN_API bool gcn_tess_msl_ready(const GcnTessMslJob* j) { return j && j->ran && j->ok; }
+
+GCN_API size_t gcn_tess_msl_bytes(const GcnTessMslJob* j) {
+    if (!j) {
+        return 0;
+    }
+    return sizeof(*j) + (j->ls_spirv.size() + j->hs_spirv.size() + j->vs_spirv.size()) * 4 + j->ls_msl0.size() +
+           j->ls_msl1.size() + j->ls_msl2.size() + j->hs_msl.size() + j->vs_msl.size() + j->vs_pull_msl.size();
+}
+
+GCN_API bool gcn_compile_tess_shaders_msl(const GcnShader* ls, const GcnShader* hs,
+                                          const GcnShader* vs, const GcnMslOptions* opts,
+                                          GcnTessShaderSet* out) {
+    if (!out) {
+        return false;
+    }
+    GcnTessMslJob* j = gcn_tess_msl_prepare(ls, hs, vs, opts);
+    gcn_tess_msl_run(j);
+    const bool ok = gcn_tess_msl_finish(j, ls, hs, vs, out);
+    gcn_tess_msl_free(j);
+    return ok;
 }
 
 GCN_API void gcn_free_tess_shaders_msl(GcnTessShaderSet* set) {
