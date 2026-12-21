@@ -2,8 +2,8 @@
 
 ## Bring-up notes: a PS4 title on Apple silicon
 
-This fork was used to bring up one PS4 title (`CUSA08034`, US 1.00) natively on Apple silicon
-with the Metal GNM driver. These pages share what we learned, for others who port PS4 titles to the Mac. Apart from
+This fork was used to bring up two PS4 titles (`CUSA08034`, US 1.00, and `CUSA02299`, 1.00 + update 1.18) natively on
+Apple silicon with the Metal GNM driver. These pages share what we learned, for others who port PS4 titles to the Mac. Apart from
 the setup page, they are written as general lessons, not as notes about one game.
 
 | Page | For whom | What it covers |
@@ -11,6 +11,7 @@ the setup page, they are written as general lessons, not as notes about one game
 | [Running a PS4 title on Apple silicon](running-on-apple-silicon.md) | players and testers | build, the ~15 minute first start, disk, memory, troubleshooting |
 | [Shader pipeline on Metal](metal-shader-pipeline.md) | renderer developers | reading shader programs from the game files, translating without a draw, preparing before play, adaptive compile threads, which compiles remain and why |
 | [GNM on Metal: lessons](gnm-on-metal-lessons.md) | renderer developers | pacing, compute ordering, CPU-read data, resource tables, translator faults found through the picture, triangle expansion, texture streaming, audio, quit |
+| [Lessons from a second title](open-world-title-lessons.md) | renderer developers | base + update builds, tessellation (LS/HS/DS) on Metal, compressed reflection arrays, async-read snapshots, GPU timer labels, loops that wait for GPU time, barriers and clears, shader caches across sessions |
 | [Performance results and negative results](performance-and-negative-results.md) | anyone optimising | where a frame goes, steps that paid off, what limits it now, ideas that did not work |
 | [Process: testing, gates and reviews](process-and-testing.md) | contributors | measuring, proving correctness, tests with negative controls, gates, review loops |
 

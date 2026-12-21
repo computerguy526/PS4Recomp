@@ -42,6 +42,7 @@ A macOS Apple Silicon ahead-of-time (AOT) static recompiler that translates Play
 | **inFamous Second Son** | `CUSA00004` | in-house 3D engine | **In-Game** | Menus, sound and the first level. Other levels untested |
 | **Killzone: Shadow Fall** | `CUSA00190` | Decima Engine | **In-Game** | Menus, sound and the first level. Other levels untested |
 | **Shadow of the Colossus** | `CUSA08034` | in-house | **In-Game** | US 1.00. Plays at the game's 30 fps mode on an M4 Pro, see [Fork additions](#fork-additions-cusa08034-bring-up). Other versions untested |
+| **Marvel's Spider-Man** | `CUSA02299` | Insomniac Engine | **Playable** | Base 1.00 + update 1.18. Locked 30 fps (the console's rate), MetalFX to 4K, tessellation on Metal. Light/dark band on the ground fixed (NaN fog coordinates). See [Second title](#second-title-cusa02299) |
 ---
 
 ## Quick Start
@@ -397,6 +398,37 @@ These are single runs, not averages.
 - Settings for other versions of the game will need other values: the pacing setting holds the address of one version's step counter.
 - Other titles are not changed by the profile, but `Metal 4 default` and the lane-mask translator fix apply to every title.
 - Tests that need a GPU (`tests/gnm_metal_test`, `tests/gnmdriver/gpu`) are run by hand, not by `go test`.
+
+### Second title: CUSA02299
+
+The fork also plays `CUSA02299` (base 1.00 with update 1.18). What it needed (tessellation on Metal, compressed
+reflection arrays, GPU timer labels, cache fixes) is described in
+[docs/open-world-title-lessons.md](docs/open-world-title-lessons.md); `profiles/CUSA02299.env` holds its settings.
+
+You need your own extracted base game folder and your own extracted update folder (see "Getting your game folder";
+the same rules apply). `scripts/build-game.sh` lays the update over the base (APFS clones, no extra disk) and
+translates the result:
+
+```bash
+./scripts/build.sh
+./scripts/build-game.sh path/to/CUSA02299-base path/to/CUSA02299-update sm
+./scripts/play.sh CUSA02299 sm/build
+```
+
+- Frame rate: the game is locked to 30 fps, as on the console (`PS4_FLIP_RATE_MIN=1`). Do not unlock it.
+- Picture: the game's 1920x1080 output is upscaled by MetalFX to 3840x2160 (`PS4_UPSCALE_DEFAULT=metalfx`,
+  `PS4_UPSCALE_FACTOR=2`); the settings window can turn it off.
+- Shaders: there is no first-start shader reader for this title yet. The first session compiles shaders while you
+  play (short hitches, each shader compiled once); every later start prepares what earlier sessions recorded before
+  the game draws.
+- Fixed: a camera-locked light/dark line on roads while moving. A fog pass samples its volume at a coordinate that is
+  NaN near the camera; the console reads the first slice there and Metal the last one. The profile turns on
+  `PS4_GNM_NAN_COORDS=1`, which reads a NaN sample coordinate as 0 as the console does.
+
+Measured on an M4 Pro MacBook Pro (24 GB, AC power), a 330 s scripted route through the city after
+the shaders were prepared: frame time p95 33.3 ms, p99 41.7 ms, 1.2 % of frames later than 33.3 ms, GPU time
+13.2 ms per frame of the 33.3 ms budget, peak memory 9.5 GB. MetalFX to 3840x2160 costs about 0.8 ms of GPU per
+frame and kept the 30 fps lock in an in-run on/off A/B (0.6 % late frames on, 0.8 % off).
 
 ## Contributing Guidelines
 
