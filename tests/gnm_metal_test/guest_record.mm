@@ -27,6 +27,7 @@
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_pipeline_state.h"
 #include "ps4_gnm_prepare.h"
+#include "ps4_gnm_tess_pipe.h"
 
 namespace {
 
@@ -219,6 +220,52 @@ void TestTessSets() {
     r.vs = ls;
     r.rest = std::string(17, 'x');
     Check(!pg::ParseTessSet(r, &a, &b, &c, &m), "a render pipeline is no set");
+    // a tessellation pipeline: the set, the pixel shader and the state, found again by one id
+    {
+        const pg::Id px{9, 10};
+        const char tail[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        const pg::Pipeline tp = pg::TessPipe(ls, hs, ds, 2, px, tail, sizeof(tail));
+        Check(tp.kind == pg::kTessPipe && tp.id && tp.rest.size() == pg::kTessPipeHead + 8, "a tessellation pipeline record");
+        pg::Id pls, phs, pds, ppx;
+        uint8_t pm = 9;
+        const char* ptail = nullptr;
+        size_t pn = 0;
+        Check(pg::ParseTessPipe(tp, &pls, &phs, &pds, &pm, &ppx, &ptail, &pn) && pls == ls && phs == hs && pds == ds && pm == 2 &&
+                  ppx == px && pn == 8 && !memcmp(ptail, tail, 8),
+              "tessellation pipeline: read back");
+        char tail2[8];
+        memcpy(tail2, tail, 8);
+        tail2[7] ^= 1;
+        Check(pg::TessPipe(ls, hs, ds, 2, px, tail2, 8).id != tp.id && pg::TessPipe(ls, hs, ds, 1, px, tail, 8).id != tp.id &&
+                  pg::TessPipe(ls, hs, ds, 2, pg::Id{9, 11}, tail, 8).id != tp.id &&
+                  pg::TessPipe(ls, hs, pg::Id{5, 7}, 2, px, tail, 8).id != tp.id,
+              "tessellation pipeline: state, index mode, pixel shader and domain shader each count");
+        Check(pg::TessPipe(ls, hs, ds, 2, pg::Id{}, tail, 8).id && pg::TessPipe(ls, hs, ds, 2, pg::Id{}, tail, 8).id != tp.id,
+              "tessellation pipeline: no pixel shader is a pipeline of its own");
+        Check(!pg::TessPipe(ls, hs, {}, 0, px, tail, 8).id && !pg::TessPipe(ls, hs, ds, 3, px, tail, 8).id,
+              "no tessellation pipeline without its domain shader or with a bad index mode");
+        Check(tp.id != t.id && !pg::ParseTessSet(tp, &pls, &phs, &pds, &pm) && !pg::ParseTessPipe(t, &pls, &phs, &pds, &pm, &ppx, &ptail, &pn),
+              "a set and a tessellation pipeline are told apart");
+        pg::Pipeline cut = tp;
+        cut.rest.resize(pg::kTessPipeHead + 2);
+        Check(!pg::ParseTessPipe(cut, &pls, &phs, &pds, &pm, &ppx, &ptail, &pn), "a record without its state is none");
+        std::unordered_map<pg::Id, pg::TextKey, pg::IdHash> tx{{ls, {7, 8, 9, 3}}, {hs, {7, 8, 9, 3}}};
+        Check(pg::PipelineState(tp, tx).empty(), "a tessellation pipeline is no render pipeline state");
+        const std::string fp = Path("tesspipe.rec");
+        {
+            pg::Recorder rec;
+            Check(rec.Open(fp, 5), "tess pipeline record opened");
+            rec.AddPipeline(tp);
+            rec.AddPipeline(tp);
+            rec.AddPipeline(t);
+        }
+        pg::Contents gc;
+        size_t found = 0;
+        Check(pg::Load(fp, &gc) && gc.pipelines.size() == 2, "both records are in the file once");
+        for (const pg::Pipeline& q : gc.pipelines)
+            found += pg::ParseTessPipe(q, &pls, &phs, &pds, &pm, &ppx, &ptail, &pn) && ppx == px && pn == 8;
+        Check(found == 1, "the tessellation pipeline survives the file");
+    }
     std::unordered_map<pg::Id, pg::TextKey, pg::IdHash> texts{{ls, {7, 8, 9, 3}}, {hs, {7, 8, 9, 3}}};
     Check(pg::PipelineState(t, texts).empty(), "a set is no pipeline state");
     // through a file and a merge
@@ -364,6 +411,75 @@ void TestTessSets() {
 }
 
 // ---- 2. The record ----
+
+// Tessellation pipelines made before play (ps4_gnm_tess_pipe.h): the state bytes and the table of what the warm-up made.
+void TestTessPipeTable() {
+    namespace tp = ps4gnm_tess_pipe;
+    namespace pg = ps4gnm_guest;
+    tp::State s;
+    s.color_fmt[0] = 80;
+    s.write_mask[0] = 15;
+    const uint32_t bl[7] = {1, 4, 5, 0, 1, 0, 0};
+    memcpy(s.blend[0], bl, sizeof(bl));
+    s.color_fmt[2] = 115;
+    s.write_mask[2] = 7;
+    s.depth_fmt = 252;
+    s.samples = 4;
+    s.alpha_to_coverage = 1;
+    const std::string bytes = tp::Encode(s);
+    // 8 formats + 2 targets x (mask + 7 blend words) + 4 words
+    Check(bytes.size() == (8 + 2 * 8 + 4) * 4, "the state is 28 words for two targets");
+    tp::State back;
+    Check(tp::Parse(bytes.data(), bytes.size(), &back) && back.color_fmt[0] == 80 && back.color_fmt[2] == 115 &&
+              back.write_mask[2] == 7 && back.blend[0][1] == 4 && back.blend[0][2] == 5 && back.depth_fmt == 252 &&
+              back.samples == 4 && back.alpha_to_coverage == 1 && back.discard == 0 && back.color_fmt[1] == 0,
+          "tessellation state: read back");
+    Check(tp::Encode(back) == bytes, "tessellation state: written again the same");
+    // a target without a format has no mask or blend in the bytes: their values do not matter
+    tp::State noisy = s;
+    noisy.write_mask[1] = 9;
+    noisy.blend[1][3] = 7;
+    Check(tp::Encode(noisy) == bytes, "tessellation state: an unused target's words are not part of it");
+    {
+        tp::State t = s;
+        t.blend[2][0] = 1;
+        tp::State u = s;
+        u.discard = 1;
+        tp::State v = s;
+        v.samples = 2;
+        Check(tp::Encode(t) != bytes && tp::Encode(u) != bytes && tp::Encode(v) != bytes, "tessellation state: blend, discard, samples count");
+    }
+    Check(!tp::Parse(bytes.data(), bytes.size() - 1, &back) && !tp::Parse(bytes.data(), 3, &back) &&
+              !tp::Parse((bytes + "x").data(), bytes.size() + 1, &back),
+          "tessellation state: short or long bytes are none");
+    tp::State bad = s;
+    bad.samples = 9;
+    const std::string badb = tp::Encode(bad);
+    Check(!tp::Parse(badb.data(), badb.size(), &back), "tessellation state: 9 samples are none");
+    // the table
+    tp::Table<int> t;
+    const pg::Id a{1, 2}, b{1, 3};
+    Check(t.Empty() && !t.Take(a, 0), "an empty table has nothing");
+    Check(t.Put(a, 7, 0x55) && !t.Put(a, 8, 0x55) && t.Put(b, 9, 0) && t.Size() == 2 && t.Has(a) && t.Has(b), "put once per record");
+    Check(t.Take(a, 0x56) == nullptr, "a draw with another pixel shader text takes nothing");
+    int* x = t.Take(a, 0x55);
+    Check(x && *x == 7, "the pipeline of the record");
+    Check(t.Take(a, 0x55) == nullptr, "handed out once");
+    int* y = t.Take(b, 0);
+    Check(y && *y == 9 && t.Take(pg::Id{9, 9}, 0) == nullptr, "no pixel shader is hash 0; an unknown record has none");
+    // the record a draw asks for is the one the warm-up read: same ids and state, one id
+    const pg::Id ls{1, 2}, hs{3, 4}, ds{5, 6}, px{7, 8};
+    const pg::Pipeline asked = pg::TessPipe(ls, hs, ds, 1, px, bytes.data(), bytes.size());
+    pg::Id l2, h2, d2, p2;
+    uint8_t m2 = 0;
+    const char* tail = nullptr;
+    size_t tn = 0;
+    tp::State warm;
+    Check(pg::ParseTessPipe(asked, &l2, &h2, &d2, &m2, &p2, &tail, &tn) && tp::Parse(tail, tn, &warm) && tp::Encode(warm) == bytes &&
+              pg::TessPipe(l2, h2, d2, m2, p2, tp::Encode(warm).data(), tn).id == asked.id,
+          "the warm-up's record is the draw's");
+}
+
 void TestRecord() {
     const std::string f = Path("a.rec");
     pg::Shader s = MakeShader(1);
@@ -1405,6 +1521,7 @@ int main(int argc, char** argv) {
             {"shader ids", TestShaderIds},
             {"pipeline ids", TestPipelineIds},
             {"tessellation sets", TestTessSets},
+            {"tessellation pipelines", TestTessPipeTable},
             {"record", TestRecord},
             {"variants and failures", TestVariantsAndFailures},
             {"compact", TestCompact},

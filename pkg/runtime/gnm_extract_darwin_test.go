@@ -83,6 +83,23 @@ func TestGnmExtract(t *testing.T) {
 		t.Fatalf("the record's kernel:\n%s", s)
 	}
 	run(nil, test, "check", recOut, "3")
+	// a shareable list of a record whose program is in the game files (guest_list.h): made and checked, then made again
+	// from the game files into the record a session would have written; no prediction without rules
+	lrec, list, lout := filepath.Join(tmp, "listed.rec"), filepath.Join(tmp, "T.guest.list"), filepath.Join(tmp, "lout")
+	run(nil, test, "listrec", lrec)
+	if s := run([]string{"EXTRACT_TEST_DECODER=1"}, tool, game, filepath.Join(tmp, "mk"), "--app", test, "--record", lrec, "--make-guest-list", list); !strings.Contains(s,
+		"list: 1 of 1 recorded shaders listed (0 without program, 0 programs not in the game files, 0 with code outside their file, 0 translate otherwise)") ||
+		!strings.Contains(s, "records not translated 0, made again not translated 0") {
+		t.Fatalf("the list:\n%s", s)
+	}
+	if s := run([]string{"EXTRACT_TEST_DECODER=1"}, tool, game, lout, "--app", test, "--guest-list", list); !strings.Contains(s,
+		"list: 1 of 1 shaders made from the game files (0 not found), 1 pipelines") {
+		t.Fatalf("the record of the list:\n%s", s)
+	}
+	run(nil, test, "same", lrec, filepath.Join(lout, "guest.rec"))
+	if _, err := os.Stat(filepath.Join(lout, "CUSA00000.pack")); err == nil {
+		t.Error("a prediction without rules beside a list")
+	}
 	// without the title's decoder: the file that needs none
 	plain := filepath.Join(tmp, "plain")
 	if s := run(nil, tool, game, plain, "--app", "/nonexistent"); !strings.Contains(s, "1 compressed ones not readable") {

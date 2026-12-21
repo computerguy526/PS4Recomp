@@ -150,6 +150,47 @@ inline bool ParseTessSet(const Pipeline& p, Id* ls, Id* hs, Id* ds, uint8_t* ind
     return *ds && *index_mode <= 2;
 }
 
+// A tessellation render pipeline the renderer made (pipeline kind kTessPipe): a tessellation set's pipelines (the LS and
+// HS compute pipelines, the render or mesh pipeline of the domain shader with the pixel shader) in the draw's state.
+// vs = the LS, ps = the HS, rest = the domain shader's id (16), the LS index mode (1), the pixel shader's id (16, zero:
+// none) and the state tail (formats, write masks, blends, depth format, samples, alpha to coverage, discard: as
+// GetTessPipelines names a pipeline). The warm-up makes it before play and keeps the object (ps4_gnm_draw.mm
+// PrebuildTessPipelines); play finds it by this record's id. The pipelines of a set whose shaders translate are built, so
+// a set that does not is left out by the set record's own failure mark.
+constexpr char kTessPipe = 'T';
+inline Pipeline TessPipe(const Id& ls, const Id& hs, const Id& ds, uint8_t index_mode, const Id& ps, const void* tail,
+                         size_t tail_n) {
+    Pipeline p;
+    if (!ls || !hs || !ds || index_mode > 2 || (!ps && (ps.a || ps.b))) return p;
+    p.kind = kTessPipe;
+    p.vs = ls;
+    p.ps = hs;
+    p.rest.assign((const char*)&ds.a, 8);
+    p.rest.append((const char*)&ds.b, 8);
+    p.rest.push_back((char)index_mode);
+    p.rest.append((const char*)&ps.a, 8);
+    p.rest.append((const char*)&ps.b, 8);
+    p.rest.append((const char*)tail, tail_n);
+    p.id = PipelineId(p.kind, p.vs, p.ps, p.rest.data(), p.rest.size());
+    return p;
+}
+constexpr size_t kTessPipeHead = 8 + 8 + 1 + 8 + 8;
+// False if p is no tessellation pipeline. tail: the state bytes after the ids (a view into p.rest).
+inline bool ParseTessPipe(const Pipeline& p, Id* ls, Id* hs, Id* ds, uint8_t* index_mode, Id* ps, const char** tail,
+                          size_t* tail_n) {
+    if (p.kind != kTessPipe || p.rest.size() < kTessPipeHead + 4 || !p.vs || !p.ps) return false;
+    *ls = p.vs;
+    *hs = p.ps;
+    memcpy(&ds->a, p.rest.data(), 8);
+    memcpy(&ds->b, p.rest.data() + 8, 8);
+    *index_mode = (uint8_t)p.rest[16];
+    memcpy(&ps->a, p.rest.data() + 17, 8);
+    memcpy(&ps->b, p.rest.data() + 25, 8);
+    *tail = p.rest.data() + kTessPipeHead;
+    *tail_n = p.rest.size() - kTessPipeHead;
+    return *ds && *index_mode <= 2;
+}
+
 // A tessellation set recorded before its stages kept their tessellation state (rt-a 75b4717a): the HS without
 // tcs.* (no control points, no threads) or a domain shader whose off-chip flag is not its HS's. Such a record
 // cannot be translated (the hull/domain transforms find no tess-constants V# or tess factor store they know:

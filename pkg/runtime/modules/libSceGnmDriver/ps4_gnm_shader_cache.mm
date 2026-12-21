@@ -575,6 +575,8 @@ bool AheadRead(void* ctx, uint64_t addr, void* dst, uint64_t size) {
     return true;
 }
 
+std::atomic<AheadHook> g_ahead_hook{nullptr};
+
 // Makes the shaders of the program at code_addr that are in the cache, if no draw asked for it yet.
 void AheadProgram(AheadMemory m, uint64_t code_addr) {
     uint32_t size = 0;
@@ -607,7 +609,10 @@ void AheadProgram(AheadMemory m, uint64_t code_addr) {
         const bool ok = (C.ram.Get(name, &data) || ReadFile(C.dir + "/" + name, data)) &&
                         ParseFile(data, &k, &blob, &blob_size, &content) && SameKey(k, key) &&
                         gcn_shader_deserialize(blob, blob_size, code_addr, &sh, nullptr, 0) == GCN_OK;
-        if (ok) C.ahead_made++;
+        if (ok) {
+            C.ahead_made++;
+            if (const AheadHook hook = g_ahead_hook.load(std::memory_order_acquire)) hook(sh, k.hw, k.sw);
+        }
         C.ready.Put(id, ok ? sh : nullptr, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     }
 }
@@ -668,6 +673,10 @@ void AheadScan(AheadMemory m, uint64_t words, uint32_t dwords) {
 }
 
 } // namespace
+
+void SetAheadHook(AheadHook hook) {
+    g_ahead_hook.store(hook, std::memory_order_release);
+}
 
 bool AheadEnabled() {
     return C.enabled && C.ahead;

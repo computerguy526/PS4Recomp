@@ -125,9 +125,17 @@ iterations) stops it: 1.7 to 3 ms of GPU every frame. Two tools, both off by def
 - A recorded shader that does not translate back to its own identity (another draw's user data under it) is
   replaced when play meets it again, instead of being translated live in every session.
 
-This title has no first-start shader reader yet: its shaders sit in its own asset containers, and the reader that
-works for the first title does not read them. The first session therefore compiles shaders while you play (short
-hitches, each compiled once); later sessions prepare everything that earlier sessions recorded before the game draws.
+The first start prepares from a shipped shader list. Its shaders sit in its own asset containers (a zlib table of
+contents and LZ4 spans), and predicting them from those files alone found only a quarter of what play uses: a program's
+resource types and pipeline state are not in its file. So the fork ships what play met instead, without game bytes
+(`guest_list.h` of the shader reader): every recorded shader and pipeline by its key, its resource descriptors, its fetch
+shader as typed loads (the vertex layout the graphics library writes at run time), and for the rest of the memory its
+translation read, where in the program's own file those bytes are. On the first start the shader reader finds
+every listed program in the player's files by the renderer's code hash (the list says which spans hold them: 652 of
+1.4 million, read in a second), writes the record a session would have written, and the game prepares it before the
+first frame. The list's maker translates every listed shader both from the record and from the game files and keeps
+only those that come out the same. A translation that read a fixed-size piece of the shader heap swept up neighbouring
+programs: those bytes are zeros in the list, and the check shows the translation never needed them.
 
 ## 11. A light/dark band on the ground: NaN sample coordinates
 

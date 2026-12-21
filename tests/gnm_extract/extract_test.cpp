@@ -12,9 +12,11 @@
 #include <set>
 #include <sys/stat.h>
 
+#include "dat1_files.h"
 #include "decoder.h"
 #include "game_files.h"
 #include "gcn_file.h"
+#include "guest_list.h"
 #include "ps4_gnm_guest_record.h"
 #include "ps4_gnm_profile_env.h"
 namespace ps4gnm_prepare { enum { kCompute = 3 }; } // ps4_gnm_prepare.h, which is Objective-C++
@@ -464,6 +466,468 @@ static int MakeRecord(const std::string& file) {
     return 0;
 }
 
+static void TestLz4() {
+    // 3 literals "abc", a match of 7 at distance 3 (a, b, c, a, b, c, a, b, c, a), then 20 literals (length 15 + 5)
+    Bytes in = {0x33 | 0x00, 'a', 'b', 'c', 3, 0};
+    in[0] = 3 << 4 | 3; // 3 literals, match length 3 + 4 = 7
+    Bytes tail = {0xf0, 5};
+    for (int i = 0; i < 20; ++i) tail.push_back((uint8_t)('A' + i));
+    in.insert(in.end(), tail.begin(), tail.end());
+    Bytes out(30);
+    Check(Lz4Block(in.data(), in.size(), out.data(), 30) && !memcmp(out.data(), "abcabcabca", 10) && out[10] == 'A' && out[29] == 'T', "an LZ4 block");
+    Check(!Lz4Block(in.data(), in.size(), out.data(), 29), "a block longer than said");
+    Check(!Lz4Block(in.data(), in.size() - 1, out.data(), 30), "a cut-off block");
+    Bytes bad = {0x10, 'a', 9, 0, 0xf0}; // match before the start
+    Check(!Lz4Block(bad.data(), bad.size(), out.data(), 30), "a match from before the start");
+}
+
+static void Put32(Bytes& b, size_t at, uint32_t v) { memcpy(&b[at], &v, 4); }
+static void TestDat1(const std::string& dir) {
+    // asset_archive/toc: 8 bytes, then a zlib stream of a DAT1 container: 5 sections; archive table (24-byte rows), 2000 asset
+    // ids, 2000 records {spans, size, first}, 2000 spans {archive, offset}.
+    const uint32_t kAssets = 2000;
+    Bytes toc(16 + 12 * 4, 0);
+    memcpy(toc.data(), "1TAD", 4);
+    Bytes names(24 * 2, 0);
+    memcpy(&names[8], "g00s000", 7);
+    memcpy(&names[32], "g00s001", 7);
+    Bytes ids(8 * kAssets, 7), recs(12 * kAssets, 0), spans(8 * kAssets, 0);
+    // asset 0 sits in archive 1 at offset 0: a header, then the DAT1 container as an LZ4 block of literals only
+    Bytes container(40, 0);
+    memcpy(container.data(), "1TAD", 4);
+    Put32(container, 8, 40);
+    for (uint32_t i = 0; i < kAssets; ++i) {
+        Put32(recs, 12 * i, 1);
+        Put32(recs, 12 * i + 8, i);
+        Put32(spans, 8 * i, 1);
+    }
+    Bytes block = {0xf0, (uint8_t)(40 - 15)};
+    block.insert(block.end(), container.begin(), container.end());
+    Bytes archive(36, 0);
+    Put32(archive, 0, 0x1234);
+    Put32(archive, 4, 40);
+    archive.insert(archive.end(), block.begin(), block.end());
+    // a second span: the container and 8 bytes of data after it
+    Put32(spans, 8 * 1 + 4, (uint32_t)archive.size());
+    Bytes two(36, 0);
+    Put32(two, 0, 0x1235);
+    Put32(two, 4, 40);
+    Put32(two, 8, 8);
+    Bytes both = container;
+    both.insert(both.end(), {1, 2, 3, 4, 5, 6, 7, 8});
+    two.insert(two.end(), {0xf0, (uint8_t)(48 - 15)});
+    two.insert(two.end(), both.begin(), both.end());
+    archive.insert(archive.end(), two.begin(), two.end());
+    Put32(spans, 8 * 2 + 4, 9999); // past the end of its archive
+    const Bytes* secs[] = {&names, &ids, &recs, &spans};
+    Bytes body;
+    for (int i = 0; i < 4; ++i) {
+        Put32(toc, 16 + 12 * i, 0x100u + i);
+        Put32(toc, 20 + 12 * i, (uint32_t)(toc.size() + body.size()));
+        Put32(toc, 24 + 12 * i, (uint32_t)secs[i]->size());
+        body.insert(body.end(), secs[i]->begin(), secs[i]->end());
+    }
+    Put32(toc, 12, 4);
+    toc.insert(toc.end(), body.begin(), body.end());
+    Put32(toc, 8, (uint32_t)toc.size());
+    Bytes z(compressBound((uLong)toc.size()));
+    uLongf zn = (uLongf)z.size();
+    Check(compress(z.data(), &zn, toc.data(), (uLong)toc.size()) == Z_OK, "zlib");
+    z.resize(zn);
+    mkdir((dir + "/g").c_str(), 0755);
+    mkdir((dir + "/g/asset_archive").c_str(), 0755);
+    Bytes file = {0x77, 0x2f, 0x12, 0xaf, 0, 0, 0, 0};
+    file.insert(file.end(), z.begin(), z.end());
+    Save(dir + "/g/asset_archive/toc", file);
+    Save(dir + "/g/asset_archive/g00s000", Bytes(100, 0));
+    Save(dir + "/g/asset_archive/g00s001", archive);
+    Dat1Archives a;
+    Check(a.Open(dir + "/g") && a.AssetCount() == kAssets && a.Spans().size() == kAssets && a.Archives() == 2, "the table of contents");
+    Bytes out;
+    uint32_t kind = 0;
+    Check(a.Read(a.Spans()[0], &out, &kind) && out == container && kind == 0x1234, "a span: the container");
+    Check(a.Read(a.Spans()[1], &out, &kind) && out == both && kind == 0x1235, "a span with data after the container");
+    Check(!a.Read(a.Spans()[2], &out, &kind), "a span in a file that is cut off");
+    Check(!Dat1Archives().Open(dir + "/none"), "no archive");
+    Save(dir + "/g/asset_archive/toc", Bytes(100, 3));
+    Check(!Dat1Archives().Open(dir + "/g"), "a table that is no table");
+}
+
+
+// The fetch shader of two inputs a graphics library writes: 2 descriptor loads, a wait, 2 buffer_load_format (idxen), a
+// wait, s_setpc_b64 s[0:1].
+static const std::vector<uint32_t> kFetch = {0xC0840300u, 0xC0860304u, 0xBF8C007Fu, 0xE00C2000u, 0x80020400u,
+                                             0xE0042000u, 0x80030800u, 0xBF8C0000u, 0xBE802000u};
+
+// The translator's reading of a fetch shader (shader_recompiler/frontend/fetch_shader.cpp ParseFetchShaderAt), as an independent
+// check of what a layout means: what it takes from the words, field for field.
+struct Seen {
+    uint32_t dest, nelem, sgpr_base, dword_offset, inst_offset, step, dfmt, nfmt;
+    bool operator==(const Seen&) const = default;
+};
+static bool TranslatorReads(const std::vector<uint32_t>& code, int* voff, int* ioff, std::vector<Seen>* out) {
+    struct Load { uint32_t off = 0, base = 0; };
+    std::map<uint32_t, Load> loads;
+    *voff = *ioff = -1;
+    out->clear();
+    for (size_t i = 0; i < code.size();) {
+        const uint32_t w0 = code[i++];
+        if ((w0 >> 23) == 0x17d) return ((w0 >> 8) & 255) == 0x20 && i == code.size(); // s_setpc_b64 ends it
+        if ((w0 >> 27) == 0x18) loads[(w0 >> 15) & 127] = {w0 & 255, ((w0 >> 9) & 63) * 2}; // s_load_dwordx4
+        else if ((w0 >> 31) == 0) { // v_add_i32
+            if (((w0 >> 25) & 63) != 37) return false;
+            if (((w0 >> 17) & 255) == 0) *voff = (int)(w0 & 511);
+            else *ioff = (int)(w0 & 511);
+        } else if ((w0 >> 26) == 0x38 || (w0 >> 26) == 0x3a) {
+            const uint32_t w1 = code[i++];
+            const bool typed = (w0 >> 26) == 0x3a;
+            const Load l = loads[((w1 >> 16) & 31) * 4];
+            out->push_back({(w1 >> 8) & 255, ((w0 >> (typed ? 16 : 18)) & (typed ? 7 : 127)) + 1, l.base, l.off, w0 & 0xfff, w1 & 255,
+                            typed ? (w0 >> 19) & 15 : 0, typed ? (w0 >> 23) & 7 : 0});
+        } else if ((w0 >> 23) != 0x17f) return false; // s_waitcnt
+    }
+    return false;
+}
+
+static FetchAttr Attr(uint8_t dest, uint8_t n, uint8_t off, uint8_t group, uint8_t step = 0, uint16_t inst = 0, uint8_t dfmt = 0, uint8_t nfmt = 0) {
+    FetchAttr a;
+    a.dest_vgpr = dest, a.num_elements = n, a.sgpr_base = 2, a.dword_offset = off, a.group = group, a.instance_step = step, a.inst_offset = inst;
+    a.typed = dfmt != 0, a.dfmt = dfmt, a.nfmt = nfmt;
+    return a;
+}
+
+// Writes the layout, reads the words with the translator's rules and with ParseFetchLayout, and checks both say the layout.
+static void RoundTrip(const FetchLayout& l, const char* what) {
+    const std::vector<uint32_t> w = GenerateFetch(l);
+    std::vector<uint32_t> padded = w;
+    for (uint32_t x : {0u, 0x12345678u, 0xBF810000u}) padded.push_back(x); // what follows the fetch shader is not part of it
+    FetchLayout back;
+    size_t used = 0;
+    Check(!w.empty() && ParseFetchLayout(padded.data(), padded.size(), &back, &used) && used == w.size() && back == l, what);
+    int voff, ioff;
+    std::vector<Seen> seen, want;
+    Check(TranslatorReads(w, &voff, &ioff, &seen) && voff == l.vertex_offset_sgpr && ioff == l.instance_offset_sgpr, what);
+    for (const FetchAttr& a : l.attrs) want.push_back({a.dest_vgpr, a.num_elements, a.sgpr_base, a.dword_offset, a.inst_offset, a.instance_step, a.dfmt, a.nfmt});
+    Check(seen == want, what);
+}
+
+static void TestFetchLayout() {
+    // a fetch shader of two inputs a graphics library writes: 2 descriptor loads, a wait, 2 buffer_load_format (idxen), a
+    // wait, s_setpc_b64 s[0:1]: the layout read out of the words writes them again
+    std::vector<uint32_t> w = kFetch;
+    w.push_back(0x12345678u);
+    FetchLayout l;
+    size_t used = 0;
+    Check(ParseFetchLayout(w.data(), w.size(), &l, &used) && used == kFetch.size() && l.attrs.size() == 2, "a fetch shader read as a layout");
+    Check(l.first_sgpr == 8 && l.vertex_offset_sgpr == -1 && l.instance_offset_sgpr == -1 && l.attrs[0].num_elements == 4 &&
+              l.attrs[0].dest_vgpr == 4 && l.attrs[0].dword_offset == 0 && l.attrs[1].num_elements == 2 && l.attrs[1].dest_vgpr == 8 &&
+              l.attrs[1].dword_offset == 4 && l.attrs[1].sgpr_base == 2 && l.attrs[0].group == 0 && l.attrs[1].group == 0,
+          "the fields of the layout");
+    Check(GenerateFetch(l) == kFetch, "the layout writes the same words");
+    // the shapes both titles' fetch shaders have: vertex / instance offsets, one group, several groups, 1 to 5 attributes
+    for (int voff : {-1, 10, 12}) {
+        for (int ioff : {-1, 11, 13}) {
+            for (int first : {8, 12, 16}) {
+                for (const std::vector<std::vector<int>>& groups : {std::vector<std::vector<int>>{{4}}, {{4, 4, 2, 4}}, {{3, 3}, {4}}, {{4, 2}, {1}},
+                                                                    {{2, 3, 1, 4, 4}}, {{1}, {1}, {1}}, {{4, 4}, {3, 1}}}) {
+                    FetchLayout x;
+                    x.vertex_offset_sgpr = (int8_t)voff, x.instance_offset_sgpr = (int8_t)ioff, x.first_sgpr = (uint8_t)first;
+                    uint8_t dest = 4, off = 0, g = 0;
+                    for (const auto& grp : groups) {
+                        for (int n : grp) x.attrs.push_back(Attr(dest, (uint8_t)n, off, g)), dest += (uint8_t)n + (n & 1), off = (uint8_t)(off + 4 * (n % 3 + 1));
+                        ++g;
+                    }
+                    RoundTrip(x, "a layout of the shapes in use");
+                }
+            }
+        }
+    }
+    // every component count, step, typed format, instruction offset and table entry
+    for (int n = 1; n <= 4; ++n)
+        for (int step = 0; step <= 3; ++step)
+            for (int typed = 0; typed < 2; ++typed)
+                for (int inst : {0, 4, 12, 2048, 4095}) {
+                    FetchLayout x;
+                    x.first_sgpr = 12;
+                    for (int off : {0, 4, 60, 252}) x.attrs.push_back(Attr(4, (uint8_t)n, (uint8_t)off, 0, (uint8_t)step, (uint16_t)inst, typed ? (uint8_t)(1 + n * 3) : 0, typed ? (uint8_t)(n + 1) : 0));
+                    RoundTrip(x, "every count, step, format and offset");
+                }
+    for (int d = 1; d <= 15; ++d)
+        for (int nf = 0; nf <= 7; ++nf) {
+            FetchLayout x;
+            x.first_sgpr = 8;
+            x.attrs = {Attr(4, 4, 0, 0, 0, 0, (uint8_t)d, (uint8_t)nf), Attr(8, 3, 4, 0)};
+            RoundTrip(x, "every data and number format");
+        }
+    // two attributes of one table entry (an interleaved vertex buffer) in different groups
+    FetchLayout same;
+    same.first_sgpr = 8;
+    same.attrs = {Attr(4, 3, 0, 0, 0, 0), Attr(8, 2, 0, 1, 0, 12)};
+    RoundTrip(same, "one table entry twice");
+    // what is no fetch shader or no layout of this writer
+    std::vector<uint32_t> end = kFetch;
+    end.back() = 0xBF810000u; // s_endpgm: a program
+    Check(!ParseFetchLayout(end.data(), end.size(), &l, &used), "a program is no fetch shader");
+    std::vector<uint32_t> reserved = kFetch;
+    reserved[3] |= 1u << 17; // a reserved bit of MUBUF
+    Check(!ParseFetchLayout(reserved.data(), reserved.size(), &l, &used), "a reserved bit set");
+    std::vector<uint32_t> offen = kFetch;
+    offen[3] |= 1u << 12; // offen: not an index load
+    Check(!ParseFetchLayout(offen.data(), offen.size(), &l, &used), "an offset load");
+    std::vector<uint32_t> soffset = kFetch;
+    soffset[4] ^= 1u << 24; // a different soffset
+    Check(!ParseFetchLayout(soffset.data(), soffset.size(), &l, &used), "a scalar offset");
+    std::vector<uint32_t> wait = kFetch;
+    wait[2] = 0xBF8C0F7Fu; // another wait
+    Check(!ParseFetchLayout(wait.data(), wait.size(), &l, &used), "another wait");
+    const std::vector<uint32_t> no_load = {0xBF8C0000u, 0xBE802000u};
+    Check(!ParseFetchLayout(no_load.data(), no_load.size(), &l, &used), "a return without loads");
+    const std::vector<uint32_t> cut = {0xC0840300u, 0xBF8C007Fu};
+    Check(!ParseFetchLayout(cut.data(), cut.size(), &l, &used), "no return");
+    std::vector<uint32_t> more_loads = kFetch;
+    more_loads.insert(more_loads.begin() + 2, 0xC0880308u); // a third descriptor load with no buffer load
+    Check(!ParseFetchLayout(more_loads.data(), more_loads.size(), &l, &used), "a descriptor load nobody uses");
+    std::vector<uint32_t> unknown = kFetch;
+    unknown[3] = (unknown[3] & ~(127u << 18)) | (5u << 18); // buffer_load_dword is not a format load
+    Check(!ParseFetchLayout(unknown.data(), unknown.size(), &l, &used), "a buffer load that is no format load");
+    const std::vector<uint32_t> zeros(40, 0);
+    Check(!ParseFetchLayout(zeros.data(), zeros.size(), &l, &used), "zeros");
+    Check(GenerateFetch(FetchLayout{}).empty(), "no attributes: nothing written");
+    // a list file carries layouts and nothing of instructions: no word of the shader is in the written list
+    GuestList gl;
+    Recipe rc;
+    SpanRecipe sr;
+    sr.addr = 0x1000, sr.len = (uint32_t)kFetch.size() * 4;
+    Piece p;
+    p.kind = 'L', p.len = sr.len, p.fetch = [&] { FetchLayout k; size_t u; ParseFetchLayout(kFetch.data(), kFetch.size(), &k, &u); return k; }();
+    sr.pieces.push_back(p);
+    rc.spans.push_back(sr);
+    gl.recipes[ps4gnm_guest::Id{1, 2}] = rc;
+    const Bytes file = WriteList(gl);
+    Bytes raw(1 << 16);
+    uLongf rn = raw.size();
+    Check(file.size() > 16 && uncompress(raw.data(), &rn, file.data() + 16, file.size() - 16) == Z_OK, "the list unpacks");
+    for (size_t i = 0; i + 4 <= rn; ++i)
+        for (uint32_t word : {0xBF8C007Fu, 0xBE802000u, 0xBF8C0000u, kFetch[0], kFetch[3]}) Check(memcmp(&raw[i], &word, 4) != 0, "no fetch instruction in the list");
+    uint32_t version;
+    memcpy(&version, file.data() + 4, 4);
+    Check(version == kListVersion && version == 2, "list format version 2");
+    GuestList back;
+    std::string why;
+    Check(ReadList(file.data(), file.size(), &back, &why) && back.recipes.size() == 1 && back.recipes.begin()->second.spans[0].pieces[0].fetch.attrs.size() == 2,
+          "the layout read back");
+    // an older list (version 1: typed instructions) is refused with its reason
+    Bytes old = file;
+    const uint32_t one = 1;
+    memcpy(old.data() + 4, &one, 4);
+    why.clear();
+    Check(!ReadList(old.data(), old.size(), &back, &why) && why.find("version 1") != std::string::npos, "an older list format is refused");
+    // a layout that does not write the shader the piece says
+    sr.len += 4, p.len += 4;
+    GuestList liar;
+    sr.pieces = {p};
+    rc.spans = {sr};
+    liar.recipes[ps4gnm_guest::Id{1, 2}] = rc;
+    const Bytes lied = WriteList(liar);
+    Check(!ReadList(lied.data(), lied.size(), &back, &why), "a layout of another length than its piece");
+}
+
+static ps4gnm_guest::Span SpanOf(uint64_t addr, const Bytes& b) { return {addr, b}; }
+
+static void TestGuestList() {
+    namespace pg = ps4gnm_guest;
+    const Bytes f = ShaderFile(4);
+    const std::vector<Program> p = FindPrograms(f.data(), f.size());
+    Check(p.size() == 1, "the program");
+    if (p.size() != 1) return;
+    const size_t at = p[0].code, footer = f.size() - 28;
+    const uint64_t code_addr = 0x100000;
+    // the footer (the file's bytes), a descriptor table, zeros and a fetch shader after it
+    Bytes desc = {0x00, 0x10, 0x00, 0x83, 0x10, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0xac, 0xf2, 0x05, 0x20};
+    Bytes fetch(kFetch.size() * 4);
+    memcpy(fetch.data(), kFetch.data(), fetch.size());
+    Bytes mixed(32, 0);
+    mixed.insert(mixed.end(), fetch.begin(), fetch.end());
+    const pg::Span footer_span = SpanOf(code_addr + (footer - at), Bytes(f.begin() + footer, f.end()));
+    const pg::Span spans[] = {footer_span, SpanOf(0x200000, desc), SpanOf(0x300000, mixed)};
+    std::string why;
+    SpanRecipe r;
+    Check(Classify(spans[0], code_addr, f.data(), f.size(), at, &r, &why) && r.pieces.size() == 1 && r.pieces[0].kind == 'F', "the footer: the file's bytes");
+    Check(Classify(spans[1], code_addr, f.data(), f.size(), at, &r, &why) && r.pieces.size() == 1 && r.pieces[0].kind == 'S' &&
+              r.pieces[0].bytes == desc, "a descriptor: state");
+    Check(Classify(spans[2], code_addr, f.data(), f.size(), at, &r, &why) && r.pieces.size() == 2 && r.pieces[0].kind == 'Z' &&
+              r.pieces[1].kind == 'L' && r.pieces[1].len == fetch.size(), "zeros and a fetch shader");
+    pg::Span again;
+    Check(Build(r, f.data(), f.size(), at, &again) && again.bytes == mixed && again.addr == 0x300000, "made again");
+    // program code that is not the program's file is never state: zeros in the list
+    Bytes heap = desc;
+    heap.resize(heap.size() + 16, 0);
+    heap.insert(heap.end(), f.begin(), f.end()); // a descriptor, a gap, then a neighbouring program in the shader heap
+    why.clear();
+    Check(Classify(SpanOf(0x400000, heap), code_addr, f.data(), f.size(), at, &r, &why) && !why.empty(), "another program's code");
+    bool code_kept = false;
+    for (const Piece& x : r.pieces) code_kept |= x.kind == 'S' && LooksLikeCode(x.bytes.data(), x.bytes.size());
+    Check(!code_kept && Build(r, f.data(), f.size(), at, &again) && again.bytes == Bytes(heap.size(), 0),
+          "a span with a neighbour's code is in the shader heap: all zeros");
+    // a fragment of a neighbour without marks, in a span with a fetch shader: zeros as well
+    Bytes frag = fetch;
+    frag.resize(frag.size() + 16, 0);
+    for (uint32_t v : {0x7E000280u, 0xC2400500u, 0x10020800u, 0xD2820001u}) Add32(frag, v);
+    Check(Classify(SpanOf(0x600000, frag), code_addr, f.data(), f.size(), at, &r, &why) && r.pieces.size() == 2 && r.pieces[0].kind == 'L' &&
+              r.pieces[1].kind == 'Z', "a fetch shader and a fragment of code after it");
+    // words before a fetch shader that read as loads as well (a neighbour's data swept up by the 1 KiB read): zeros, the layout stays
+    Bytes junk;
+    for (uint32_t v : {0x00000002u, 0u, 0u, 0u}) Add32(junk, v);
+    Bytes with_junk = junk;
+    with_junk.insert(with_junk.end(), fetch.begin(), fetch.end());
+    Check(Classify(SpanOf(0x700000, with_junk), code_addr, f.data(), f.size(), at, &r, &why) && r.pieces.size() == 2 && r.pieces[0].kind == 'Z' &&
+              r.pieces[0].len == junk.size() && r.pieces[1].kind == 'L' && r.pieces[1].off == junk.size() && r.pieces[1].len == fetch.size(),
+          "junk words before a fetch shader: zeros, then the layout");
+    Bytes zeroed = with_junk; // the junk is zeros, the fetch shader the same words
+    memset(zeroed.data(), 0, junk.size());
+    Check(Build(r, f.data(), f.size(), at, &again) && again.bytes == zeroed, "made again: zeros and the fetch shader's words");
+    // data that reads as loads and a return but holds no layout of this writer (floats): zeros, never state
+    Bytes loadlike;
+    for (uint32_t v : {0xC0840300u, 0x7E000280u, 0xBF8C007Fu, 0xBE802000u, 0x3f800000u, 0x3f000000u}) Add32(loadlike, v);
+    Check(Classify(SpanOf(0x800000, loadlike), code_addr, f.data(), f.size(), at, &r, &why) && r.pieces.size() == 1 && r.pieces[0].kind == 'Z',
+          "load-like data in the shader heap: zeros");
+    // a span of constants that no word reads as loads stays state
+    Bytes floats;
+    for (uint32_t v : {0x3f800000u, 0x3f000000u, 0x40490fdbu, 0xbf800000u}) Add32(floats, v);
+    Check(Classify(SpanOf(0x900000, floats), code_addr, f.data(), f.size(), at, &r, &why) && r.pieces.size() == 1 && r.pieces[0].kind == 'S' &&
+              r.pieces[0].bytes == floats, "constants: state");
+    Check(Classify(spans[1], code_addr, f.data(), f.size(), at, &r, &why) && r.pieces[0].kind == 'S', "a descriptor of its own stays");
+    Bytes endpgm = desc;
+    const uint32_t e = 0xBF810000u;
+    memcpy(&endpgm[4], &e, 4);
+    Check(Classify(SpanOf(0x500000, endpgm), code_addr, f.data(), f.size(), at, &r, &why) && r.pieces.size() == 1 && r.pieces[0].kind == 'Z',
+          "s_endpgm in memory: zeros");
+
+    // a list of one shader and its pipeline: written, read, and made again from the file
+    pg::Shader s;
+    s.code_hash[0] = p[0].hash;
+    s.code_hash[1] = ProgramWordHash(f.data() + at, p[0].bytes);
+    s.code_size = p[0].bytes;
+    s.code_addr = code_addr;
+    s.rt.hw_stage = GCN_HW_CS, s.rt.sw_stage = GCN_SW_COMPUTE;
+    s.id = pg::ShaderId(s.code_hash, s.code_size, s.rt, 0, 0);
+    GuestList l;
+    Recipe rc;
+    rc.code_len = s.code_size;
+    rc.code_addr = code_addr;
+    rc.ud[3] = 0x1234;
+    for (const pg::Span& sp : {spans[0], spans[1], spans[2]}) {
+        SpanRecipe x;
+        Classify(sp, code_addr, f.data(), f.size(), at, &x, &why);
+        rc.spans.push_back(x);
+    }
+    l.recipes[s.id] = rc;
+    l.contents.shader_at[s.id] = 0;
+    l.contents.shaders.push_back(s);
+    pg::Pipeline k;
+    k.kind = 'c', k.vs = s.id;
+    k.rest = "12345678";
+    k.id = pg::PipelineId(k.kind, k.vs, k.ps, k.rest.data(), k.rest.size());
+    l.contents.pipeline_at[k.id] = 0;
+    l.contents.pipelines.push_back(k);
+    l.hints = {"shaders/a_shipping.csdr"};
+    const Bytes file = WriteList(l);
+    Check(file.size() > 16 && !memcmp(file.data(), "PGL1", 4), "a list file");
+    for (size_t i = 0; i + 7 <= file.size(); ++i) Check(memcmp(&file[i], "OrbShdr", 7) != 0, "no program in the list");
+    GuestList in;
+    Check(ReadList(file.data(), file.size(), &in) && in.recipes.size() == 1 && in.contents.shaders.size() == 1 &&
+              in.contents.pipelines.size() == 1 && in.hints == l.hints, "the list read back");
+    Bytes broken = file;
+    broken[20] ^= 0xff;
+    GuestList bad;
+    Check(!ReadList(broken.data(), broken.size(), &bad), "a damaged list");
+    size_t made = 0, missing = 0;
+    const auto find = [&](uint64_t hash, Located* loc) {
+        if (hash != p[0].hash) return false;
+        *loc = {f.data(), f.size(), at};
+        return true;
+    };
+    pg::Contents c = Rehydrate(in, find, &made, &missing);
+    Check(made == 1 && missing == 0 && c.shaders.size() == 1 && c.pipelines.size() == 1, "made again from the game file");
+    if (c.shaders.size() == 1) {
+        const std::vector<uint8_t>* code = c.Code(c.shaders[0]);
+        Check(code && code->size() == p[0].bytes && !memcmp(code->data(), f.data() + at, code->size()), "its program");
+        Check(c.shaders[0].code_addr == code_addr && c.shaders[0].ud[3] == 0x1234, "its address and user data");
+        Check(c.shaders[0].reads.size() == 3 && c.shaders[0].reads[0].bytes == footer_span.bytes && c.shaders[0].reads[1].bytes == desc &&
+                  c.shaders[0].reads[2].bytes == mixed, "the memory it read");
+        // as a record file: the renderer's reader takes it
+        const Bytes rec = pg::Serialize(c);
+        pg::Contents r2;
+        pg::Parse(rec.data(), rec.size(), &r2);
+        Check(r2.shaders.size() == 1 && r2.code.size() == 1 && r2.shaders[0].reads.size() == 3 && r2.shaders[0].id == s.id, "a record");
+    }
+    c = Rehydrate(in, [](uint64_t, Located*) { return false; }, &made, &missing);
+    Check(made == 0 && missing == 1 && c.shaders.empty() && c.pipelines.size() == 1, "a program not in the game files: left out");
+    Bytes other_file = f;
+    other_file[at + 8] ^= 1; // another program of the same key (another dump of the game): its word hash differs
+    c = Rehydrate(in, [&](uint64_t, Located* loc) { *loc = {other_file.data(), other_file.size(), at}; return true; }, &made, &missing);
+    Check(made == 0 && missing == 1, "another program under the key: left out");
+}
+
+// A record of the kernel of a_shipping.csdr (ShaderFile(4)) with its footer, a descriptor and zeros read.
+static int MakeListRecord(const std::string& file) {
+    namespace pg = ps4gnm_guest;
+    const Bytes f = ShaderFile(4);
+    const std::vector<Program> p = FindPrograms(f.data(), f.size());
+    if (p.size() != 1) return 1;
+    gcn_profile profile;
+    gcn_profile_default_metal(&profile);
+    const std::vector<gcn_runtime_info> rts = RuntimeInfos(Rules(), ParseHeader(f.data(), p[0].code), nullptr, "", profile);
+    if (rts.empty()) return 1;
+    pg::Shader s;
+    s.code_hash[0] = p[0].hash;
+    s.code_hash[1] = ProgramWordHash(f.data() + p[0].code, p[0].bytes);
+    s.code_size = p[0].bytes;
+    s.rt = rts[0];
+    s.rt.hw_stage = GCN_HW_CS, s.rt.sw_stage = GCN_SW_COMPUTE;
+    s.code_addr = 0x100000;
+    AmdGpu::Buffer v = MakeBuffer("s64", 0);
+    memcpy(s.ud, &v, sizeof(v));
+    const size_t footer = f.size() - 28;
+    Bytes foot(f.begin() + footer, f.end());
+    foot.resize(64, 0); // the recompiler reads the footer in one piece of its own size: what follows it in memory is zero
+    s.reads.push_back({s.code_addr + (footer - p[0].code), foot});
+    Bytes desc(16);
+    memcpy(desc.data(), &v, 16);
+    desc.resize(48, 0);
+    s.reads.push_back({0x200000, desc});
+    s.id = pg::ShaderId(s.code_hash, s.code_size, s.rt, 0, 0);
+    pg::Pipeline k;
+    k.kind = 'c';
+    k.vs = s.id;
+    const uint64_t threads = 8;
+    k.rest.assign((const char*)&threads, sizeof(threads));
+    k.id = pg::PipelineId(k.kind, k.vs, k.ps, k.rest.data(), k.rest.size());
+    pg::Recorder r;
+    if (!r.Open(file, 1)) return 1;
+    r.Add(s, f.data() + p[0].code, s.code_size);
+    r.AddPipeline(k);
+    r.Close();
+    return 0;
+}
+
+static int SameRecords(const std::string& a, const std::string& b) {
+    namespace pg = ps4gnm_guest;
+    pg::Contents x, y;
+    if (!pg::Load(a, &x) || !pg::Load(b, &y)) return fprintf(stderr, "cannot read\n"), 1;
+    Check(x.shaders.size() == y.shaders.size() && x.pipelines.size() == y.pipelines.size() && x.code == y.code, "shaders, pipelines, programs");
+    for (const pg::Shader& s : x.shaders) {
+        const auto it = y.shader_at.find(s.id);
+        Check(it != y.shader_at.end(), "the shader");
+        if (it == y.shader_at.end()) continue;
+        const pg::Shader& t = y.shaders[it->second];
+        bool same = s.reads.size() == t.reads.size() && !memcmp(s.ud, t.ud, sizeof(s.ud)) && s.code_addr == t.code_addr;
+        for (size_t i = 0; same && i < s.reads.size(); ++i) same = s.reads[i].addr == t.reads[i].addr && s.reads[i].bytes == t.reads[i].bytes;
+        Check(same, "the memory it read");
+    }
+    return g_failed;
+}
+
 static int Make(const std::string& dir) {
     const Bytes a = ShaderFile(4), b = ShaderFile(8), old = ShaderFile(12); // offsets 4, 8, 12
     mkdir((dir + "/CUSA00000").c_str(), 0755);
@@ -506,11 +970,17 @@ int main(int argc, char** argv) {
     if (mode == "make") return Make(argv[2]);
     if (mode == "check") return CheckOut(argv[2], (size_t)atoi(argv[3]));
     if (mode == "record") return MakeRecord(argv[2]);
+    if (mode == "listrec") return MakeListRecord(argv[2]);
+    if (mode == "same") return SameRecords(argv[2], argv[3]);
     char dir[] = "/tmp/gnm-extract-test.XXXXXX";
     if (!mkdtemp(dir)) return 1;
     TestPsarc(dir);
     TestPrograms();
     TestPlainVertex();
+    TestLz4();
+    TestDat1(dir);
+    TestFetchLayout();
+    TestGuestList();
     TestPixelOutputs();
     TestLoosePartners();
     TestSignatureStateCount();

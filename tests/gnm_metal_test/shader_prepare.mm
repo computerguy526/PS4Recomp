@@ -185,6 +185,17 @@ void TestPipelines(const char* dir) {
     for (int i = 0; i < 2; ++i) Check(ar::Contains(st::StableHash(states[i].data(), states[i].size())), "archived");
     p = pr::RunPipelines(dev, {states[0], states[1]}, 2, nullptr, &built);
     Check(p.present == 2 && p.stored == 0 && built.size() == 2, "there already");
+    // The objects too (the warm-up): archived pipelines of open files are created again from the archive, no
+    // compile; the renderer finds them under the stable hash. Without `keep` nothing changes.
+    pr::Prebuilt keep;
+    p = pr::RunPipelines(dev, {states[0], states[1], states[3]}, 2, nullptr, &built, nullptr, nullptr, &keep);
+    const uint64_t render_hash = st::StableHash(states[0].data(), states[0].size());
+    const uint64_t compute_hash = st::StableHash(states[1].data(), states[1].size());
+    Check(p.total == 3 && p.stored == 0 && p.failed == 1, "kept run: nothing new is stored, the bad key fails");
+    Check(keep.render.count(render_hash) == 1 && keep.render[render_hash] != nil, "the render object is kept");
+    Check(keep.compute.count(compute_hash) == 1 && keep.compute[compute_hash] != nil, "the compute object is kept");
+    Check(keep.Size() == 2, "only the two archived pipelines have objects");
+    Check(keep.compute[compute_hash].maxTotalThreadsPerThreadgroup <= 64, "the compute object has the key's threads per group");
 }
 
 // ---- A session's libraries that did not reach the store ----

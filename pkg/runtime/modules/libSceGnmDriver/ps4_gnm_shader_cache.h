@@ -15,6 +15,7 @@
  *                             (0, the default: none); a hit then reads no file
  *   PS4_GNM_GCN_AHEAD=1       read the entries of the programs a command buffer names on other threads
  *                             while the command processor works its way to them (0, the default: off)
+ *   PS4_GNM_GCN_AHEAD_MSL=1   with the read-ahead: also make the final MSL texts of what it rebuilds (ps4_gnm_ahead_msl.h)
  *   PS4_GNM_GCN_CACHE_VERIFY  translate every cache hit again and compare (debug)
  */
 #pragma once
@@ -73,6 +74,10 @@ std::string ExplainMiss(const Key& key, const uint32_t ud[16], gcn_read_guest_fn
 // PS4_GNM_GCN_AHEAD=1: a command buffer is about to be processed (ps4_gnm_gcn_ahead.h). Returns at once;
 // the words are read on another thread, through the kernel, so they may go away meanwhile.
 bool AheadEnabled();
+// Called on a read-ahead thread for every translation it rebuilt (before a draw takes it): the renderer's chance to
+// do more of a shader's first-use work off the frame path (PS4_GNM_GCN_AHEAD_MSL). The shader stays the cache's.
+using AheadHook = void (*)(const gcn_shader* sh, uint32_t hw, uint32_t sw);
+void SetAheadHook(AheadHook hook);
 void AheadSubmit(const uint8_t* mem_base, uint64_t mem_size, const uint32_t* words, uint32_t dwords);
 
 // Stores a freshly translated shader (any thread). The file is written asynchronously.

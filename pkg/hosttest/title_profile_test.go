@@ -145,7 +145,7 @@ func TestPlayFirstRunExtract(t *testing.T) {
 	if runs() != 4 {
 		t.Fatalf("PS4_APP_DIR: %d runs, want 4 in all", runs())
 	}
-	if out, _ := exec.Command("bash", "-c", "grep -c 'about 15 minutes' ../../scripts/play.sh").Output(); strings.TrimSpace(string(out)) == "0" {
+	if out, _ := exec.Command("bash", "-c", "grep -c 'It takes a few minutes, once' ../../scripts/play.sh").Output(); strings.TrimSpace(string(out)) == "0" {
 		t.Error("the first-start text is missing from play.sh")
 	}
 	// a failing tool leaves no pack: the game starts anyway, and the next start tries again
@@ -158,6 +158,24 @@ func TestPlayFirstRunExtract(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cache, "prepare.pack")); err == nil {
 		t.Error("a pack after a failed extraction")
+	}
+	// a title with a shader list and no rules: the tool writes only a record, which joins the one play wrote; once
+	os.RemoveAll(cache)
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(cache, "guest.rec"), "played")
+	write(tool, "#!/bin/sh\necho x >> "+count+"\ntest \"$1\" = "+game+" || exit 1\nprintf listed > \"$2/guest.rec\"\n")
+	run("PS4_APP_DIR=" + game)
+	run("PS4_APP_DIR=" + game)
+	if runs() != 7 {
+		t.Fatalf("a record only: %d runs, want 7 in all", runs())
+	}
+	if b, err := os.ReadFile(filepath.Join(cache, "guest.rec")); err != nil || string(b) != "playedlisted" {
+		t.Errorf("guest.rec: %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(cache, "prepare.pack")); err == nil {
+		t.Error("a pack from a tool that wrote none")
 	}
 }
 

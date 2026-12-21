@@ -12,6 +12,7 @@
 #include <strings.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ps4_key_pump.h"
 #include "ps4_metal_screen.h"
 #include "ps4_mouse.h"
 #include "ps4_output_gamma.h"
@@ -182,12 +183,12 @@ void ps4_host_run_main_loop(void) {
     // When guest threads compile shaders, load assets, or drop frames, the main thread continues
     // to service WindowServer events, preventing the macOS spinning wait cursor (beachball)
     // and input lockup.
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 8 * NSEC_PER_MSEC, 2 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(timer, ^{
+    // PS4_KEY_PUMP_STRICT=1 (default off): strict 2 ms timer, no leeway (ps4_key_pump.h).
+    static dispatch_source_t s_pump_timer;
+    s_pump_timer = ps4_key_pump_start(dispatch_get_main_queue(),
+                                      ps4_key_pump_plan(getenv("PS4_KEY_PUMP_STRICT"), getenv("PS4_KEY_PUMP_MS")), ^{
         metal_screen_pump_events_main();
     });
-    dispatch_resume(timer);
 
     for (;;) {
         CFRunLoopRun();

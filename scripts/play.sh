@@ -9,9 +9,11 @@
 #   --dry-run prints the settings and starts nothing.
 #
 # First start of a title (on by default): bin/gnm-extract, built by scripts/build.sh, reads the title's shaders out of
-# its own game files once (about 2 minutes) into ~/Library/Caches/PS4Recomp/<TITLE>/prepare.pack and msl/pipelines.rec.
-# The game then compiles them before it draws, behind the progress card in its window. About 15 minutes on an
-# M4 MacBook Pro in all; later starts are fast. Nothing of this leaves the machine, and no game data is shipped.
+# its own game files once (a few minutes) into ~/Library/Caches/PS4Recomp/<TITLE>/: the shaders and pipelines of
+# shaderlists/<TITLE>.guest.list (the list of what play met, without any game bytes) as guest.rec, and, with
+# shaderlists/<TITLE>.rules.tsv, a prediction of the others as prepare.pack and msl/pipelines.rec. The game then compiles
+# them before it draws, behind the progress card in its window. Later starts are fast. Nothing of this leaves the
+# machine, and no game data is shipped.
 # gnm-extract translates with the profile's settings (exported above it), as the game does.
 #   The game folder is PS4_APP_DIR, else the one the build was made from (read from <build-dir>/main.c).
 #   PS4_NO_FIRST_RUN_EXTRACT=1  skip it     PS4_GNM_EXTRACT=<file>  another gnm-extract
@@ -100,30 +102,39 @@ fi
 # that an update of the fork reaches the shaders prepared before play. The pipelines of the new list are added to the
 # ones the game recorded (the game skips a pipeline listed twice).
 RULES_FILE="$ROOT/shaderlists/$TITLE.rules.tsv"
+LIST_FILE="$ROOT/shaderlists/$TITLE.guest.list"
 STAMP=""
 # the stamp leaves out the profile's last section (from "the game's own 60 fps mode" on): it does not change the shaders
 PROFILE_PREP="$(mktemp "${TMPDIR:-/tmp}/play-profile.XXXXXX")"
 sed "/^# --- the game's own 60 fps mode/,\$d" "$PROFILE" >"$PROFILE_PREP"
-[ -x "$EXTRACT" ] && STAMP="$(cat "$EXTRACT" "$PROFILE_PREP" "$([ -f "$RULES_FILE" ] && echo "$RULES_FILE" || echo /dev/null)" | shasum -a 256 | cut -c1-16)"
+[ -x "$EXTRACT" ] && STAMP="$(cat "$EXTRACT" "$PROFILE_PREP" "$([ -f "$RULES_FILE" ] && echo "$RULES_FILE" || echo /dev/null)" \
+    "$([ -f "$LIST_FILE" ] && echo "$LIST_FILE" || echo /dev/null)" | shasum -a 256 | cut -c1-16)"
+# done once per stamp: prepare.stamp is written when the shaders of this tool, profile, rules and list are in the cache
 STALE=0
-[ -e "$CACHE/prepare.pack" ] && [ "$(cat "$CACHE/prepare.stamp" 2>/dev/null)" != "$STAMP" ] && STALE=1
-if [ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1 ] && { [ ! -e "$CACHE/prepare.pack" ] || [ "$STALE" = 1 ]; }; then
+{ [ -e "$CACHE/prepare.pack" ] || [ -e "$CACHE/prepare.stamp" ]; } && [ "$(cat "$CACHE/prepare.stamp" 2>/dev/null)" != "$STAMP" ] && STALE=1
+if [ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1 ] && { [ ! -e "$CACHE/prepare.stamp" ] || [ "$STALE" = 1 ]; }; then
     if [ "$STALE" = 1 ]; then
         echo "The shader preparation changed since your last start: the game prepares its shaders again (a few minutes)." >&2
     else
         echo "First start: the game prepares its shaders from your own game files ($GAME)." >&2
-        echo "It takes about 15 minutes on an M4 MacBook Pro; later starts are fast. (Skip it: PS4_NO_FIRST_RUN_EXTRACT=1)" >&2
+        echo "It takes a few minutes, once; later starts are fast. (Skip it: PS4_NO_FIRST_RUN_EXTRACT=1)" >&2
     fi
     TMP="$(mktemp -d "${TMPDIR:-/tmp}/gnm-extract.XXXXXX")"
     RULES=()
     [ -f "$RULES_FILE" ] && RULES=(--rules "$RULES_FILE")
-    if "$EXTRACT" "$GAME" "$TMP" --app "$BIN" ${RULES[@]+"${RULES[@]}"} >&2 && PACK="$(ls "$TMP"/*.pack 2>/dev/null | head -1)" && [ -n "$PACK" ]; then
+    [ -f "$LIST_FILE" ] && RULES+=(--guest-list "$LIST_FILE")
+    if "$EXTRACT" "$GAME" "$TMP" --app "$BIN" ${RULES[@]+"${RULES[@]}"} >&2 && { [ -f "$TMP/guest.rec" ] || ls "$TMP"/*.pack >/dev/null 2>&1; }; then
         mkdir -p "$CACHE/msl"
-        if [ -f "$TMP/pipelines.rec" ]; then
-            if [ -e "$CACHE/msl/pipelines.rec" ]; then cat "$TMP/pipelines.rec" >> "$CACHE/msl/pipelines.rec"
-            else mv "$TMP/pipelines.rec" "$CACHE/msl/pipelines.rec"; fi
+        # the list's record joins the one play writes (records are appended; the game reads each shader once)
+        [ -f "$TMP/guest.rec" ] && cat "$TMP/guest.rec" >> "$CACHE/guest.rec"
+        PACK="$(ls "$TMP"/*.pack 2>/dev/null | head -1 || true)"
+        if [ -n "$PACK" ]; then
+            if [ -f "$TMP/pipelines.rec" ]; then
+                if [ -e "$CACHE/msl/pipelines.rec" ]; then cat "$TMP/pipelines.rec" >> "$CACHE/msl/pipelines.rec"
+                else mv "$TMP/pipelines.rec" "$CACHE/msl/pipelines.rec"; fi
+            fi
+            mv "$PACK" "$CACHE/prepare.pack"
         fi
-        mv "$PACK" "$CACHE/prepare.pack"
         printf '%s' "$STAMP" > "$CACHE/prepare.stamp"
     else
         echo "gnm-extract failed: starting without a shader list (shaders compile while you play)" >&2

@@ -2,6 +2,7 @@
 #include "ps4_frame_timeline.h"
 
 #include "ps4_dump_io.h"
+#include "ps4_event_clock.h"
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -131,7 +132,10 @@ static void tl_init(void) {
   }
   setvbuf(g_tl_file, NULL, _IOFBF, 1 << 20);
   fprintf(stderr, "[timeline] frame timeline -> %s\n", path);
-  fprintf(g_tl_file, "H 1 start %.3f\n", ps4_tl_now_ms());
+  // run: the same moment on the event clock (ps4_event_clock.h: seconds since the process start, the clock of
+  // the pad log and long-frame lines)
+  const uint64_t start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  fprintf(g_tl_file, "H 1 start %.3f run %.6f\n", start_ns / 1e6, ps4_event_clock_at_s(start_ns));
   const char *s = getenv("PS4_FRAME_TIMELINE_SAMPLE_MS");
   const long ms = s ? atol(s) : 100;
   if (ms > 0) {

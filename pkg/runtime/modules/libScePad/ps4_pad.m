@@ -12,7 +12,9 @@
 #include <time.h>
 
 #include "ps4_pad.h"
+#include "ps4_pad_log.h"
 #include "ps4_pad_map.h"
+#include "ps4_event_clock.h"
 #include "ps4_pad_motion.h"
 
 #define MAX_PAD_HANDLES 4
@@ -1043,6 +1045,20 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
   if ((buttons & ORBIS_PAD_BUTTON_L2) && l2 == 0) l2 = 255;
   if ((buttons & ORBIS_PAD_BUTTON_R2) && r2 == 0) r2 = 255;
   data->buttons = buttons;
+  {
+    // PS4_PAD_LOG=1: a line per change of the buttons read (ps4_pad_log.h), on the long-frame lines' clock
+    static int pad_log = -1;
+    static uint32_t pad_log_prev;
+    if (pad_log < 0) pad_log = ps4_pad_log_enabled(getenv("PS4_PAD_LOG"));
+    if (pad_log && buttons != pad_log_prev) {
+      char line[200];
+      const int scripted = getenv("PS4_PAD_SCRIPT") != NULL;
+      if (ps4_pad_log_line(line, sizeof(line), ps4_event_clock_s(), pad_log_prev, buttons,
+                           scripted ? (long)(script_us / 1000) : -1L) > 0)
+        fprintf(stderr, "%s\n", line);
+      pad_log_prev = buttons;
+    }
+  }
   data->leftStick.x = lx;
   data->leftStick.y = ly;
   data->rightStick.x = rx;

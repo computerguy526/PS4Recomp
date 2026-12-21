@@ -187,7 +187,9 @@ The layout is made for a laptop keyboard: the left hand rests on `WASD`, the rig
 | **Motion: Shake**          | `N`                        | SixAxis shake (1g at 6 Hz) while held                   |
 | **Quit Application**       | `Cmd + Q`                  | Cleanly terminate runtime                               |
 
-Keys held when the game window loses the focus (for example on `Cmd + Tab`) are released. A connected controller and the keyboard work at the same time.
+By default a controller drives the game only while its window is the active app. `PS4_PAD_BACKGROUND=1` reads it whatever app is in front (on in the `CUSA02299` profile: a game started from a launcher can open without the focus); `PS4_PAD_BACKGROUND=0` turns that off again. `PS4_PAD_LOG=1` logs every change of the buttons the game reads, with the time since the start, on the same clock as the long-frame (`hitch:`) lines.
+
+Keys held when the game window loses the focus (for example on `Cmd + Tab`) are released. A connected controller and the keyboard work at the same time. Keys reach the game at the next tick of the window's event timer (every 8 ms, which macOS may delay by up to 2 ms); `PS4_KEY_PUMP_STRICT=1` (off by default) ticks every 2 ms on time (`PS4_KEY_PUMP_MS=1..8` sets the period), about 3 ms less key latency for +0.6 % of a core.
 
 ### Mouse, Microphone and Network
 
@@ -419,9 +421,11 @@ translates the result:
 - Frame rate: the game is locked to 30 fps, as on the console (`PS4_FLIP_RATE_MIN=1`). Do not unlock it.
 - Picture: the game's 1920x1080 output is upscaled by MetalFX to 3840x2160 (`PS4_UPSCALE_DEFAULT=metalfx`,
   `PS4_UPSCALE_FACTOR=2`); the settings window can turn it off.
-- Shaders: there is no first-start shader reader for this title yet. The first session compiles shaders while you
-  play (short hitches, each shader compiled once); every later start prepares what earlier sessions recorded before
-  the game draws.
+- Shaders: the first start prepares the shaders and pipelines of `shaderlists/CUSA02299.guest.list` (what play met on
+  the test machines; hashes, pipeline state and descriptors, no game code) from your own game files before the game
+  draws. Measured on an M4 Pro from an empty home: reading the game files 3 s, preparing 92 s (2,014 shaders,
+  63 tessellation sets, 25 mesh functions, 3,627 pipelines), then 0 shader compiles while playing. A place the list does
+  not cover still compiles once while you play; every later start prepares what earlier sessions recorded.
 - Fixed: a camera-locked light/dark line on roads while moving. A fog pass samples its volume at a coordinate that is
   NaN near the camera; the console reads the first slice there and Metal the last one. The profile turns on
   `PS4_GNM_NAN_COORDS=1`, which reads a NaN sample coordinate as 0 as the console does.

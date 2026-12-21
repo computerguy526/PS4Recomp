@@ -17,7 +17,12 @@
  * report says how many of those texts the prediction from the game files had made already.
  * The translation settings come from the environment as the renderer's do (ps4_gnm_profile_env.h).
  *
- * Exit status: 0 done, 1 an error, 2 usage, 3 no shader files found.
+ * --guest-list: a shareable shader list (guest_list.h, shaderlists/<title>.guest.list): <out>/guest.rec, the record a session
+ * would have written, made from the programs found in the game files; the game prepares it before play. Without rules
+ * the prediction is skipped then. --make-guest-list FILE (with --record): writes such a list of the records, checked
+ * by translating every listed shader both ways.
+ *
+ * Exit status: 0 done, 1 an error, 2 usage, 3 no shader files found (and no list made).
  */
 #include <dirent.h>
 #include <mach-o/dyld.h>
@@ -27,9 +32,11 @@
 #include <regex>
 #include <set>
 
+#include "dat1_files.h"
 #include "decoder.h"
 #include "game_files.h"
 #include "gcn_file.h"
+#include "guest_list.h"
 #include "ps4_gnm_guest_record.h"
 #include "ps4_gnm_loop_budget.h"
 #include "ps4_gnm_profile_env.h"
@@ -194,33 +201,31 @@ public:
         size_t shaders = 0, failed = 0, texts[6] = {}, predicted[6] = {}, pipelines = 0, new_pipelines = 0;
         size_t programs = 0, programs_in_files = 0; // recorded programs; of them found in the game files
     };
-    RecordStats Replay(const ps4gnm_guest::Contents& c) {
+    // Translates every recorded shader of c with the memory it read (as the renderer's PrepareGuestTexts) and its
+    // variants; emit(shader or variant id, kind, final text). The number not translated.
+    template <class Emit>
+    size_t TranslateRecorded(const ps4gnm_guest::Contents& c, Emit&& emit, RecordStats* st = nullptr) {
         namespace pg = ps4gnm_guest;
-        RecordStats st;
+        size_t failed = 0;
         std::map<pg::Id, std::vector<size_t>> by_program; // all permutations of a program, in order
         for (size_t i = 0; i < c.shaders.size(); ++i)
             if (c.shaders[i].code_addr && c.Code(c.shaders[i]))
                 by_program[pg::Id{c.shaders[i].code_hash[0], c.shaders[i].code_hash[1]}].push_back(i);
         std::unordered_map<pg::Id, std::vector<const pg::Variant*>, pg::IdHash> variants;
         for (const pg::Variant& v : c.variants) variants[v.base].push_back(&v);
-        std::unordered_map<pg::Id, pg::TextKey, pg::IdHash> texts;
-        const auto text = [&](const pg::Id& id, uint32_t kind, const std::string& msl) {
-            const bool had = put_.count({kind, Fnv(msl.data(), msl.size())});
-            st.texts[kind]++;
-            st.predicted[kind] += had;
-            texts[id] = {Put(kind, msl), 0, (uint32_t)msl.size(), kind == 2 ? 2u : kind == 3 ? 3u : 1u};
-        };
         for (const auto& [prog, list] : by_program) {
-            ++st.programs;
-            if (code_.empty())
-                for (const File& f : files)
-                    for (const Program& p : f.programs) code_.insert(Fnv(f.data.data() + p.code, p.bytes));
-            if (const std::vector<uint8_t>* code = c.Code(c.shaders[list[0]]))
-                st.programs_in_files += code_.count(Fnv(code->data(), code->size()));
+            if (st) {
+                ++st->programs;
+                if (code_.empty())
+                    for (const File& f : files)
+                        for (const Program& p : f.programs) code_.insert(Fnv(f.data.data() + p.code, p.bytes));
+                if (const std::vector<uint8_t>* code = c.Code(c.shaders[list[0]]))
+                    st->programs_in_files += code_.count(Fnv(code->data(), code->size()));
+            }
             std::map<pg::Id, gcn_shader*> made;
             for (size_t i : list) {
                 const pg::Shader& s = c.shaders[i];
-                ++st.shaders;
+                if (st) ++st->shaders;
                 pg::Replay rp;
                 rp.s = &s;
                 rp.code = c.Code(s);
@@ -239,7 +244,7 @@ public:
                 gcn_shader* sh = nullptr;
                 if (sigsetjmp(g_abort, 1)) { // the recompiler aborted: what it allocated is lost
                     g_translating = 0;
-                    ++st.failed;
+                    ++failed;
                     continue;
                 }
                 g_translating = 1;
@@ -248,24 +253,38 @@ public:
                 g_translating = 0;
                 if (r != GCN_OK || !sh) {
                     if (sh) gcn_shader_destroy(sh);
-                    if (++st.failed <= 3) fprintf(stderr, "gnm-extract: record: a shader not translated (%d, %zu reads missing): %s\n", (int)r, rp.missing, err);
+                    if (++failed <= 3 && st) fprintf(stderr, "gnm-extract: record: a shader not translated (%d, %zu reads missing): %s\n", (int)r, rp.missing, err);
                     continue;
                 }
                 made[s.id] = sh;
                 const uint32_t hw = s.rt.hw_stage;
-                text(s.id, hw == GCN_HW_PS ? 2 : hw == GCN_HW_CS ? 3 : 1, FinalText(sh->msl, hw == GCN_HW_VS));
+                emit(s.id, hw == GCN_HW_PS ? 2u : hw == GCN_HW_CS ? 3u : 1u, FinalText(sh->msl, hw == GCN_HW_VS));
                 if (const auto v = variants.find(s.id); v != variants.end())
                     for (const pg::Variant* x : v->second) {
                         gcn_rectlist_msl m{};
                         const gcn_status vs = x->triangles ? gcn_shader_vertex_params_msl(sh, &msl_, x->locations, x->barycentrics, &m, nullptr, 0)
                                                            : gcn_shader_rectlist_msl(sh, &msl_, &m, nullptr, 0);
                         if (vs != GCN_OK) continue;
-                        text(x->id, x->expand ? 5 : 4, VariantText(x->expand ? m.expand_msl : m.capture_msl, x->expand));
+                        emit(x->id, x->expand ? 5u : 4u, VariantText(x->expand ? m.expand_msl : m.capture_msl, x->expand));
                         gcn_rectlist_msl_free(&m);
                     }
             }
             for (auto& [id, sh] : made) gcn_shader_destroy(sh);
         }
+        return failed;
+    }
+
+    RecordStats Replay(const ps4gnm_guest::Contents& c) {
+        namespace pg = ps4gnm_guest;
+        RecordStats st;
+        std::unordered_map<pg::Id, pg::TextKey, pg::IdHash> texts;
+        const auto text = [&](const pg::Id& id, uint32_t kind, const std::string& msl) {
+            const bool had = put_.count({kind, Fnv(msl.data(), msl.size())});
+            st.texts[kind]++;
+            st.predicted[kind] += had;
+            texts[id] = {Put(kind, msl), 0, (uint32_t)msl.size(), kind == 2 ? 2u : kind == 3 ? 3u : 1u};
+        };
+        st.failed = TranslateRecorded(c, text, &st);
         for (const pg::Pipeline& p : c.pipelines) {
             const std::string state = pg::PipelineState(p, texts);
             if (state.empty()) continue;
@@ -496,7 +515,7 @@ std::string AppOf(const std::string& out) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> dirs;
-    std::string app, rules_file;
+    std::string app, rules_file, guest_list, make_list;
     std::vector<std::string> records;
     size_t limit = 0;
     for (int i = 1; i < argc; ++i) {
@@ -507,29 +526,48 @@ int main(int argc, char** argv) {
         else if (a == "--rules") rules_file = argv[++i];
         else if (a == "--limit") limit = (size_t)atoll(argv[++i]);
         else if (a == "--record") records.push_back(argv[++i]);
+        else if (a == "--guest-list") guest_list = argv[++i];
+        else if (a == "--make-guest-list") make_list = argv[++i];
         else return fprintf(stderr, "gnm-extract: unknown option %s\n", argv[i]), 2;
     }
     if (dirs.size() != 2)
-        return fprintf(stderr, "usage: gnm-extract <game folder> <out folder> [--app FILE] [--rules FILE] [--limit N] [--record FILE]...\n"), 2;
+        return fprintf(stderr, "usage: gnm-extract <game folder> <out folder> [--app FILE] [--rules FILE] [--limit N] [--record FILE]... "
+                               "[--guest-list FILE] [--make-guest-list FILE]\n"), 2;
+    if (!make_list.empty() && records.empty()) return fprintf(stderr, "gnm-extract: --make-guest-list needs --record\n"), 2;
     const std::string title = TitleOf(dirs[0]);
     if (app.empty()) app = AppOf(dirs[1]);
     if (rules_file.empty()) rules_file = FindRules(title);
     Rules rules;
-    if (!rules.Load(rules_file)) fprintf(stderr, "gnm-extract: no rules for %s: most texts will be guesses\n", title.c_str());
+    const bool have_rules = rules.Load(rules_file);
+    // the prediction from the game files: with rules, or when there is nothing better (a shader list names exactly
+    // what play met; guesses without rules are mostly wrong and would cost minutes and hundreds of MB)
+    const bool predict = make_list.empty() && (have_rules || guest_list.empty());
+    if (!have_rules && predict) fprintf(stderr, "gnm-extract: no rules for %s: most texts will be guesses\n", title.c_str());
+    gnm_extract::GuestList list;
+    if (!guest_list.empty()) {
+        std::ifstream f(guest_list, std::ios::binary);
+        const std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
+        std::string why;
+        if (!ReadList(b.data(), b.size(), &list, &why))
+            return fprintf(stderr, "gnm-extract: cannot read the shader list %s: %s\n", guest_list.c_str(), why.c_str()), 1;
+    }
     Decoder decoder;
     if (!decoder.Start(app)) fprintf(stderr, "gnm-extract: no decoder (%s): compressed files are skipped\n", app.empty() ? "the title is not built" : app.c_str());
 
     mkdir(dirs[1].c_str(), 0755);
-    const std::string pack = dirs[1] + "/" + title + ".pack", rec = dirs[1] + "/pipelines.rec";
+    const std::string pack = dirs[1] + "/" + title + ".pack", rec = dirs[1] + "/pipelines.rec", guest = dirs[1] + "/guest.rec";
     FILE *pf = fopen((pack + ".tmp").c_str(), "wb"), *rf = fopen((rec + ".tmp").c_str(), "wb");
     if (!pf || !rf) return perror(dirs[1].c_str()), 1;
     Extractor x(rules, pf, rf);
-    size_t refused = 0, damaged = 0;
-    const auto add = [&](const std::string& path, std::vector<uint8_t>& data) {
+    size_t refused = 0, damaged = 0, dat1_spans = 0, dat1_unread = 0;
+    std::set<uint64_t> seen; // programs of asset archive spans read so far
+    const auto add = [&](const std::string& path, std::vector<uint8_t>& data, bool dedupe) {
         bool compressed;
         if (!Unpack(data, decoder, &compressed)) return (void)++refused;
         File f{path, {}, FindPrograms(data.data(), data.size())};
-        if (f.programs.empty()) return;
+        size_t fresh = 0; // one program sits in many spans of an asset archive: a span adds only new ones
+        for (const Program& p : f.programs) fresh += seen.insert(p.hash).second;
+        if (f.programs.empty() || (dedupe && !fresh)) return;
         f.data.swap(data);
         x.files.push_back(std::move(f));
     };
@@ -549,19 +587,179 @@ int main(int argc, char** argv) {
             for (const Psarc::Entry& e : a.Entries()) shipping |= EndsWith(e.path, "_shipping.csdr");
             for (const Psarc::Entry& e : a.Entries()) {
                 if (!EndsWith(e.path, shipping ? "_shipping.csdr" : ".csdr")) continue;
-                if (a.Read(e, &data)) add(e.path, data);
+                if (a.Read(e, &data)) add(e.path, data, false);
                 else ++damaged;
             }
         } else if (EndsWith(file, ".csdr") || EndsWith(file, ".sb")) {
             std::ifstream f(file, std::ios::binary);
             data.assign((std::istreambuf_iterator<char>(f)), {});
-            add(file.substr(dirs[0].size() + 1), data);
+            add(file.substr(dirs[0].size() + 1), data, false);
         }
+    }
+    // an engine's own programs may sit in its executable: for a list (no rules predict them)
+    const auto read_eboot = [&] {
+        std::ifstream f(dirs[0] + "/eboot.bin", std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), {});
+        if (!data.empty()) add("eboot.bin", data, false);
+    };
+    if (!predict) read_eboot();
+    // Insomniac-style asset archives (asset_archive/toc + LZ4 spans; dat1_files.h)
+    Dat1Archives dat1;
+    if (dat1.Open(dirs[0])) {
+        std::vector<Dat1Archives::Span> order = dat1.Spans();
+        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.archive != b.archive ? a.archive < b.archive : a.offset < b.offset; });
+        order.erase(std::unique(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.archive == b.archive && a.offset == b.offset; }), order.end());
+        const auto name = [&](const Dat1Archives::Span& sp) { return "dat1/" + dat1.ArchiveName(sp.archive) + "@" + std::to_string(sp.offset); };
+        const auto read = [&](const std::set<std::string>* only) {
+            for (const Dat1Archives::Span& sp : order) {
+                std::vector<uint8_t> data;
+                if (only && !only->count(name(sp))) continue;
+                ++dat1_spans;
+                if (!dat1.Read(sp, &data)) {
+                    ++dat1_unread;
+                    continue;
+                }
+                add(name(sp), data, true);
+            }
+        };
+        // a list says where its programs are: those spans first, all of them only if a program is still missing
+        bool all_found = false;
+        if (!list.hints.empty() && make_list.empty() && !predict) {
+            const std::set<std::string> hinted(list.hints.begin(), list.hints.end());
+            read(&hinted);
+            all_found = true;
+            for (const ps4gnm_guest::Shader& s : list.contents.shaders) all_found &= seen.count(s.code_hash[0]) > 0;
+            printf("gnm-extract: asset_archive: %zu listed spans read, %s\n", dat1_spans, all_found ? "every listed program found" : "programs missing: reading all");
+        }
+        if (!all_found) read(nullptr);
+        printf("gnm-extract: asset_archive: %zu spans, %zu not readable (archives missing or other formats)\n", dat1_spans, dat1_unread);
     }
     decoder.Stop();
     gcn_set_log_level(5);
     CatchAborts();
-    x.Run(limit);
+    if (predict) x.Run(limit);
+    if (predict && !guest_list.empty()) read_eboot(); // after the prediction, which does not know them
+    // programs of the game files by the renderer's key (code_hash[0])
+    std::unordered_map<uint64_t, std::pair<size_t, size_t>> program_at; // file, program
+    for (size_t f = 0; f < x.files.size(); ++f)
+        for (size_t i = 0; i < x.files[f].programs.size(); ++i) program_at.try_emplace(x.files[f].programs[i].hash, f, i);
+    const auto find = [&](uint64_t hash, gnm_extract::Located* loc) {
+        const auto it = program_at.find(hash);
+        if (it == program_at.end()) return false;
+        const File& f = x.files[it->second.first];
+        *loc = {f.data.data(), f.data.size(), f.programs[it->second.second].code};
+        return true;
+    };
+    if (!make_list.empty()) { // a shareable list of the records (guest_list.h), checked: it translates as the records do
+        namespace pg = ps4gnm_guest;
+        pg::Contents c;
+        for (const std::string& r : records)
+            if (!pg::Load(r, &c)) fprintf(stderr, "gnm-extract: cannot read the record %s\n", r.c_str());
+        size_t no_program = 0, no_code = 0, refused_code = 0, differ = 0, blanked = 0;
+        std::set<std::string> hints;
+        std::map<std::string, size_t> why;
+        for (const pg::Shader& s : c.shaders) {
+            const std::vector<uint8_t>* code = c.Code(s);
+            gnm_extract::Located loc;
+            if (!code || !s.code_addr) {
+                ++no_code;
+                continue;
+            }
+            if (!find(s.code_hash[0], &loc) || loc.at + code->size() > loc.size || memcmp(loc.file + loc.at, code->data(), code->size())) {
+                ++no_program;
+                continue;
+            }
+            gnm_extract::Recipe r;
+            r.code_len = (uint32_t)code->size();
+            r.code_addr = s.code_addr;
+            memcpy(r.ud, s.ud, sizeof(r.ud));
+            bool ok = true;
+            std::string w;
+            for (const pg::Span& sp : s.reads) {
+                gnm_extract::SpanRecipe sr;
+                if (!(ok = Classify(sp, s.code_addr, loc.file, loc.size, loc.at, &sr, &w))) break;
+                if (!w.empty()) ++blanked, w.clear();
+                r.spans.push_back(std::move(sr));
+            }
+            if (!ok) {
+                ++refused_code;
+                ++why[w];
+                if (getenv("GNM_LIST_WHY") && refused_code <= 12) { // the pieces of the span that was refused
+                    fprintf(stderr, "list: left out: stage %u, code %llx +%u, span %llx +%zu:", s.rt.hw_stage, (unsigned long long)s.code_addr,
+                            s.code_size, (unsigned long long)s.reads[r.spans.size()].addr, s.reads[r.spans.size()].bytes.size());
+                    gnm_extract::SpanRecipe sr;
+                    std::string w2;
+                    Classify(s.reads[r.spans.size()], s.code_addr, loc.file, loc.size, loc.at, &sr, &w2);
+                    for (const auto& p : sr.pieces) {
+                        fprintf(stderr, " %c@%u+%u", p.kind, p.off, p.len);
+                        for (size_t k = 0; p.kind == 'S' && k + 4 <= p.bytes.size() && k < 64; k += 4) fprintf(stderr, " %08x", U32(&p.bytes[k]));
+                    }
+                    fprintf(stderr, "\n");
+                }
+                continue;
+            }
+            list.recipes[s.id] = std::move(r);
+            hints.insert(x.files[program_at.at(s.code_hash[0]).first].path);
+        }
+        // the check: every listed shader made again from the game files translates to the text its record makes
+        list.contents = c;
+        list.contents.code.clear();
+        const auto keep_listed = [&] {
+            pg::Contents k = list.contents;
+            k.shaders.clear();
+            k.shader_at.clear();
+            for (const pg::Shader& s : list.contents.shaders)
+                if (list.recipes.count(s.id)) k.shader_at[s.id] = k.shaders.size(), k.shaders.push_back(s);
+            for (pg::Shader& s : k.shaders) s.reads.clear();
+            list.contents = std::move(k);
+        };
+        keep_listed();
+        size_t made = 0, missing = 0;
+        const pg::Contents again = gnm_extract::Rehydrate(list, find, &made, &missing);
+        std::map<pg::Id, uint64_t> want, got;
+        const size_t failed_rec = x.TranslateRecorded(c, [&](const pg::Id& id, uint32_t kind, const std::string& t) { want[id] = Fnv(t.data(), t.size(), kind); });
+        const size_t failed_again = x.TranslateRecorded(again, [&](const pg::Id& id, uint32_t kind, const std::string& t) { got[id] = Fnv(t.data(), t.size(), kind); });
+        for (const pg::Shader& s : again.shaders) {
+            const auto a = want.find(s.id), b = got.find(s.id);
+            if (a == want.end() ? b != got.end() : b == got.end() || a->second != b->second) {
+                ++differ;
+                list.recipes.erase(s.id);
+            }
+        }
+        keep_listed();
+        list.hints.assign(hints.begin(), hints.end());
+        const std::vector<uint8_t> out = gnm_extract::WriteList(list);
+        std::ofstream o(make_list, std::ios::binary);
+        o.write((const char*)out.data(), (std::streamsize)out.size());
+        size_t state = 0, fetch = 0, file_bytes = 0;
+        for (const auto& [id, r] : list.recipes)
+            for (const auto& sp : r.spans)
+                for (const auto& p : sp.pieces) state += p.kind == 'S' ? p.len : 0, fetch += p.kind == 'L', file_bytes += p.kind == 'F' ? p.len : 0;
+        printf("gnm-extract: list: %zu of %zu recorded shaders listed (%zu without program, %zu programs not in the game files, %zu with code "
+               "outside their file, %zu translate otherwise), %zu pipelines, %zu variants, %zu hints; %zu state bytes, %zu fetch layouts, %zu "
+               "file bytes, %zu spans with neighbouring code as zeros; records not translated %zu, made again not translated %zu; %zu bytes\n",
+               list.recipes.size(), c.shaders.size(), no_code, no_program, refused_code, differ, list.contents.pipelines.size(),
+               list.contents.variants.size(), list.hints.size(), state, fetch, file_bytes, blanked, failed_rec, failed_again, out.size());
+        for (const auto& [w, n] : why) printf("gnm-extract: list: left out %zu: %s\n", n, w.c_str());
+        fclose(pf), fclose(rf);
+        remove((pack + ".tmp").c_str());
+        remove((rec + ".tmp").c_str());
+        return o.good() ? 0 : 1;
+    }
+    bool listed = false;
+    if (!guest_list.empty()) { // the record a session would have written, from the player's own game files
+        size_t made = 0, missing = 0;
+        const ps4gnm_guest::Contents c = gnm_extract::Rehydrate(list, find, &made, &missing);
+        const std::vector<uint8_t> b = ps4gnm_guest::Serialize(c);
+        std::ofstream o(guest + ".tmp", std::ios::binary);
+        o.write((const char*)b.data(), (std::streamsize)b.size());
+        listed = o.good() && made > 0;
+        o.close();
+        if (listed) listed = rename((guest + ".tmp").c_str(), guest.c_str()) == 0;
+        else remove((guest + ".tmp").c_str());
+        printf("gnm-extract: list: %zu of %zu shaders made from the game files (%zu not found), %zu pipelines\n", made, list.contents.shaders.size(),
+               missing, c.pipelines.size());
+    }
     if (!records.empty()) {
         ps4gnm_guest::Contents c;
         for (const std::string& r : records)
@@ -576,10 +774,10 @@ int main(int argc, char** argv) {
     const bool ok = fclose(pf) == 0 && fclose(rf) == 0;
     printf("gnm-extract: %s: %zu shader files (%zu compressed ones not readable, %zu damaged), %zu programs, %zu not translated; "
            "%zu texts, %zu pipelines\n", title.c_str(), x.files.size(), refused, damaged, x.programs, x.untranslated, x.texts, x.pipelines);
-    if (!ok || !x.texts) { // nothing made: a pack and list of an earlier run stay as they are
+    if (!ok || !x.texts) { // no pack made: a pack and list of an earlier run stay as they are
         remove((pack + ".tmp").c_str());
         remove((rec + ".tmp").c_str());
-        return ok ? 3 : (perror(pack.c_str()), 1);
+        return !ok ? (perror(pack.c_str()), 1) : listed ? 0 : 3;
     }
     if (rename((pack + ".tmp").c_str(), pack.c_str()) != 0 || rename((rec + ".tmp").c_str(), rec.c_str()) != 0)
         return perror(pack.c_str()), 1;

@@ -290,11 +290,51 @@ struct Functions {
     }
 };
 
+// Creates the object of one pipeline the archive holds, from the archive (a miss fails, never compiles).
+void MakeObject(id<MTLDevice> dev, const std::string& key, uint64_t hash, Functions& fns, Prebuilt* keep, std::mutex& mu) {
+    namespace ls = ps4gnm_lib_store;
+    namespace ar = ps4gnm_pso_archive;
+    namespace st = ps4gnm_pipeline_state;
+    @autoreleasepool {
+        if (key.size() == st::kComputeKeyBytes) {
+            uint64_t k[2];
+            memcpy(k, key.data(), sizeof(k));
+            id<MTLFunction> fn = fns.Get(k[0], ls::kKernel);
+            if (!fn) return;
+            MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
+            d.computeFunction = fn;
+            if (k[1] > 0 && k[1] <= 1024) d.maxTotalThreadsPerThreadgroup = (NSUInteger)k[1];
+            ar::Attach(d);
+            id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:d
+                                                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                            reflection:nil
+                                                                                 error:nil];
+            if (p) {
+                std::lock_guard<std::mutex> lk(mu);
+                keep->compute[hash] = p;
+            }
+        } else if (st::State s; st::Parse(key.data(), key.size(), &s)) {
+            id<MTLFunction> vs = fns.Get(s.vs, ls::kVertex), ps = s.ps ? fns.Get(s.ps, ls::kFragment) : nil;
+            if (!vs || (s.ps && !ps)) return;
+            MTLRenderPipelineDescriptor* d = st::Describe(s, vs, ps);
+            ar::Attach(d);
+            id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d
+                                                                              options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                           reflection:nil
+                                                                                error:nil];
+            if (p) {
+                std::lock_guard<std::mutex> lk(mu);
+                keep->render[hash] = p;
+            }
+        }
+    }
+}
+
 } // namespace
 
 Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states, unsigned jobs,
                       const std::function<void(const Progress&)>& tick, std::vector<uint64_t>* built,
-                      std::vector<uint64_t>* refused, ps4gnm_threads::Controller* ctl) {
+                      std::vector<uint64_t>* refused, ps4gnm_threads::Controller* ctl, Prebuilt* keep) {
     namespace ls = ps4gnm_lib_store;
     namespace ar = ps4gnm_pso_archive;
     namespace st = ps4gnm_pipeline_state;
@@ -302,7 +342,7 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     std::vector<std::pair<const std::string*, uint64_t>> todo;
     for (const std::string& s : states) {
         const uint64_t h = st::StableHash(s.data(), s.size());
-        if (!ar::Contains(h)) todo.push_back({&s, h});
+        if (keep || !ar::Contains(h)) todo.push_back({&s, h});
     }
     pr.total = states.size();
     if (todo.empty()) {
@@ -313,6 +353,7 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     Functions fns;
     const size_t there = states.size() - todo.size();
     std::atomic<size_t> next{0}, done{there}, present{there}, stored{0}, failed{0};
+    std::mutex keep_mu; // *keep
     std::mutex mu; // *built, *refused
     std::vector<std::thread> threads;
     for (unsigned j = 0; j < (ctl ? ctl->Threads() : (jobs ? jobs : 1)); ++j)
@@ -322,6 +363,12 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
                     const std::string& key = *todo[i].first;
                     NSError* e = nil;
                     bool missing = false, ok = false;
+                    if (ar::Contains(todo[i].second)) {
+                        // in the archive already: only the object is wanted, from an open file
+                        if (keep && !ar::InClosedFile(todo[i].second)) MakeObject(dev, key, todo[i].second, fns, keep, keep_mu);
+                        present++;
+                        continue;
+                    }
                     if (key.size() == st::kComputeKeyBytes) {
                         uint64_t k[2];
                         memcpy(k, key.data(), sizeof(k));
@@ -332,15 +379,27 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
                         if (fn) d.computeFunction = fn;
                         if (k[1] > 0 && k[1] <= 1024) d.maxTotalThreadsPerThreadgroup = (NSUInteger)k[1];
                         // built here first: the archive adds on one thread, from Metal's cache then
-                        ok = !missing && [dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone
-                                                                         reflection:nil error:&e] != nil;
+                        id<MTLComputePipelineState> cp = missing ? nil : [dev newComputePipelineStateWithDescriptor:d
+                                                                                                           options:MTLPipelineOptionNone
+                                                                                                        reflection:nil
+                                                                                                             error:&e];
+                        ok = cp != nil;
                         if (ok) ar::Add(todo[i].second, d);
+                        if (ok && keep) {
+                            std::lock_guard<std::mutex> lk(keep_mu);
+                            keep->compute[todo[i].second] = cp;
+                        }
                     } else if (st::State s; st::Parse(key.data(), key.size(), &s)) {
                         id<MTLFunction> vs = fns.Get(s.vs, ls::kVertex), ps = s.ps ? fns.Get(s.ps, ls::kFragment) : nil;
                         missing = !vs || (s.ps && !ps);
                         MTLRenderPipelineDescriptor* d = missing ? nil : st::Describe(s, vs, ps);
-                        ok = d && [dev newRenderPipelineStateWithDescriptor:d error:&e] != nil;
+                        id<MTLRenderPipelineState> rp = d ? [dev newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+                        ok = rp != nil;
                         if (ok) ar::Add(todo[i].second, d);
+                        if (ok && keep) {
+                            std::lock_guard<std::mutex> lk(keep_mu);
+                            keep->render[todo[i].second] = rp;
+                        }
                     }
                     if (missing) {
                         present++; // nothing to build it from
@@ -377,8 +436,9 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     for (std::thread& t : threads) t.join();
     // The archive adds on one thread, 20 to 50 a second: thousands take minutes. A pipeline reported as
     // built must be in it: the renderer builds those inside a frame.
-    std::atomic<bool> saved{false};
+    std::atomic<bool> saved{stored == 0}; // (nothing added, nothing to save: a start with the archive complete)
     std::thread save([&] {
+        if (saved) return;
         if (!ar::SaveNow(3600)) fprintf(stderr, "[gnm-prepare] the pipeline archive was not saved\n");
         saved = true;
     });

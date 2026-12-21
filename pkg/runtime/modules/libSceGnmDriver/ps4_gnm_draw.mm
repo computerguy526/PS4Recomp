@@ -66,6 +66,8 @@
 
 #include "gcn_recompiler.h"
 #include "ps4_dump_io.h"
+#include "ps4_event_clock.h"
+#include "ps4_gnm_ahead_msl.h"
 #include "ps4_gnm_indirect_mode.h"
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_lod_stats.h"
@@ -96,6 +98,7 @@
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_pipeline_state.h"
 #include "ps4_gnm_prepare.h"
+#include "ps4_gnm_tess_pipe.h"
 #include "ps4_gnm_prepare_threads.h"
 #include "ps4_gnm_prepare_total.h"
 #include "ps4_gnm_guest_record.h"
@@ -112,6 +115,8 @@
 #include "ps4_gnm_backend_metal3.h"
 #include "ps4_gnm_backend_replay.h"
 #include "ps4_gnm_tessellator.h"
+#include "ps4_gnm_unjitter.h"
+#include "ps4_gnm_decal_bias.h"
 #include "ps4_gnm_upload_arena.h"
 #include "ps4_gnm_util_passes.h"
 #include "ps4_gnm_vertex_layout.h"
@@ -989,6 +994,9 @@ struct State {
         id<MTLFunction> fn = nil;
     };
     std::unordered_map<uint64_t, Prewarmed> prewarmed;
+    // Pipeline objects made before play from the archive (PreparePipelines), by stable hash. Read only once play
+    // starts (the encoder and the compute ring look them up without a lock).
+    ps4gnm_prepare::Prebuilt prebuilt;
     // MSL hashes the CP thread resolved without the warm-up: the warm-up skips them (async_mu).
     std::unordered_set<uint64_t> prewarm_taken;
     // Functions loaded from the library store, by MSL hash (CP thread).
@@ -1357,6 +1365,7 @@ bool BackendHas(uint32_t caps, const char* what = nullptr) {
 struct HitchStats {
     double shader_ms = 0, gcn_ms = 0, mtl_ms = 0, pso_ms = 0, upload_ms = 0, wait_ms = 0;
     double lookup_ms = 0, fn_ms = 0; // translation cache lookup; MTLFunction creation
+    double msl_ms = 0;               // the final MSL text and its library store key (FinishShader)
     // blocked on background kernel compiles: the CP at the end of a submission, the encoder at a
     // dispatch (both may wait for the same compile at the same time)
     double kernel_wait_ms = 0, kernel_enc_wait_ms = 0;
@@ -1391,6 +1400,11 @@ struct CompileStats {
     std::atomic<uint64_t> lib_async{0}, lib_prewarmed{0}, pso_async{0}, store_fallbacks{0};
     // pipelines built in play that the archive did not hold (their GPU code was compiled)
     std::atomic<uint64_t> live_render{0}, live_compute{0};
+    // Pipeline objects a frame had to create (tessellation/geometry/mesh passes; render and compute are pso_sync/cpso_sync),
+    // and how many draws/dispatches found theirs made ahead.
+    std::atomic<uint64_t> inframe_other{0}, prebuilt_render_hits{0}, prebuilt_compute_hits{0};
+    // tessellation pipelines the warm-up made (sets of them: LS + HS + render/mesh each), and draws that found theirs
+    std::atomic<uint64_t> prebuilt_other{0}, prebuilt_other_hits{0};
     // tessellation functions (LS/HS/DS, mesh) compiled in the background in play (PS4_GNM_TESS_ASYNC): not in
     // the library store, so their draws waited or took the compute tessellator; 0 after a complete preparation
     std::atomic<uint64_t> live_tess{0};
@@ -1401,6 +1415,11 @@ struct CompileStats {
     std::atomic<uint64_t> live_gcn{0}, live_gcn_tess{0};
 };
 CompileStats g_compile;
+// The warm-up runs the renderer's own tessellation pipeline code (PrebuildTessPipelines): what it creates is not made in a frame.
+std::atomic<bool> g_prebuilding{false};
+inline void CountInFrameOther() {
+    if (!g_prebuilding.load(std::memory_order_relaxed)) g_compile.inframe_other++; // (a tessellation, geometry or mesh pipeline made in the frame: the release gate counts it)
+}
 
 // The preparation's tessellation set translations (ps4_gnm_tess_ready.h), for play's sets.
 struct TessReadyOps {
@@ -1515,17 +1534,24 @@ std::string GateLine(uint64_t* live) {
     const uint64_t in_frame_us = g_compile.lib_sync.us.load() + g_compile.pso_sync.us.load() +
                                  g_compile.cpso_sync.us.load() + g_compile.kernel_wait.us.load() + g_pso_wait.total_us.load() +
                                  g_compile.live_tess_sets_us.load();
-    char b[600];
+    char b[900];
     snprintf(b, sizeof(b),
              "[gnm-gate] live=%llu live_libs=%llu live_render=%llu live_compute=%llu live_tess=%llu live_tess_sets=%llu "
              "live_gcn=%llu live_gcn_tess=%llu ready_libs=%llu ready_tess_sets=%llu "
-             "skipped_draws=%llu compile_ms_in_frames=%.0f pso_waits=%llu pso_waits_met=%llu verdict=%s",
+             "skipped_draws=%llu compile_ms_in_frames=%.0f pso_waits=%llu pso_waits_met=%llu "
+             "inframe_pipelines=%llu inframe_render=%llu inframe_compute=%llu inframe_other=%llu prebuilt=%zu prebuilt_hits=%llu "
+             "prebuilt_other=%llu prebuilt_other_hits=%llu verdict=%s",
              (unsigned long long)all, (unsigned long long)libs, (unsigned long long)render,
              (unsigned long long)compute, (unsigned long long)tess, (unsigned long long)sets, (unsigned long long)gcn,
              (unsigned long long)gcn_tess, (unsigned long long)(g_compile.lib_prewarmed.load() + g_compile.lib_store.n.load()),
              (unsigned long long)g_compile.tess_sets_prepared.load(),
              (unsigned long long)SkippedFor(SkipReason::PendingCompile), in_frame_us / 1000.0,
              (unsigned long long)g_pso_wait.waits.load(), (unsigned long long)g_pso_wait.met.load(),
+             (unsigned long long)(g_compile.pso_sync.n.load() + g_compile.cpso_sync.n.load() + g_compile.inframe_other.load()),
+             (unsigned long long)g_compile.pso_sync.n.load(), (unsigned long long)g_compile.cpso_sync.n.load(),
+             (unsigned long long)g_compile.inframe_other.load(), S.prebuilt.Size(),
+             (unsigned long long)(g_compile.prebuilt_render_hits.load() + g_compile.prebuilt_compute_hits.load()),
+             (unsigned long long)g_compile.prebuilt_other.load(), (unsigned long long)g_compile.prebuilt_other_hits.load(),
              all ? "FAIL" : "PASS");
     if (live) *live = all;
     return b;
@@ -3837,6 +3863,12 @@ bool PrepareOff() {
     return (e && strcmp(e, "1") == 0) || !ps4gnm_lib_store::Enabled();
 }
 
+// PS4_GNM_NO_PREBUILT=1: the warm-up does not create the pipeline objects (they are created at the first draw, as before).
+bool PrebuiltOff() {
+    const char* e = getenv("PS4_GNM_NO_PREBUILT");
+    return e && strcmp(e, "1") == 0;
+}
+
 // ---- Threads of the work before play (ps4_gnm_prepare_threads.h): no fixed number, per machine ----
 std::atomic<unsigned> g_learned_threads{0}; // the best count a phase of this process found
 
@@ -4218,6 +4250,16 @@ bool RecordedMeshText(const GcnTessShaderSet& t, std::string* src);
 ps4gnm_prepare::Progress PrepareMeshTexts(const std::vector<std::string>& texts, unsigned jobs,
                                           const std::function<void(const ps4gnm_prepare::Progress&)>& tick);
 
+// A recorded tessellation set the preparation translated: its stages' translations stay until the tessellation pipelines
+// are made (PrebuildTessPipelines, which frees them).
+struct TessWarmSet {
+    ps4gnm_guest::Id ids[3];
+    uint8_t mode = 0;
+    gcn_shader* sh[3] = {nullptr, nullptr, nullptr};
+    uint64_t addr[3] = {0, 0, 0};
+};
+size_t PrebuildTessPipelines(const ps4gnm_guest::Contents& c, std::vector<TessWarmSet>& sets);
+
 // PS4_GNM_TESS_DIAG=1: one line per recorded tessellation set that does not translate (its shaders' addresses,
 // program hashes, tessellation state, why), to tell a translator gap from a record without state.
 static bool TessDiag() {
@@ -4246,6 +4288,17 @@ void PrepareTessSets() {
     const pg::Contents c = g_guest.Snapshot();
     std::unordered_map<pg::Id, const pg::Shader*, pg::IdHash> by_id;
     for (const pg::Shader& s : c.shaders) by_id[s.id] = &s;
+    // the sets with a recorded pipeline: their translations stay for PrebuildTessPipelines
+    std::unordered_set<pg::Id, pg::IdHash> with_pipes;
+    std::vector<TessWarmSet> warm;
+    if (!PrebuiltOff())
+        for (const pg::Pipeline& q : c.pipelines) {
+            pg::Id l, h, d, x;
+            uint8_t m = 0;
+            const char* t = nullptr;
+            size_t tn = 0;
+            if (pg::ParseTessPipe(q, &l, &h, &d, &m, &x, &t, &tn)) with_pipes.insert(pg::TessSet(l, h, d, m).id);
+        }
     std::vector<uint8_t> pack;
     std::unordered_set<uint64_t> queued;
     size_t sets = 0, failed = 0, stored = 0, missing = 0, untranslated = 0, unset = 0, known_failed = 0, stale_stages = 0;
@@ -4340,6 +4393,17 @@ void PrepareTessSets() {
         }
         gcn_free_tess_shaders_msl(&tset);
         gcn_tess_msl_free(job);
+        if (ok && with_pipes.count(p.id)) {
+            TessWarmSet w;
+            w.mode = mode;
+            for (int i = 0; i < 3; ++i) {
+                w.ids[i] = ids[i];
+                w.sh[i] = sh[i];
+                w.addr[i] = by_id[ids[i]]->code_addr;
+                sh[i] = nullptr; // kept
+            }
+            warm.push_back(w);
+        }
         for (gcn_shader* x : sh)
             if (x) gcn_shader_destroy(x);
         if (!ok) {
@@ -4398,7 +4462,10 @@ void PrepareTessSets() {
         }
     }
     if (lone) fprintf(stderr, "[gnm-guest] %zu recorded tessellation stages of no recorded set translated into the GCN cache\n", lone);
-    if (!sets && !known_failed && !stale) return;
+    if (!sets && !known_failed && !stale) {
+        PrebuildTessPipelines(c, warm); // (frees)
+        return;
+    }
     if (TessPrepKeep())
         fprintf(stderr, "[gnm-tess] %zu set translations kept for play (%zu in all, %.1f MiB)\n", kept, g_tess_ready.Size(),
                 g_tess_ready.Bytes() / 1048576.0);
@@ -4419,6 +4486,8 @@ void PrepareTessSets() {
         fprintf(stderr, "[gnm-tess] recorded mesh functions: %zu in the store, %zu compiled into it before play, %zu failed\n",
                 mp.present, mp.stored, mp.failed);
     }
+    // the tessellation pipelines of those sets, now that their functions are in the store
+    PrebuildTessPipelines(c, warm);
 }
 
 // The recorded pipelines as this build names their shaders (ps4_gnm_pipeline_state.h), those needed first
@@ -4521,7 +4590,8 @@ void PreparePipelines() {
     {
         TunedPhase tp("pipelines");
         PreparePhase("pipelines", g_prep.pipelines_phase, [&](auto tick) {
-            return ps4gnm_prepare::RunPipelines(S.dev, states, 0, tick, &built, &refused, tp.ctl.get());
+            return ps4gnm_prepare::RunPipelines(S.dev, states, 0, tick, &built, &refused, tp.ctl.get(),
+                                                PrebuiltOff() ? nullptr : &S.prebuilt);
         });
     }
     if (!refused.empty()) {
@@ -4881,6 +4951,28 @@ std::string FinalMsl(const gcn_shader* sh, uint32_t hw, std::string* twin) {
     return FinalMslStr(gcn_shader_msl(sh), hw == GCN_HW_VS, hw, twin);
 }
 
+// PS4_GNM_GCN_AHEAD_MSL=1 (ps4_gnm_ahead_msl.h): the read-ahead threads make the final texts of what they rebuild.
+// Not with the twin check (its draws need the text without lean barriers too).
+bool AheadMslOn() {
+    static const bool on = [] {
+        const char* e = getenv("PS4_GNM_GCN_AHEAD_MSL");
+        return e && !strcmp(e, "1") && !TwinCheckOn();
+    }();
+    return on;
+}
+ps4gnm::AheadTexts& AheadMsl() {
+    static ps4gnm::AheadTexts& t = *new ps4gnm::AheadTexts;
+    return t;
+}
+// On a read-ahead thread (ps4gnm_shader_cache::SetAheadHook): the stages FinishShader makes a text for.
+void AheadMslHook(const gcn_shader* sh, uint32_t hw, uint32_t sw) {
+    const bool standalone = (hw == GCN_HW_VS && sw == GCN_SW_VERTEX) || hw == GCN_HW_PS || hw == GCN_HW_CS;
+    if (!standalone || !sh) return;
+    const ps4gnm::AheadTexts::Name n = ps4gnm::AheadTexts::NameOf(gcn_shader_msl(sh), hw);
+    if (!AheadMsl().Wanted(n)) return;
+    AheadMsl().Put(n, FinalMsl(sh, hw), clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+}
+
 // The function a pipeline is built with (encoder thread): the shader's own, or the one compiled
 // from MSL after its stored function failed in a pipeline.
 id<MTLFunction> PipelineFn(const Shader* s) {
@@ -5011,8 +5103,11 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
     // Linking with other stages and RectList shaders need a vertex shader's SPIR-V; those of
     // pixel and compute shaders are not needed again.
     if (hw != GCN_HW_VS) gcn_shader_release_code(sh, 0);
+    const double msl_t0 = CFAbsoluteTimeGetCurrent();
     std::string twin;
-    const std::string msl_str = FinalMsl(sh, hw, TwinCheckOn() ? &twin : nullptr);
+    std::string msl_str;
+    if (!(AheadMslOn() && AheadMsl().Take(ps4gnm::AheadTexts::NameOf(gcn_shader_msl(sh), hw), &msl_str)))
+        msl_str = FinalMsl(sh, hw, TwinCheckOn() ? &twin : nullptr);
     if (!twin.empty()) s->twin_msl = std::make_shared<const std::string>(std::move(twin));
     const char* msl = msl_str.c_str();
     DumpMsl(s, msl);
@@ -5024,6 +5119,7 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
     const uint64_t mh = s->lib_key.h1;
     s->msl_hash = mh;
     s->fail_key = fail_key;
+    g_hitch.msl_ms += (CFAbsoluteTimeGetCurrent() - msl_t0) * 1000.0;
     // The function, in this order: built earlier in the session, made ready by the warm-up, loaded
     // from the library store (about a millisecond, no compiler), compiled from the MSL.
     id<MTLLibrary> lib = nil;
@@ -11017,6 +11113,17 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
     const uint64_t stable = Fnv(stable_key.data(), stable_key.size());
     const bool known = S.known_psos.count(stable) != 0, archived = ps4gnm_pso_archive::Contains(stable),
                closed = ps4gnm_pso_archive::InClosedFile(stable);
+    // made before play from the archive: no pipeline is created in the frame
+    if (auto pb = S.prebuilt.render.find(stable); pb != S.prebuilt.render.end()) {
+        const ps4gnm_guest::Pipeline guest = GuestPipeline('r', vs, ps, stable_key.data() + 16, stable_key.size() - 16);
+        NoteGuestPipeline(guest);
+        if (!known) RememberPipeline(stable);
+        RecordPipelineState(stable_key.data(), stable_key.size());
+        g_guest.SetFailed(guest.id, false);
+        g_compile.prebuilt_render_hits++;
+        S.gfx_pipes[key] = pb->second;
+        return pb->second;
+    }
     static const bool trust_list = [] {
         const char* e = getenv("PS4_GNM_PSO_TRUST_LIST");
         return e && e[0] == '1';
@@ -11694,6 +11801,7 @@ const TessPipelineState* MakeMeshTessPipeline(const std::string& key, TessShader
         d.rasterizationEnabled = !rs.raster.rasterizer_discard;
         NSError* err = nil;
         ps4gnm_compile::Scope in_frame;
+    CountInFrameOther();
         id<MTLRenderPipelineState> pso = [S.dev newRenderPipelineStateWithMeshDescriptor:d
                                                                                  options:MTLPipelineOptionNone
                                                                               reflection:nil
@@ -11854,13 +11962,68 @@ void NoteLiveTessSet(const Shader* ls, const Shader* hs, const Shader* vs, uint3
             on && vs->guest && g_guest.Known(vs->guest), how.c_str());
 }
 
+// ---- Tessellation pipelines made before play ----
+// A tessellation draw's pipelines (LS and HS compute pipelines, the render or mesh pipeline of the domain shader and the
+// pixel shader) depend on the draw's state, so they are named by the guest ids of their shaders and the state bytes
+// (ps4gnm_guest::TessPipe, recorded in guest.rec and shipped in the lists). The warm-up (PrebuildTessPipelines) runs
+// GetTessPipelinesImpl for every record and keeps what it made; GetTessPipelines takes it at the first draw.
+
+// The state of a draw's tessellation pipeline as ps4_gnm_tess_pipe.h holds it.
+ps4gnm_tess_pipe::State TessStateOf(const RenderState& rs, const uint32_t color_fmt[8], const uint32_t write_mask[8],
+                                    uint32_t depth_fmt, uint32_t samples, bool alpha_to_cov) {
+    ps4gnm_tess_pipe::State s;
+    for (int i = 0; i < 8; ++i) {
+        s.color_fmt[i] = color_fmt[i];
+        if (!color_fmt[i]) continue;
+        s.write_mask[i] = write_mask[i];
+        const BlendState& b = rs.blend[i];
+        const uint32_t bl[7] = {b.enable, b.src_rgb, b.dst_rgb, b.op_rgb, b.src_alpha, b.dst_alpha, b.op_alpha};
+        memcpy(s.blend[i], bl, sizeof(bl));
+    }
+    s.depth_fmt = depth_fmt;
+    s.samples = samples;
+    s.alpha_to_coverage = alpha_to_cov;
+    s.discard = rs.raster.rasterizer_discard;
+    return s;
+}
+
+static ps4gnm_tess_pipe::Table<TessPipelineState>& s_tess_prebuilt = *new ps4gnm_tess_pipe::Table<TessPipelineState>;
+
+// The guest record of a tessellation pipeline as the draw asks for it; none (id 0) without guest ids.
+ps4gnm_guest::Pipeline TessPipeRecord(const Shader* ls, const Shader* hs, const Shader* ds, const Shader* ps, uint32_t index_mode,
+                                      const RenderState& rs, const uint32_t color_fmt[8], const uint32_t write_mask[8],
+                                      uint32_t depth_fmt, uint32_t samples, bool alpha_to_cov) {
+    if (!ls || !hs || !ds || !ls->guest || !hs->guest || !ds->guest || (ps && !ps->guest)) return {};
+    const std::string tail = ps4gnm_tess_pipe::Encode(TessStateOf(rs, color_fmt, write_mask, depth_fmt, samples, alpha_to_cov));
+    return ps4gnm_guest::TessPipe(ls->guest, hs->guest, ds->guest, (uint8_t)(index_mode < 3 ? index_mode : 0),
+                                  ps ? ps->guest : ps4gnm_guest::Id{}, tail.data(), tail.size());
+}
+
+// What the warm-up made for this draw's pipeline, or nullptr. A hit does the record keeping the build does.
+const TessPipelineState* TakePrebuiltTess(const Shader* ls, const Shader* hs, const Shader* ds, const Shader* ps,
+                                          const RenderState& rs, const uint32_t color_fmt[8], const uint32_t write_mask[8],
+                                          uint32_t depth_fmt, uint32_t samples, bool alpha_to_cov, uint32_t index_mode) {
+    if (s_tess_prebuilt.Empty() || PrebuiltOff()) return nullptr;
+    for (int i = 0; i < 8; ++i)
+        if (color_fmt[i] && (rs.blend[i].unsupported || rs.blend[i].dual_source)) return nullptr; // (not in the key)
+    const ps4gnm_guest::Pipeline p =
+        TessPipeRecord(ls, hs, ds, ps, index_mode, rs, color_fmt, write_mask, depth_fmt, samples, alpha_to_cov);
+    if (!p.id) return nullptr;
+    TessPipelineState* got = s_tess_prebuilt.Take(p.id, ps ? ps->msl_hash : 0);
+    if (!got) return nullptr;
+    NoteGuestPipeline(ps4gnm_guest::TessSet(ls->guest, hs->guest, ds->guest, (uint8_t)(index_mode < 3 ? index_mode : 0)));
+    NoteGuestPipeline(p);
+    g_compile.prebuilt_other_hits++;
+    return got;
+}
+
 // *compiling (optional): nullptr because a function is still compiling in the background (PS4_GNM_TESS_ASYNC),
 // not because the set failed.
-const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Shader* ps,
-                                          const RenderState& rs, const uint32_t color_fmt[8],
-                                          const uint32_t write_mask[8], uint32_t depth_fmt,
-                                          uint32_t samples, bool alpha_to_cov, uint32_t index_mode,
-                                          bool* compiling = nullptr) {
+const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs, Shader* ps,
+                                              const RenderState& rs, const uint32_t color_fmt[8],
+                                              const uint32_t write_mask[8], uint32_t depth_fmt,
+                                              uint32_t samples, bool alpha_to_cov, uint32_t index_mode,
+                                              bool* compiling) {
     if (compiling) *compiling = false;
     if (!ls || !hs || !vs) return nullptr;
 
@@ -11890,6 +12053,12 @@ const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Sh
     auto pit = s_tess_pipelines.find(key);
     if (pit != s_tess_pipelines.end()) {
         return pit->second.ds_ps_pso ? &pit->second : nullptr;
+    }
+    // made before play (PrebuildTessPipelines): no function, no pipeline is made here
+    if (!g_prebuilding.load(std::memory_order_relaxed)) {
+        if (const TessPipelineState* pb =
+                TakePrebuiltTess(ls, hs, vs, ps, rs, color_fmt, write_mask, depth_fmt, samples, alpha_to_cov, index_mode))
+            return &s_tess_pipelines.emplace(key, *pb).first->second;
     }
 
     const uint64_t sh_ids[3] = {ls->uid, hs->uid, vs->uid};
@@ -12000,6 +12169,7 @@ const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Sh
     ps4gnm_compile::Scope in_frame;
     MTLComputePipelineDescriptor* ls_desc = [[MTLComputePipelineDescriptor alloc] init];
     ls_desc.computeFunction = ls_fn;
+    CountInFrameOther();
     id<MTLComputePipelineState> ls_pso =
         [S.dev newComputePipelineStateWithDescriptor:ls_desc
                                              options:MTLPipelineOptionNone
@@ -12027,6 +12197,7 @@ const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Sh
     err = nil;
     MTLComputePipelineDescriptor* hs_desc = [[MTLComputePipelineDescriptor alloc] init];
     hs_desc.computeFunction = tsh.hs_fn;
+    CountInFrameOther();
     id<MTLComputePipelineState> hs_pso = [S.dev newComputePipelineStateWithDescriptor:hs_desc
                                                                                options:MTLPipelineOptionNone
                                                                             reflection:nil
@@ -12104,6 +12275,7 @@ const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Sh
     }
 
     err = nil;
+    CountInFrameOther();
     id<MTLRenderPipelineState> ds_ps_pso = [S.dev newRenderPipelineStateWithDescriptor:d error:&err];
     if (!ds_ps_pso && ps && ReplaceStoredFns(nullptr, ps)) {
         d.fragmentFunction = PipelineFn(ps);
@@ -12163,6 +12335,132 @@ const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Sh
     if (bridge) g_tess_async.bridged_draws.fetch_add(1, std::memory_order_relaxed);
     auto ins = pipes.emplace(key, out);
     return &ins.first->second;
+}
+
+// The pipelines of a tessellation draw. A new one is written to the guest record (once per state) so that the next start's
+// warm-up makes it (PrebuildTessPipelines); one the warm-up made is taken by TakePrebuiltTess.
+const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Shader* ps,
+                                          const RenderState& rs, const uint32_t color_fmt[8],
+                                          const uint32_t write_mask[8], uint32_t depth_fmt,
+                                          uint32_t samples, bool alpha_to_cov, uint32_t index_mode,
+                                          bool* compiling = nullptr) {
+    const size_t before = s_tess_pipelines.size() + s_tess_bridge.size();
+    const TessPipelineState* r =
+        GetTessPipelinesImpl(ls, hs, vs, ps, rs, color_fmt, write_mask, depth_fmt, samples, alpha_to_cov, index_mode, compiling);
+    if (r && s_tess_pipelines.size() + s_tess_bridge.size() != before)
+        NoteGuestPipeline(TessPipeRecord(ls, hs, vs, ps, index_mode, rs, color_fmt, write_mask, depth_fmt, samples, alpha_to_cov));
+    return r;
+}
+
+// Before play, after PrepareTessSets: every recorded tessellation pipeline of a set that translated is made (the LS and
+// HS compute pipelines and the render or mesh pipeline, by GetTessPipelinesImpl itself, on stand-in shaders that carry the
+// record's ids and the translations the preparation made) and kept by its record id. Nothing is counted as made in a frame.
+// Consumes (frees) the sets' translations. Returns the pipelines made.
+size_t PrebuildTessPipelines(const ps4gnm_guest::Contents& c, std::vector<TessWarmSet>& sets) {
+    namespace pg = ps4gnm_guest;
+    namespace ls = ps4gnm_lib_store;
+    size_t made = 0, failed = 0, records = 0, no_ps = 0, waiting = 0;
+    const double t0 = CFAbsoluteTimeGetCurrent();
+    struct Stand {
+        std::unique_ptr<Shader> sh[3];
+    };
+    std::unordered_map<pg::Id, Stand, pg::IdHash> stands; // by set id
+    std::unordered_map<pg::Id, std::unique_ptr<Shader>, pg::IdHash> pixels;
+    std::unordered_map<pg::Id, const TessWarmSet*, pg::IdHash> by_id;
+    for (const TessWarmSet& w : sets) by_id[pg::TessSet(w.ids[0], w.ids[1], w.ids[2], w.mode).id] = &w;
+    const auto texts = c.texts.find(g_guest.abi());
+    if (!PrebuiltOff() && !by_id.empty()) {
+        g_prebuilding = true;
+        for (const pg::Pipeline& p : c.pipelines) {
+            pg::Id lid, hid, did, pid;
+            uint8_t mode = 0;
+            const char* tail = nullptr;
+            size_t tail_n = 0;
+            if (!pg::ParseTessPipe(p, &lid, &hid, &did, &mode, &pid, &tail, &tail_n)) continue;
+            auto w = by_id.find(pg::TessSet(lid, hid, did, mode).id);
+            if (w == by_id.end() || s_tess_prebuilt.Has(p.id)) continue;
+            ++records;
+            ps4gnm_tess_pipe::State state;
+            if (!ps4gnm_tess_pipe::Parse(tail, tail_n, &state)) continue;
+            RenderState rs;
+            uint32_t color_fmt[8], write_mask[8];
+            for (int i = 0; i < 8; ++i) {
+                color_fmt[i] = state.color_fmt[i];
+                write_mask[i] = state.write_mask[i];
+                if (!color_fmt[i]) continue;
+                BlendState& b = rs.blend[i];
+                b.enable = state.blend[i][0] != 0;
+                b.src_rgb = state.blend[i][1];
+                b.dst_rgb = state.blend[i][2];
+                b.op_rgb = state.blend[i][3];
+                b.src_alpha = state.blend[i][4];
+                b.dst_alpha = state.blend[i][5];
+                b.op_alpha = state.blend[i][6];
+            }
+            rs.raster.rasterizer_discard = state.discard != 0;
+            const uint32_t depth_fmt = state.depth_fmt, samples = state.samples;
+            const bool a2c = state.alpha_to_coverage != 0;
+            Stand& st = stands[pg::TessSet(lid, hid, did, mode).id];
+            if (!st.sh[0]) {
+                for (int i = 0; i < 3; ++i) {
+                    st.sh[i] = std::make_unique<Shader>();
+                    st.sh[i]->sh = w->second->sh[i];
+                    st.sh[i]->code_addr = w->second->addr[i];
+                    st.sh[i]->uid = S.next_uid++;
+                    st.sh[i]->guest = w->second->ids[i];
+                }
+            }
+            Shader* px = nullptr;
+            uint64_t ps_msl = 0;
+            if (pid) {
+                auto& slot = pixels[pid];
+                if (!slot && texts != c.texts.end()) {
+                    auto tk = texts->second.find(pid);
+                    if (tk != texts->second.end() && tk->second.stage == ls::kFragment) {
+                        const ls::Key k{tk->second.h1, tk->second.h2, tk->second.len};
+                        if (id<MTLFunction> fn = ls::Load(k, ls::kFragment, nullptr)) {
+                            slot = std::make_unique<Shader>();
+                            slot->fn = fn;
+                            slot->msl_hash = k.h1;
+                            slot->lib_key = k;
+                            slot->lib_stage = ls::kFragment;
+                            slot->from_store = true;
+                            slot->uid = S.next_uid++;
+                            slot->guest = pid;
+                        }
+                    }
+                }
+                px = slot.get();
+                if (!px) {
+                    ++no_ps;
+                    continue;
+                }
+                ps_msl = px->msl_hash;
+            }
+            bool compiling = false;
+            const TessPipelineState* r = GetTessPipelinesImpl(st.sh[0].get(), st.sh[1].get(), st.sh[2].get(), px, rs, color_fmt,
+                                                              write_mask, depth_fmt, samples, a2c, mode, &compiling);
+            if (r && r->ds_ps_pso) {
+                s_tess_prebuilt.Put(p.id, *r, ps_msl);
+                ++made;
+            } else if (compiling) {
+                ++waiting;
+            } else {
+                ++failed;
+            }
+        }
+        g_prebuilding = false;
+    }
+    g_compile.prebuilt_other += made;
+    for (TessWarmSet& w : sets)
+        for (gcn_shader* x : w.sh)
+            if (x) gcn_shader_destroy(x);
+    sets.clear();
+    if (records)
+        fprintf(stderr, "[gnm-tess] %zu of %zu recorded tessellation pipelines made before play in %.2f s (%zu failed, %zu without "
+                        "their pixel shader, %zu still compiling)\n",
+                made, records, CFAbsoluteTimeGetCurrent() - t0, failed, no_ps, waiting);
+    return made;
 }
 
 // A stage of a geometry shader set, compiled once a draw needs it.
@@ -12344,6 +12642,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     ps4gnm_compile::Scope in_frame;
     MTLComputePipelineDescriptor* es_desc = [[MTLComputePipelineDescriptor alloc] init];
     es_desc.computeFunction = es_fn;
+    CountInFrameOther();
     id<MTLComputePipelineState> es_pso =
         [S.dev newComputePipelineStateWithDescriptor:es_desc
                                              options:MTLPipelineOptionNone
@@ -12357,6 +12656,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     }
 
     err = nil;
+    CountInFrameOther();
     id<MTLComputePipelineState> gs_pso = [S.dev newComputePipelineStateWithFunction:gsh.gs.fn error:&err];
     if (!gs_pso) {
         RLog("pso-fail", "GS compute pipeline failed: %s",
@@ -12396,6 +12696,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     d.rasterizationEnabled = !rs.raster.rasterizer_discard;
 
     err = nil;
+    CountInFrameOther();
     id<MTLRenderPipelineState> vs_ps_pso = [S.dev newRenderPipelineStateWithDescriptor:d error:&err];
     if (!vs_ps_pso && ps && ReplaceStoredFns(nullptr, ps)) {
         d.fragmentFunction = PipelineFn(ps);
@@ -14196,6 +14497,14 @@ bool Init(GuestContext* ctx) {
             if (ps4gnm_pso_archive::Open(S.dev, S.msl_cache_dir, budget)) ps4gnm_pso_archive::StartPeriodicSave(300);
         }
         ps4gnm_shader_cache::Start(S.profile, S.msl);
+        if (AheadMslOn()) {
+            if (ps4gnm_shader_cache::AheadEnabled()) {
+                ps4gnm_shader_cache::SetAheadHook(AheadMslHook);
+                fprintf(stderr, "[gnm-draw] PS4_GNM_GCN_AHEAD_MSL: the read-ahead makes final MSL texts\n");
+            } else {
+                fprintf(stderr, "[gnm-draw] PS4_GNM_GCN_AHEAD_MSL needs PS4_GNM_GCN_AHEAD=1; off\n");
+            }
+        }
         // (named as a file of the translation cache: it goes when the cache of this build goes)
         if (ExpansionsMode() != Expansions::Off && !ps4gnm_shader_cache::Dir().empty())
             fprintf(stderr, "[gnm-draw] triangle expansions: %zu pairs known from earlier sessions\n",
@@ -15607,11 +15916,14 @@ struct DrawRec {
     StageImages vs_img, ps_img;
     StageImages ls_es_img, hs_gs_img;
     std::unique_ptr<FillCheck> check; // PS4_GNM_FILL_HLE=3
+    bool unjit = false;              // PS4_GNM_UNJITTER: draw without the frame's projection jitter (unjit_x/y, NDC)
+    float unjit_x = 0.f, unjit_y = 0.f;
     // ready for the next draw, keeping the capacity of the vectors. Draw() sets everything else
     // (rs is reset by DecodeRenderState, regs entirely written by Capture).
     void Recycle() {
         args = DrawArgs{};
         trace = false;
+        unjit = false;
         vs = ps = nullptr;
         vs_addr = ps_addr = 0;
         memset(vs_ud, 0, sizeof(vs_ud));
@@ -15640,6 +15952,82 @@ struct DrawRec {
     }
 };
 void DrawEncode(DrawRec& r);
+
+// PS4_GNM_UNJITTER / PS4_GNM_UNJITTER_SRC (ps4_gnm_unjitter.h): for a listed draw, the frame's jitter from the VS's
+// source buffer, read now (the CP's view of guest memory); DrawEncode moves the viewport back by it.
+static const ps4gnm::UnjitterWords& Unjitter() {
+    static const ps4gnm::UnjitterWords w = [] {
+        ps4gnm::UnjitterWords u = ps4gnm::ParseUnjitter(getenv("PS4_GNM_UNJITTER"), getenv("PS4_GNM_UNJITTER_SRC"));
+        if (getenv("PS4_GNM_UNJITTER"))
+            fprintf(stderr, "[gnm-unjitter] %zu draw keys, source %s: %s\n", u.keys.size(),
+                    getenv("PS4_GNM_UNJITTER_SRC") ? getenv("PS4_GNM_UNJITTER_SRC") : "(none)", u.On() ? "on" : "off (no valid source)");
+        return u;
+    }();
+    return w;
+}
+static std::atomic<uint64_t> g_unjit_draws{0}, g_unjit_missed{0};
+static void UnjitterTake(DrawRec& r) {
+    const ps4gnm::UnjitterWords& w = Unjitter();
+    if (!w.On() || r.stage_mode != 0 || !r.vs || !w.Wants(r.vs->info.pgm_hash, r.args.count)) return;
+    uint32_t v[4];
+    gcn_buffer_desc d{};
+    const Shader* s = r.vs;
+    bool ok = false;
+    for (uint32_t i = w.buf_size ? 0 : w.buf; i < s->bufs.size() && (w.buf_size || i == w.buf); ++i) {
+        if (s->bufs[i].type != GCN_BUFFER_GUEST || !gcn_shader_fetch_buffer_sharp(s->sh, i, r.vs_flat.data(), s->code_addr, v))
+            continue;
+        gcn_decode_buffer(v, &d);
+        if (w.buf_size && d.size_bytes != w.buf_size) continue;
+        ok = d.base_address && d.size_bytes >= 4 && d.base_address + d.size_bytes <= S.ctx->mem_size && !(d.base_address & 3);
+        break;
+    }
+    if (ok) ok = ps4gnm::JitterFromWords(w, (const float*)(S.ctx->mem_base + d.base_address), d.size_bytes / 4, &r.unjit_x, &r.unjit_y);
+    r.unjit = ok;
+    const uint64_t n = (ok ? g_unjit_draws : g_unjit_missed).fetch_add(1, std::memory_order_relaxed);
+    // per key: its first draw and its first draw without a jitter source (under a lock: draws may be recorded on more than one thread)
+    static std::mutex seen_mu;
+    static std::vector<std::pair<uint64_t, uint32_t>> seen;
+    const uint64_t kkey = (s->info.pgm_hash << 1) | (ok ? 1u : 0u);
+    bool first = true;
+    {
+        std::lock_guard<std::mutex> lk(seen_mu);
+        for (const auto& e : seen) first = first && !(e.first == kkey && e.second == r.args.count);
+        if (first) seen.emplace_back(kkey, r.args.count);
+    }
+    if (first || n < 4 || (n & (n - 1)) == 0) // the first of each key, the first few, then at powers of two
+        fprintf(stderr, "[gnm-unjitter] %s vs 0x%llx count %u (#%llu)%s jitter %.6f %.6f NDC at present %llu\n",
+                ok ? "draw" : "left jittered", (unsigned long long)s->info.pgm_hash, r.args.count, (unsigned long long)n + 1,
+                ok ? (first ? " first of this key;" : "") : " no jitter source;", r.unjit_x, r.unjit_y,
+                (unsigned long long)S.present_idx);
+}
+
+// PS4_GNM_DECAL_BIAS (ps4_gnm_decal_bias.h): a listed decal draw gets a depth bias toward the camera (its render state,
+// decoded for this draw, is changed; the encoder sets the bias as for a game's own polygon offset).
+static void DecalBiasTake(DrawRec& r) {
+    static const ps4gnm::DecalBiasWords w = [] {
+        ps4gnm::DecalBiasWords d = ps4gnm::ParseDecalBias(getenv("PS4_GNM_DECAL_BIAS"));
+        if (getenv("PS4_GNM_DECAL_BIAS")) fprintf(stderr, "[gnm-decal-bias] %zu draw keys\n", d.keys.size());
+        return d;
+    }();
+    if (!w.On() || !r.vs) return;
+    const ps4gnm::DecalBiasKey* k = w.Find(r.vs->info.pgm_hash, r.args.count);
+    if (!k) return;
+    RasterState& rr = r.rs.raster;
+    const bool ok = ps4gnm::ApplyDecalBias(*k, r.rs.ds.depth_compare, r.rs.ds.depth_test, &rr.depth_bias, &rr.bias_constant,
+                                           &rr.bias_slope);
+    // the first draw of each key and outcome
+    static std::mutex seen_mu;
+    static std::vector<std::pair<const ps4gnm::DecalBiasKey*, bool>> seen;
+    {
+        std::lock_guard<std::mutex> lk(seen_mu);
+        for (const auto& e : seen)
+            if (e.first == k && e.second == ok) return;
+        seen.emplace_back(k, ok);
+    }
+    fprintf(stderr, "[gnm-decal-bias] vs 0x%llx count %u: %s (depth test %d, compare %u; bias %.2f slope %.2f) at present %llu\n",
+            (unsigned long long)r.vs->info.pgm_hash, r.args.count, ok ? "biased toward the camera" : "left as it is",
+            (int)r.rs.ds.depth_test, r.rs.ds.depth_compare, rr.bias_constant, rr.bias_slope, (unsigned long long)S.present_idx);
+}
 
 // CP thread, as the last thing before the draw is queued (r is complete): PS4_GNM_PAR's ticket for
 // the slots of a triangle-expanded draw, where a worker would read what the encoder would.
@@ -16312,6 +16700,8 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             if (ps) cap::NoteStage("ps", ps, ps_ud);
         }
         r.regs.Capture(regs);
+        UnjitterTake(r);
+        DecalBiasTake(r);
         table_read.armed = false; // DrawEncode ends it
         if (r.tri && !args.indirect_addr && r.stage_mode == 0)
             if (TriPrepPool* pool = ParPool()) QueueTriPrep(pool, r);
@@ -18697,6 +19087,12 @@ void DrawEncode(DrawRec& r) {
             vp.originX -= sx / 16.0;
             vp.originY -= sy / 16.0;
         }
+        if (r.unjit && !UnjitterViewport(&vp.originX, &vp.originY, vp.width, vp.height, r.unjit_x, r.unjit_y)) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 4)
+                fprintf(stderr, "[gnm-unjitter] vs 0x%llx count %u: jitter %.6f %.6f is more than a pixel at %.0fx%.0f; left jittered\n",
+                        (unsigned long long)r.vs->info.pgm_hash, r.args.count, r.unjit_x, r.unjit_y, vp.width, vp.height);
+        }
         if (sc.width == 0 || sc.height == 0) {
             RLog("scissor-empty", "%s: empty scissor (%u,%u %ux%u) on %ux%u target; skipped", args.name,
                  rs.scissor.x, rs.scissor.y, rs.scissor.width, rs.scissor.height, pw, ph);
@@ -20661,6 +21057,14 @@ void GmPlan(DispatchRec& r) {
 
 namespace {
 // A compute pipeline CsVariantFallback had built in the background (encoder thread), nil if none.
+// The compute pipeline of a shader (MSL hash, threads per group) made before play, or nil.
+id<MTLComputePipelineState> PrebuiltCompute(uint64_t msl_hash, uint64_t wg) {
+    if (S.prebuilt.compute.empty()) return nil;
+    const uint64_t ck[2] = {msl_hash, wg};
+    auto it = S.prebuilt.compute.find(Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull));
+    return it == S.prebuilt.compute.end() ? nil : it->second;
+}
+
 id<MTLComputePipelineState> TakeBgComputePso(uint64_t uid) {
     std::lock_guard<std::mutex> lk(S.async_mu);
     auto it = S.cs_pipes_bg.find(uid);
@@ -21562,6 +21966,18 @@ void DispatchEncode(DispatchRec*& rp) {
             pso = it->second;
         } else if (cs->pso_ready.load(std::memory_order_acquire) && (pso = TakeBgComputePso(cs->uid))) {
             S.cs_pipes[cs->uid] = pso; // built in the background (CsVariantFallback)
+        } else if (const uint64_t pwg = (uint64_t)std::max(1u, rt.cs.workgroup_size[0]) * std::max(1u, rt.cs.workgroup_size[1]) *
+                                        std::max(1u, rt.cs.workgroup_size[2]);
+                   (pso = PrebuiltCompute(cs->msl_hash, pwg))) {
+            // made before play from the archive (the key is the one below)
+            const uint64_t ck[2] = {cs->msl_hash, pwg};
+            const ps4gnm_guest::Pipeline guest = GuestPipeline('c', cs, nullptr, &pwg, sizeof(pwg));
+            NoteGuestPipeline(guest);
+            RecordPipelineState(ck, sizeof(ck));
+            g_guest.SetFailed(guest.id, false);
+            g_compile.prebuilt_compute_hits++;
+            S.cs_pipes[cs->uid] = pso;
+            cs->pso_ready.store(true, std::memory_order_release);
         } else {
             NSError* e = nil;
             // Ask the Metal compiler to fit the full GCN workgroup (up to 1024 threads); without
@@ -22495,12 +22911,12 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                     tl_last_gpu_ns = gpu_now;
                 }
                 if (dt > (long_ms > 0 && long_ms < 50.0 ? long_ms : 50.0))
-                    fprintf(stderr, "[gnm-draw] hitch: frame %.1f ms; shaders %u (%.1f ms: gcn %.1f, metal %.1f, lookup %.1f, fn %.1f), pipelines %u (%.1f ms), "
+                    fprintf(stderr, "[gnm-draw] hitch: frame %.1f ms at %.3f s; shaders %u (%.1f ms: gcn %.1f, metal %.1f, lookup %.1f, fn %.1f, msl %.1f), pipelines %u (%.1f ms), "
                                     "texture uploads %u (%.1f ms), gpu uploads %u, gpu waits %.1f ms, draws waiting for shaders %u, "
                                     "kernel waits %u (%.1f ms CP, %.1f ms encoder, longest %.1f ms 0x%llx); io %.1f, vm %.1f, mtlbuf %.1f, texlock %.1f, shader_fs %.1f ms; "
                                     "all CP work %.1f, all encoder work %.1f (%.1f CPU) ms; CP waiting for the encoder %.1f, "
                                     "textures made %.1f, hashed %.1f, copied %.1f, commits %.1f, expansions %.1f ms\n",
-                            dt, g_hitch.shaders, g_hitch.shader_ms, g_hitch.gcn_ms, g_hitch.mtl_ms, g_hitch.lookup_ms, g_hitch.fn_ms, g_hitch.psos, g_hitch.pso_ms, g_hitch.uploads,
+                            dt, ps4_event_clock_s(), g_hitch.shaders, g_hitch.shader_ms, g_hitch.gcn_ms, g_hitch.mtl_ms, g_hitch.lookup_ms, g_hitch.fn_ms, g_hitch.msl_ms, g_hitch.psos, g_hitch.pso_ms, g_hitch.uploads,
                             g_hitch.upload_ms, g_hitch.gpu_uploads, g_hitch.wait_ms, g_hitch.pending_draws, g_hitch.kernel_waits,
                             g_hitch.kernel_wait_ms, g_hitch.kernel_enc_wait_ms, g_hitch.kernel_enc_max_ms,
                             (unsigned long long)g_hitch.kernel_enc_max_addr, host_ms[PS4_HITCH_IO], host_ms[PS4_HITCH_VM],
@@ -22528,6 +22944,11 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                                 ">33ms %zu, >50ms %zu, >100ms %zu\n",
                         v.size(), pct(0.50), pct(0.95), pct(0.99), v.back(), over33, over50, over100);
                 ps4gnm_shader_cache::PrintStats();
+                if (AheadMslOn()) {
+                    const ps4gnm::AheadTexts::Stats a = AheadMsl().Get();
+                    fprintf(stderr, "[gnm-draw] ahead MSL texts: %llu made, %llu taken, %llu dropped, %zu waiting\n",
+                            (unsigned long long)a.made, (unsigned long long)a.taken, (unsigned long long)a.dropped, a.waiting);
+                }
                 PrintCompileStats();
                 intervals.clear();
             }

@@ -11,7 +11,7 @@ Prints counts, mean/p95 frame ms, and the mean ms of each part per cause."""
 import re, sys, collections
 
 R = {
-    "frame": r"hitch: frame ([\d.]+) ms",
+    "frame": r"hitch: frame ([\d.]+) ms", "at": r"hitch: frame [\d.]+ ms at ([\d.]+) s",
     "shaders": r"shaders \d+ \(([\d.]+) ms", "pipelines": r"pipelines \d+ \(([\d.]+) ms",
     "tex": r"texture uploads \d+ \(([\d.]+) ms", "io": r"; io ([\d.]+)", "vm": r", vm ([\d.]+)",
     "mtlbuf": r"mtlbuf ([\d.]+)", "cp": r"all CP work ([\d.]+)", "enc": r"all encoder work ([\d.]+)",

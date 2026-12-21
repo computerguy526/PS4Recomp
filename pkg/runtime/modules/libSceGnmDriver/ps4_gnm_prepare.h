@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -80,9 +81,19 @@ std::vector<uint8_t> MissingTexts(const std::string& msl_dir);
 // store holds into the open archive (ps4gnm_pso_archive::Open), skipping those it has. present also
 // counts the records whose shaders have no entry. built gets the stable hash of every one added, refused
 // (optional) of every one Metal did not make.
+// keep (optional): the pipeline OBJECTS too, by stable hash. Every pipeline the archive holds in an open file
+// is created again from it (MTLPipelineOptionFailOnBinaryArchiveMiss: a read, never a compile) and so is every
+// one built here; the renderer finds them at its first draw instead of creating them inside a frame. A
+// pipeline of a file that stays closed is not opened for it (that costs gigabytes) and gets no object.
+struct Prebuilt {
+    std::unordered_map<uint64_t, id<MTLRenderPipelineState>> render;
+    std::unordered_map<uint64_t, id<MTLComputePipelineState>> compute;
+    size_t Size() const { return render.size() + compute.size(); }
+};
 Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states, unsigned jobs,
                       const std::function<void(const Progress&)>& tick, std::vector<uint64_t>* built,
-                      std::vector<uint64_t>* refused = nullptr, ps4gnm_threads::Controller* ctl = nullptr);
+                      std::vector<uint64_t>* refused = nullptr, ps4gnm_threads::Controller* ctl = nullptr,
+                      Prebuilt* keep = nullptr);
 
 // The whole file; false (and out empty) if it cannot be read.
 bool ReadFile(const std::string& path, std::vector<uint8_t>* out);
