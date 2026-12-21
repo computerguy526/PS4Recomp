@@ -430,6 +430,20 @@ the shaders were prepared: frame time p95 33.3 ms, p99 41.7 ms, 1.2 % of frames 
 13.2 ms per frame of the 33.3 ms budget, peak memory 9.5 GB. MetalFX to 3840x2160 costs about 0.8 ms of GPU per
 frame and kept the 30 fps lock in an in-run on/off A/B (0.6 % late frames on, 0.8 % off).
 
+### Benchmarks (release mac-1.1.0)
+
+One M4 Pro MacBook Pro (24 GB, AC power, macOS 27), shaders prepared, scripted routes, single runs per arm. Changes per
+release are in [CHANGELOG.md](CHANGELOG.md).
+
+| Title | Route | Frame time p95 / p99 | Frames later than 33.3 ms | GPU per frame | Peak memory | Shaders compiled while playing |
+|---|---|---|---|---|---|---|
+| `CUSA02299` | 330 s through the city, 30 fps lock, MetalFX to 4K | 33.3 / 41.7 ms | 1.2 % | 13.2 ms | 9.5 GB | 0 |
+| `CUSA08034` | 175 s, same route as the previous release | 39.6 / 43.8 ms | 9.7 % (previous release 7.5-7.7 %) | see "Numbers" above | see "Numbers" above | 0 |
+
+`CUSA08034` against the previous fork release on the same route (A-B-A): within run-to-run noise; p99 and the worst
+frame were better (43.8 vs 43.8-47.9 ms, 167 vs 200-250 ms). A fresh clone built with the README steps only prepared
+both titles before the first frame and compiled no shader while playing.
+
 ## Contributing Guidelines
 
 - **English only**: All code comments, documentation, and commit messages must be written in English.
