@@ -279,3 +279,74 @@ func TestPlayGameFPSAuto(t *testing.T) {
 		t.Errorf("PS4_GPU_CORES: %s", out)
 	}
 }
+
+// TestSpiderManAsyncSnapshotOff: CUSA02299's compute-ring AO/GI chain reads its same-frame graphics
+// producers live; NHL fix 42's snapshots fed it last frame's surfaces (ghost AO edges at building bases in motion).
+// The profile must keep fix 42 off for this title only (the default stays on for NHL 24).
+func TestSpiderManAsyncSnapshotOff(t *testing.T) {
+	want := map[string]bool{"CUSA02299": true}
+	files, _ := filepath.Glob("../../profiles/*.env")
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		title := strings.TrimSuffix(filepath.Base(f), ".env")
+		has := false
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.TrimSpace(l) == "PS4_GNM_NO_ASYNC_SNAPSHOT=1" {
+				has = true
+			}
+		}
+		if has != want[title] {
+			t.Errorf("%s: PS4_GNM_NO_ASYNC_SNAPSHOT=1 present %v, want %v", title, has, want[title])
+		}
+	}
+}
+
+// TestSpiderManPackedArraysOn: CUSA02299's reflection images are BC arrays / cubes the game assembles from
+// RGBA32Uint level targets; without PS4_GNM_PACKED_ARRAYS=1 windows and glass go black. On for this title only.
+func TestSpiderManPackedArraysOn(t *testing.T) {
+	want := map[string]bool{"CUSA02299": true}
+	files, _ := filepath.Glob("../../profiles/*.env")
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		title := strings.TrimSuffix(filepath.Base(f), ".env")
+		has := false
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.TrimSpace(l) == "PS4_GNM_PACKED_ARRAYS=1" {
+				has = true
+			}
+		}
+		if has != want[title] {
+			t.Errorf("%s: PS4_GNM_PACKED_ARRAYS=1 present %v, want %v", title, has, want[title])
+		}
+	}
+}
+
+// TestSpiderManNanCoordsOn: CUSA02299's fog composite samples a froxel volume at a slice that is NaN below 15.9 m;
+// the console reads slice 0 there, Metal the last slice (a camera-locked light band). The profile must carry
+// PS4_GNM_NAN_COORDS=1 for this title only until another title shows the same pattern.
+func TestSpiderManNanCoordsOn(t *testing.T) {
+	want := map[string]bool{"CUSA02299": true}
+	files, _ := filepath.Glob("../../profiles/*.env")
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		title := strings.TrimSuffix(filepath.Base(f), ".env")
+		has := false
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.TrimSpace(l) == "PS4_GNM_NAN_COORDS=1" {
+				has = true
+			}
+		}
+		if has != want[title] {
+			t.Errorf("%s: PS4_GNM_NAN_COORDS=1 present %v, want %v", title, has, want[title])
+		}
+	}
+}
