@@ -2,6 +2,14 @@
 
 Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nightly-*`) are unchanged.
 
+## mac-1.1.2 (2026-12-22)
+
+- Tessellated effects (fire, smoke) drew almost nothing on warm starts: a draw that took a pipeline prepared before play
+  ran its hull and domain stages with the bindings of the stand-in stages the pipeline was built from. The draw's own
+  stages now get their buffer slots before the prepared pipeline is used; if their translation is not ready, the draw
+  builds its own pipeline as on a first start (gate field `prebuilt_other_unbound`). Fresh homes were not affected.
+- A tessellation pre-pass that stops early (hull stage could not be bound) now closes its dispatch batch.
+
 ## mac-1.1.1 (2026-12-21)
 
 - Shipped shader lists (`shaderlists/<title>.guest.list`, no game code: shader keys, pipeline state, resource
