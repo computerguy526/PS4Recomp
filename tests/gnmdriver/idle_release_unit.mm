@@ -10,17 +10,16 @@ static const uint64_t S = 1000000000ull;
 
 int main() {
     using ps4gnm_idle::BucketUnloadable;
-    // loading, files left, entries, users, last, now, idle, ahead, pending
-    CHECK(BucketUnloadable(false, 0, 5, 0, 10 * S, 100 * S, 30 * S, false, 0));
-    CHECK(!BucketUnloadable(false, 0, 5, 0, 80 * S, 100 * S, 30 * S, false, 0)); // used 20 s ago
-    CHECK(!BucketUnloadable(false, 0, 5, 0, 10 * S, 100 * S, 0, false, 0));      // word off
-    CHECK(!BucketUnloadable(true, 0, 5, 0, 10 * S, 100 * S, 30 * S, false, 0));  // loading
-    CHECK(!BucketUnloadable(false, 3, 5, 0, 10 * S, 100 * S, 30 * S, false, 0)); // files still to load
-    CHECK(!BucketUnloadable(false, 0, 0, 0, 10 * S, 100 * S, 30 * S, false, 0)); // nothing loaded
-    CHECK(!BucketUnloadable(false, 0, 5, 1, 10 * S, 100 * S, 30 * S, false, 0)); // a lookup holds entries[0]
-    CHECK(!BucketUnloadable(false, 0, 5, 0, 10 * S, 100 * S, 30 * S, true, 0));  // read-ahead indexes entries
-    CHECK(!BucketUnloadable(false, 0, 5, 0, 10 * S, 100 * S, 30 * S, false, 2)); // stores not written yet
-    CHECK(!BucketUnloadable(false, 0, 5, 0, 101 * S, 100 * S, 30 * S, false, 0)); // stamped after now
+    // loading, files left, entries, users, last, now, idle, pending
+    CHECK(BucketUnloadable(false, 0, 5, 0, 10 * S, 100 * S, 30 * S, 0));
+    CHECK(!BucketUnloadable(false, 0, 5, 0, 80 * S, 100 * S, 30 * S, 0)); // used 20 s ago
+    CHECK(!BucketUnloadable(false, 0, 5, 0, 10 * S, 100 * S, 0, 0));      // word off
+    CHECK(!BucketUnloadable(true, 0, 5, 0, 10 * S, 100 * S, 30 * S, 0));  // loading
+    CHECK(!BucketUnloadable(false, 3, 5, 0, 10 * S, 100 * S, 30 * S, 0)); // files still to load
+    CHECK(!BucketUnloadable(false, 0, 0, 0, 10 * S, 100 * S, 30 * S, 0)); // nothing loaded
+    CHECK(!BucketUnloadable(false, 0, 5, 1, 10 * S, 100 * S, 30 * S, 0)); // a lookup holds entries[0]
+    CHECK(!BucketUnloadable(false, 0, 5, 0, 10 * S, 100 * S, 30 * S, 2)); // stores not written yet
+    CHECK(!BucketUnloadable(false, 0, 5, 0, 101 * S, 100 * S, 30 * S, 0)); // stamped after now
 
     using ps4gnm_idle::PrebuiltPurgeDue;
     CHECK(!PrebuiltPurgeDue(false, 0, 100 * S, 30 * S));       // play not started

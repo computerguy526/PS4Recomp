@@ -843,14 +843,16 @@ size_t UnloadIdle(uint64_t now_ns, uint64_t idle_ns, size_t* templates) {
     if (templates) *templates = 0;
     if (!C.enabled || !idle_ns) return 0;
     std::vector<gcn_shader*> gone;
+    std::unordered_set<uint64_t> unloaded;
     size_t buckets = 0;
     {
         std::lock_guard<std::mutex> lk(C.mu);
         const size_t pending = C.pending.load();
         for (auto& [id, b] : C.buckets) {
             if (!ps4gnm_idle::BucketUnloadable(b.loading, b.files.size(), b.entries.size(), b.users, b.last_ns, now_ns,
-                                               idle_ns, C.ahead, pending))
+                                               idle_ns, pending))
                 continue;
+            unloaded.insert(id);
             // back to "not deserialized yet": the next lookup loads the files again (LoadBucket)
             for (Entry& e : b.entries) {
                 b.files.push_back(e.name);
@@ -863,6 +865,13 @@ size_t UnloadIdle(uint64_t now_ns, uint64_t idle_ns, size_t* templates) {
             b.masks.clear();
             buckets++;
         }
+        // the read-ahead's program index names entries by position: drop those of unloaded buckets (a reload adds them)
+        if (C.ahead && !unloaded.empty())
+            for (auto it = C.by_code.begin(); it != C.by_code.end();) {
+                auto& v = it->second;
+                v.erase(std::remove_if(v.begin(), v.end(), [&](const auto& be) { return unloaded.count(be.first) != 0; }), v.end());
+                it = v.empty() ? C.by_code.erase(it) : std::next(it);
+            }
     }
     for (gcn_shader* t : gone) // outside the lock: nothing refers to them any more
         if (t) gcn_shader_destroy(t);
