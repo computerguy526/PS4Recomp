@@ -2,6 +2,33 @@
 
 Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nightly-*`) are unchanged.
 
+## mac-1.1.3 (draft, not released)
+
+- **Experimental 8 GB mode, off by default.** `PS4_8GB=1 ./scripts/play.sh <TITLE_ID> build` adds the settings of
+  `profiles/8gb/<TITLE_ID>.env` (both titles have one) on top of the title profile; a variable you set yourself still
+  wins, and `--dry-run` marks them `(8 GB mode)`. It trades some picture detail for memory: a smaller GPU budget and
+  texture cache, large block-compressed textures without their top mip level, textures evicted from the cache kept as
+  purgeable memory (macOS can take them back instead of swapping), the MetalFX output at the game's own resolution
+  instead of 4K, and for `CUSA08034` the game's own 1600x900 mode. On a Mac with 8 GB or less `scripts/play.sh` prints a
+  hint (`PS4_8GB=0` hides it); the mode is never turned on by itself.
+- **How it was measured:** on a 24 GB M4 Pro with a memory-limited simulator (a helper process holds the rest of the
+  memory locked, so about 4.5 GB is left for the game), **not on a real 8 GB Mac**. Single runs per setting. Under that
+  limit, without the mode: 7-10 % (`CUSA02299`) and 22 % (`CUSA08034`) of frames late, with heavy swapping; with it:
+  1-3 % and about 4 % late, peak footprint about 6.6-6.9 GB and 6.4-6.8 GB, little or no swapping. A real 8 GB Mac
+  also has a smaller GPU working-set limit and fewer GPU cores, which the simulator does not reproduce.
+- New runtime words used by the mode (all off unless `PS4_LOW_MEMORY` or set by hand): `PS4_GNM_TEX_VOLATILE`,
+  `PS4_GNM_STAGING_IDLE_S` (idle upload buffers given back; 10 s with `PS4_LOW_MEMORY`), `PS4_GNM_WINDOW_MB`,
+  `PS4_GNM_PSO_BULK=2` (pipeline-archive files kept closed), `PS4_GNM_HEAP_RELIEF`; under `PS4_LOW_MEMORY` the GPU
+  budget and texture cache words of a profile are capped by the preset (`PS4_LOW_MEMORY_KEEP_WORDS=1`: old rule).
+  Measured to give nothing on these titles and left off: `PS4_GNM_PSO_IDLE_S`, `PS4_GUEST_DISCARD`; `PS4_GNM_TEMPLATE_LAZY`
+  is available but not part of the mode.
+- Preparation with closed archive files: pipelines that only a closed archive file holds are made from that file
+  (opened once per file) instead of being compiled and archived a second time at every start (one title took 49 s
+  instead of 5 s to start, and its cache grew each time). Default mode does not keep files closed and is unchanged.
+- Default mode (no `PS4_8GB`) on a 24 GB Mac: first start, preparation time, frame pacing, pictures and shader compiles
+  while playing measured equal to mac-1.1.2.
+- No game content is included.
+
 ## mac-1.1.2 (2026-12-22)
 
 - Tessellated effects (fire, smoke) drew almost nothing on warm starts: a draw that took a pipeline prepared before play

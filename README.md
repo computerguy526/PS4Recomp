@@ -298,7 +298,7 @@ reviewable pull requests as well; the fork has it all in one place so that you c
 
 - A Mac with Apple silicon and Metal 4. We tested only on an M4 Pro with 24 GB under macOS 27.
 - Memory: the game peaked at about 7.2 GB on the first start and 6.7 to 7.4 GB while playing (measured on that Mac). 16 GB
-  should be fine. 8 GB is untested and is likely to stutter, because macOS and the GPU share the same memory.
+  should be fine. On 8 GB, try the experimental 8 GB mode below (not tested on a real 8 GB Mac).
 - The build tools of the Quick Start above.
 - Your own extracted game folder for `CUSA08034` (`eboot.bin` and assets, US 1.00); see "Getting your game folder" below.
 
@@ -401,6 +401,14 @@ These are single runs, not averages.
 - Settings for other versions of the game will need other values: the pacing setting holds the address of one version's step counter.
 - Other titles are not changed by the profile, but `Metal 4 default` and the lane-mask translator fix apply to every title.
 - Tests that need a GPU (`tests/gnm_metal_test`, `tests/gnmdriver/gpu`) are run by hand, not by `go test`.
+
+### 8 GB mode (experimental)
+
+`PS4_8GB=1 ./scripts/play.sh <TITLE_ID> build` adds `profiles/8gb/<TITLE_ID>.env` (`CUSA08034` and `CUSA02299`) to the
+title profile: a smaller GPU budget and texture cache, slightly softer large textures, evicted textures kept as purgeable
+memory, MetalFX output at the game's resolution instead of 4K, and for `CUSA08034` the game's 1600x900 mode. Off by default;
+on a Mac with 8 GB or less `scripts/play.sh` prints a hint. It was measured on a 24 GB Mac with a memory-limited simulator
+(about 4.5 GB left for the game), not on a real 8 GB Mac; see CHANGELOG.md (mac-1.1.3) for the numbers.
 
 ### Second title: CUSA02299
 
