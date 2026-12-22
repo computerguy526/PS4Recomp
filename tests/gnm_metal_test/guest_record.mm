@@ -467,6 +467,28 @@ void TestTessPipeTable() {
     Check(t.Take(a, 0x55) == nullptr, "handed out once");
     int* y = t.Take(b, 0);
     Check(y && *y == 9 && t.Take(pg::Id{9, 9}, 0) == nullptr, "no pixel shader is hash 0; an unknown record has none");
+    // a warm-up pipeline is taken only after the draw's own stages got the set's bindings (TakeBound)
+    {
+        tp::Table<int> w;
+        const pg::Id c{4, 4}, d{4, 5};
+        w.Put(c, 11, 0x77);
+        w.Put(d, 12, 0x77);
+        int binds = 0;
+        const auto ok = [&] { ++binds; return true; };
+        const auto no = [&] { ++binds; return false; };
+        Check(w.Available(c, 0x77) && !w.Available(c, 0x78) && !w.Available(pg::Id{8, 8}, 0x77), "available: as Take would hand out");
+        Check(tp::TakeBound(w, pg::Id{8, 8}, 0x77, ok) == nullptr && binds == 0, "no warm-up pipeline: the stages are not bound here");
+        Check(tp::TakeBound(w, c, 0x78, ok) == nullptr && binds == 0, "another pixel shader text: not bound, not taken");
+        Check(tp::TakeBound(w, c, 0x77, no) == nullptr && binds == 1 && w.Available(c, 0x77),
+              "stages without the set's bindings: the pipeline is not taken and stays");
+        int* got = tp::TakeBound(w, c, 0x77, ok);
+        Check(got && *got == 11 && binds == 2 && !w.Available(c, 0x77), "bound first, then taken");
+        int order = 0, bound_at = 0;
+        const auto mark = [&] { bound_at = ++order; return true; };
+        int* got2 = tp::TakeBound(w, d, 0x77, mark);
+        Check(got2 && *got2 == 12 && bound_at == 1 && !w.Available(d, 0x77), "the bind runs before the pipeline is handed out");
+        Check(tp::TakeBound(w, c, 0x77, ok) == nullptr && binds == 2, "taken once: no second bind for a taken pipeline");
+    }
     // the record a draw asks for is the one the warm-up read: same ids and state, one id
     const pg::Id ls{1, 2}, hs{3, 4}, ds{5, 6}, px{7, 8};
     const pg::Pipeline asked = pg::TessPipe(ls, hs, ds, 1, px, bytes.data(), bytes.size());

@@ -81,6 +81,11 @@ public:
         it->second.taken = true;
         return &it->second.value;
     }
+    // What Take would hand out, without taking it.
+    bool Available(const ps4gnm_guest::Id& id, uint64_t ps_msl) const {
+        auto it = m_.find(id);
+        return it != m_.end() && !it->second.taken && it->second.ps_msl == ps_msl;
+    }
     bool Empty() const { return m_.empty(); }
     size_t Size() const { return m_.size(); }
 
@@ -92,5 +97,17 @@ private:
     };
     std::unordered_map<ps4gnm_guest::Id, Entry, ps4gnm_guest::IdHash> m_;
 };
+
+// The warm-up makes a pipeline with stand-in stages; the draw binds its buffers by its OWN stages' bindings, which
+// only the set's translation (gcn_tess_msl_finish) gives them. A draw that took a warm-up pipeline without them bound
+// the LS/HS inputs and outputs at the slots of the stages' plain translation: the HS wrote no tessellation factors
+// where the tessellator read them and every tessellated draw of a warm start drew nothing. bind() gives the draw's
+// stages the set's bindings (false: the set's translation is not at hand); only then is the pipeline taken, else the
+// draw makes its own as on a first start.
+template <typename T, typename Bind>
+T* TakeBound(Table<T>& t, const ps4gnm_guest::Id& id, uint64_t ps_msl, Bind&& bind) {
+    if (!t.Available(id, ps_msl) || !bind()) return nullptr;
+    return t.Take(id, ps_msl);
+}
 
 } // namespace ps4gnm_tess_pipe

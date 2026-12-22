@@ -1406,6 +1406,9 @@ struct CompileStats {
     std::atomic<uint64_t> inframe_other{0}, prebuilt_render_hits{0}, prebuilt_compute_hits{0};
     // tessellation pipelines the warm-up made (sets of them: LS + HS + render/mesh each), and draws that found theirs
     std::atomic<uint64_t> prebuilt_other{0}, prebuilt_other_hits{0};
+    // draws that left a warm-up tessellation pipeline because their stages' set translation was not at hand
+    // (ps4gnm_tess_pipe::TakeBound): they made their own
+    std::atomic<uint64_t> prebuilt_other_unbound{0};
     // tessellation functions (LS/HS/DS, mesh) compiled in the background in play (PS4_GNM_TESS_ASYNC): not in
     // the library store, so their draws waited or took the compute tessellator; 0 after a complete preparation
     std::atomic<uint64_t> live_tess{0};
@@ -1541,7 +1544,7 @@ std::string GateLine(uint64_t* live) {
              "live_gcn=%llu live_gcn_tess=%llu ready_libs=%llu ready_tess_sets=%llu "
              "skipped_draws=%llu compile_ms_in_frames=%.0f pso_waits=%llu pso_waits_met=%llu "
              "inframe_pipelines=%llu inframe_render=%llu inframe_compute=%llu inframe_other=%llu prebuilt=%zu prebuilt_hits=%llu "
-             "prebuilt_other=%llu prebuilt_other_hits=%llu verdict=%s",
+             "prebuilt_other=%llu prebuilt_other_hits=%llu prebuilt_other_unbound=%llu verdict=%s",
              (unsigned long long)all, (unsigned long long)libs, (unsigned long long)render,
              (unsigned long long)compute, (unsigned long long)tess, (unsigned long long)sets, (unsigned long long)gcn,
              (unsigned long long)gcn_tess, (unsigned long long)(g_compile.lib_prewarmed.load() + g_compile.lib_store.n.load()),
@@ -1553,7 +1556,7 @@ std::string GateLine(uint64_t* live) {
              (unsigned long long)g_compile.inframe_other.load(), S.prebuilt.Size(),
              (unsigned long long)(g_compile.prebuilt_render_hits.load() + g_compile.prebuilt_compute_hits.load()),
              (unsigned long long)g_compile.prebuilt_other.load(), (unsigned long long)g_compile.prebuilt_other_hits.load(),
-             all ? "FAIL" : "PASS");
+             (unsigned long long)g_compile.prebuilt_other_unbound.load(), all ? "FAIL" : "PASS");
     if (live) *live = all;
     return b;
 }
@@ -12010,7 +12013,29 @@ const TessPipelineState* TakePrebuiltTess(const Shader* ls, const Shader* hs, co
     const ps4gnm_guest::Pipeline p =
         TessPipeRecord(ls, hs, ds, ps, index_mode, rs, color_fmt, write_mask, depth_fmt, samples, alpha_to_cov);
     if (!p.id) return nullptr;
-    TessPipelineState* got = s_tess_prebuilt.Take(p.id, ps ? ps->msl_hash : 0);
+    // the draw's own stages get the set's bindings first (ps4gnm_tess_pipe::TakeBound): the translation the
+    // preparation kept for them (same inputs in full), finished onto them as GetTessPipelinesImpl does
+    const auto bind = [&] {
+        GcnTessMslJob* probe = gcn_tess_msl_prepare(ls->sh, hs->sh, ds->sh, &S.msl);
+        GcnTessMslJob* ready = g_tess_ready.Find(probe);
+        gcn_tess_msl_free(probe);
+        if (!ready) {
+            g_compile.prebuilt_other_unbound++;
+            return false;
+        }
+        GcnTessShaderSet tset{};
+        const bool ok = gcn_tess_msl_finish(ready, ls->sh, hs->sh, ds->sh, &tset);
+        gcn_free_tess_shaders_msl(&tset);
+        if (!ok) {
+            g_compile.prebuilt_other_unbound++;
+            return false;
+        }
+        RefreshShaderBindings(const_cast<Shader*>(ls));
+        RefreshShaderBindings(const_cast<Shader*>(hs));
+        RefreshShaderBindings(const_cast<Shader*>(ds));
+        return true;
+    };
+    TessPipelineState* got = ps4gnm_tess_pipe::TakeBound(s_tess_prebuilt, p.id, ps ? ps->msl_hash : 0, bind);
     if (!got) return nullptr;
     NoteGuestPipeline(ps4gnm_guest::TessSet(ls->guest, hs->guest, ds->guest, (uint8_t)(index_mode < 3 ? index_mode : 0)));
     NoteGuestPipeline(p);
