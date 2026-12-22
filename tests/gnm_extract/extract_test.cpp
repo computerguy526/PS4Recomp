@@ -305,6 +305,14 @@ static void TestProfileEnv() {
     ps4gnm::ApplyProfileEnv(&p, FakeEnv);
     Check(!p.emulate_absent_lanes && !p.dynamic_buffer_strides && p.open_table_entries == 64 && p.lower_lane_pointers,
           "0 turns a switch off; what is not set stays");
+    static const char* const nochk[] = {"PS4_GNM_NO_ADDRESS_CHECK", "1", nullptr};
+    static const char* const chk0[] = {"PS4_GNM_NO_ADDRESS_CHECK", "0", nullptr};
+    g_env = nullptr;
+    Check(ps4gnm::AddressCheckOn(FakeEnv), "the address check is on by default");
+    g_env = nochk;
+    Check(!ps4gnm::AddressCheckOn(FakeEnv), "PS4_GNM_NO_ADDRESS_CHECK=1 turns it off");
+    g_env = chk0;
+    Check(ps4gnm::AddressCheckOn(FakeEnv), "=0 leaves it on");
     g_env = nullptr;
 }
 

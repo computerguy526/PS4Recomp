@@ -678,6 +678,22 @@ std::string Recorder::Nearest(const Shader& s) {
     char b[96];
     snprintf(b, sizeof(b), "new permutation of a program with %zu: nearest %016llx differs in ", same,
              (unsigned long long)best->id.a);
+    if (getenv("PS4_GNM_EXPLAIN_LIVE")) {
+        char x[200];
+        snprintf(x, sizeof(x), " [spec %016llx vs %016llx, alt %u vs %u, size %u vs %u]", (unsigned long long)s.spec,
+                 (unsigned long long)best->spec, s.alt, best->alt, s.code_size, best->code_size);
+        best_d += x;
+        for (const Shader& o : c_.shaders) {
+            if (o.code_hash[0] != s.code_hash[0] || o.code_hash[1] != s.code_hash[1]) continue;
+            TextKey tk;
+            auto& m = c_.texts[abi_];
+            auto ti = m.find(o.id);
+            char y[160];
+            snprintf(y, sizeof(y), " {alt %u spec %016llx text %016llx}", o.alt, (unsigned long long)o.spec,
+                     ti == m.end() ? 0ull : (unsigned long long)ti->second.h1);
+            best_d += y;
+        }
+    }
     return b + best_d;
 }
 

@@ -13,6 +13,7 @@
  *   PS4_GNM_DYNAMIC_STRIDES=1  gcn_profile::dynamic_buffer_strides
  *   PS4_GNM_NO_BOUNDS_EMIT     gcn_profile::needs_buffer_bounds_checks off (debug A/B)
  *   PS4_GNM_MEMTIME_TICKS=n    gcn_profile::memtime_ticks_per_read (s_memtime advances n per read; 0: constant 1)
+ *   PS4_GNM_NO_ADDRESS_CHECK=1 no gcn_set_image_address_check (AddressCheckOn): see there
  *
  * No Metal; tested by TestGnmExtract (TestProfileEnv).
  */
@@ -36,6 +37,20 @@ inline void ApplyProfileEnv(gcn_profile* p, EnvFn env = ::getenv) {
     if (const char* e = env("PS4_GNM_IMAGE_TABLE_CAP"); e && atoi(e) > 0) p->open_table_entries = (uint32_t)std::min(atoi(e), 64);
     if (const char* e = env("PS4_GNM_DYNAMIC_STRIDES")) p->dynamic_buffer_strides = e[0] == '1';
     if (const char* e = env("PS4_GNM_MEMTIME_TICKS"); e && atoi(e) > 0) p->memtime_ticks_per_read = (uint32_t)atoi(e);
+}
+
+// Whether the renderer tells a T# table entry at an unmapped guest address from a mapped one (the null image
+// in place of the T#, gcn_set_image_address_check). Which addresses are mapped is the process's state at the
+// moment: the preparation before play (it replays the recorded shaders on a freshly started process, where the
+// game's heap is not mapped yet) and the recording (mid-game) see different tables, so a program whose open
+// table entries lie in memory the game maps and frees (a table of reflection pictures) replayed to
+// another specialization than it was recorded with and was translated live in play, with a new permutation in
+// nearly every run. A title whose entries all are real T#s sets PS4_GNM_NO_ADDRESS_CHECK=1: the entries are
+// then what their dwords say, in the recording, the replay, the list maker (no VM: it never had the check) and
+// play. Default on (tables whose unused records hold other data need it).
+inline bool AddressCheckOn(EnvFn env = ::getenv) {
+    const char* e = env("PS4_GNM_NO_ADDRESS_CHECK");
+    return !(e && e[0] == '1');
 }
 
 } // namespace ps4gnm

@@ -5581,8 +5581,14 @@ void NoteGuestShader(Shader* s, const ps4gnm_shader_cache::Key& key, uint64_t co
             return;
         }
         g.reads = trace->Take(g.code_addr, g.code_size);
+        std::string near_why = getenv("PS4_GNM_EXPLAIN_LIVE") ? g_guest.Nearest(g) : std::string();
+        if (!near_why.empty()) {
+            char tb[64];
+            snprintf(tb, sizeof(tb), " live text %016llx", (unsigned long long)text.h1);
+            near_why += tb;
+        }
         g_guest.Add(g, code.data(), code.size());
-        why("added");
+        why(("added " + near_why).c_str());
         return;
     }
     // a stale record met through a cache hit (its draw fits a translation an earlier session stored) is
@@ -14538,7 +14544,7 @@ bool Init(GuestContext* ctx) {
     // 0x3f2b800000 and the like, each a new shader permutation otherwise)
     // A process without a VM extent list (a harness that sets up guest memory by itself) has no
     // mapping to consult: every address counts as mapped there.
-    if (proc->vm_extents) {
+    if (proc->vm_extents && ps4gnm::AddressCheckOn()) {
         gcn_set_image_address_check(GuestAddressMapped, proc);
         g_address_check = true;
     }
