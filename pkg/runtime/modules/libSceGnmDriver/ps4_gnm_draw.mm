@@ -68,6 +68,7 @@
 #include "ps4_dump_io.h"
 #include "ps4_event_clock.h"
 #include "ps4_gnm_ahead_msl.h"
+#include "ps4_gnm_dispatch_batch.h"
 #include "ps4_gnm_indirect_mode.h"
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_lod_stats.h"
@@ -17687,10 +17688,14 @@ void EncodeTessDraw(DrawRec& r) {
             // (TessBatchMode): the LS runs at once, before the deferred HS dispatches of earlier draws
             // (it does not read what they write); verify keeps the whole pre-pass live
             const int batch_mode = tess_kernels ? 0 : TessBatchMode();
+            // closes the batching steps below on every way out of this draw (a failed HS bind returns early)
+            ps4gnm_batch::DeferGuard<GnmBackend> defer_guard(S.be.get());
             if (batch_mode) S.be->DeferKeep(true);
+            defer_guard.keep = batch_mode != 0;
             S.be->DispatchThreads(MTLSizeMake(ls_vertices_per_inst, 1, 1), MTLSizeMake(ls_tg_x, 1, 1));
-            if (batch_mode == 1) S.be->DeferKeep(false);
+            if (batch_mode == 1) S.be->DeferKeep(false), defer_guard.keep = false;
             const bool deferred = batch_mode == 1 && S.be->DeferBegin();
+            defer_guard.open = deferred;
             FlushBufferStores();
 
             S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
@@ -17742,6 +17747,7 @@ void EncodeTessDraw(DrawRec& r) {
             FlushBufferStores();
             if (deferred) {
                 S.be->DeferEnd();
+                defer_guard.open = false;
                 if (hs_writes_guest) S.be->DeferFlush(); // in order with what reads guest memory
             }
             if (batch_mode == 2) {
@@ -17788,6 +17794,7 @@ void EncodeTessDraw(DrawRec& r) {
                     }
                 }
                 S.be->DeferKeep(false);
+                defer_guard.keep = false;
             }
 
             if (tess_kernels) {

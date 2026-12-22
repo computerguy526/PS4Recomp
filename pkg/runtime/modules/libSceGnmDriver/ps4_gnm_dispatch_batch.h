@@ -169,4 +169,23 @@ private:
     bool recording_ = false, open_barriers_ = false;
 };
 
+// What a draw opened on the backend (B: GnmBackend) for batching, closed when the draw leaves by any path. A group
+// still recording after its draw returned early (a failed bind) went on capturing every later dispatch and barrier
+// of the target until the next pre-pass's DeferEnd, and a DeferKeep(true) left set kept them from being flushed
+// before work that reads their results. open: DeferBegin said yes and DeferEnd is still due; keep: DeferKeep(true)
+// is still set. The draw clears a flag when it does the step itself.
+template <class B>
+struct DeferGuard {
+    B* be = nullptr;
+    bool open = false, keep = false;
+    explicit DeferGuard(B* b) : be(b) {}
+    DeferGuard(const DeferGuard&) = delete;
+    DeferGuard& operator=(const DeferGuard&) = delete;
+    ~DeferGuard() {
+        if (!be) return;
+        if (open) be->DeferEnd();
+        if (keep) be->DeferKeep(false);
+    }
+};
+
 } // namespace ps4gnm_batch

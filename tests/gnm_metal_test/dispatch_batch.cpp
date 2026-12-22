@@ -155,6 +155,74 @@ void TestEncoderEndsMidGroup() {
     r.Flush();
     Check(r.e.ran.size() == 2 && r.e.ran[1] == "D4:8,0,0,0", "then the dispatch");
 }
+// A backend that batches like Metal4Backend (DeferBegin/End/Keep/Flush) over a Renderer, for DeferGuard.
+struct FakeBackend {
+    Renderer r;
+    bool keep = false;
+    int ends = 0, keep_offs = 0;
+    bool DeferBegin() {
+        r.batch.Begin();
+        return true;
+    }
+    void DeferEnd() { r.batch.End(), ends++; }
+    void DeferKeep(bool on) { keep = on, keep_offs += !on; }
+    void Dispatch() {
+        if (!r.batch.Recording() && !keep) r.Flush();
+        r.Dispatch();
+    }
+};
+
+// A pre-pass as ps4_gnm_draw.mm encodes it: LS at once (keep), then the HS deferred; bind_ok false = it returns
+// after DeferBegin, before its HS dispatch and DeferEnd (a failed HS bind).
+void PrePass(FakeBackend& be, int hs_pso, bool bind_ok) {
+    pb::DeferGuard<FakeBackend> guard(&be);
+    be.DeferKeep(true);
+    guard.keep = true;
+    be.r.Pso(1);
+    be.Dispatch(); // LS
+    be.DeferKeep(false), guard.keep = false;
+    guard.open = be.DeferBegin();
+    be.r.Barrier();
+    if (!bind_ok) return;
+    be.r.Pso(hs_pso);
+    be.Dispatch(); // HS
+    be.DeferEnd();
+    guard.open = false;
+}
+
+void TestGuardClosesEarlyReturn() {
+    FakeBackend be;
+    PrePass(be, 7, false);
+    Check(be.ends == 1, "an early return ends the group: " + std::to_string(be.ends));
+    Check(!be.r.batch.Recording(), "nothing records after the draw that failed");
+    // later work of the target (not a pre-pass) runs in order, not into the abandoned group
+    be.r.Pso(9);
+    be.Dispatch();
+    Check(be.r.batch.Items() == 0 && !be.r.e.ran.empty() && be.r.e.ran.back() == "D9:0,0,0,0",
+          "a later dispatch runs at once");
+}
+
+void TestGuardLeavesNormalPathAlone() {
+    FakeBackend be;
+    PrePass(be, 7, true);
+    Check(be.ends == 1, "DeferEnd once on the normal path: " + std::to_string(be.ends));
+    Check(be.keep_offs == 1, "DeferKeep(false) once on the normal path: " + std::to_string(be.keep_offs));
+    Check(be.r.batch.Items() == 1, "the HS waits in the batch");
+    be.r.Flush();
+    Check(!be.r.e.ran.empty() && be.r.e.ran.back() == "D7:0,0,0,0", "then runs");
+}
+
+void TestGuardKeep() {
+    // left with keep set (the verify mode returns before its DeferKeep(false)): the guard turns it off
+    FakeBackend be;
+    {
+        pb::DeferGuard<FakeBackend> guard(&be);
+        be.DeferKeep(true);
+        guard.keep = true;
+    }
+    Check(!be.keep && be.keep_offs == 1, "keep is off after the scope");
+    Check(be.ends == 0, "no DeferEnd without a DeferBegin");
+}
 } // namespace
 
 int main() {
@@ -162,6 +230,9 @@ int main() {
     TestSlotsOnlyLaterBound();
     TestPhasesAndMinimalWrites();
     TestEncoderEndsMidGroup();
+    TestGuardClosesEarlyReturn();
+    TestGuardLeavesNormalPathAlone();
+    TestGuardKeep();
     std::printf("dispatch_batch: %s\n", g_failed ? "FAILED" : "PASS");
     return g_failed;
 }
