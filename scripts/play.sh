@@ -7,6 +7,7 @@
 #   <build-dir> is the -o folder of `ps4-recomp build` (it holds ps4_app).
 #   profiles/<TITLE_ID>.env is read; a variable already set in your shell wins.
 #   --dry-run prints the settings and starts nothing.
+#   PS4_8GB=1 adds the experimental 8 GB mode of the title (profiles/8gb/<TITLE_ID>.env), off by default.
 #
 # First start of a title (on by default): bin/gnm-extract, built by scripts/build.sh, reads the title's shaders out of
 # its own game files once (a few minutes) into ~/Library/Caches/PS4Recomp/<TITLE>/: the shaders and pipelines of
@@ -20,7 +21,7 @@
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
-    sed -n '4,9p' "$0"
+    sed -n '4,10p' "$0"
     exit 2
 fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,6 +34,35 @@ PROFILE="$ROOT/profiles/$TITLE.env"
 [ -f "$PROFILE" ] || { echo "no profile for $TITLE (profiles/$TITLE.env)" >&2; exit 1; }
 
 SETTINGS=()
+# 8 GB mode (experimental, off by default): PS4_8GB=1 reads profiles/8gb/<TITLE_ID>.env before the profile, so its
+# values replace the profile's (a variable you set yourself still wins). It trades some picture detail for memory.
+# On a Mac with 8 GB or less a hint is printed; the mode is never turned on by itself.
+LOWMEM_PROFILE="$ROOT/profiles/8gb/$TITLE.env"
+LOWMEM_NAMES=" "
+if [ "${PS4_8GB:-0}" = 1 ]; then
+    if [ -f "$LOWMEM_PROFILE" ]; then
+        echo "8 GB mode (experimental): settings of profiles/8gb/$TITLE.env" >&2
+        while IFS= read -r line; do
+            case "$line" in '' | '#'*) continue ;; esac
+            name="${line%%=*}"
+            value="${line#*=}"
+            if [ -z "${!name+x}" ]; then
+                export "$name=$value"
+                LOWMEM_NAMES="$LOWMEM_NAMES$name "
+                SETTINGS+=("$name=$value (8 GB mode)")
+            fi
+        done <"$LOWMEM_PROFILE"
+    else
+        echo "PS4_8GB=1: no 8 GB settings for $TITLE (profiles/8gb/$TITLE.env); starting with the usual settings" >&2
+    fi
+elif [ -f "$LOWMEM_PROFILE" ] && [ -z "${PS4_8GB+x}" ]; then
+    MEM="${PS4_HOST_MEMSIZE:-$(sysctl -n hw.memsize 2>/dev/null || echo 0)}"
+    case "$MEM" in '' | *[!0-9]*) MEM=0 ;; esac
+    if [ "$MEM" -gt 0 ] && [ "$MEM" -le $((8 * 1024 * 1024 * 1024)) ]; then
+        echo "This Mac has $((MEM / 1024 / 1024 / 1024)) GB of memory: if the game stutters or swaps, try the experimental 8 GB mode:" >&2
+        echo "  PS4_8GB=1 scripts/play.sh $TITLE <build-dir>   (PS4_8GB=0 hides this hint)" >&2
+    fi
+fi
 while IFS= read -r line; do
     case "$line" in '' | '#'*) continue ;; esac
     name="${line%%=*}"
@@ -41,7 +71,7 @@ while IFS= read -r line; do
         export "$name=$value"
         SETTINGS+=("$name=$value")
     else
-        SETTINGS+=("$name=${!name} (yours)")
+        case "$LOWMEM_NAMES" in *" $name "*) ;; *) SETTINGS+=("$name=${!name} (yours)") ;; esac
     fi
 done <"$PROFILE"
 

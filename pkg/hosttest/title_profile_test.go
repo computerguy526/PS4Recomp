@@ -368,3 +368,102 @@ func TestSpiderManNanCoordsOn(t *testing.T) {
 		}
 	}
 }
+
+// TestTitle8GBProfiles checks every profiles/8gb/<TITLE_ID>.env as the title profiles: NAME=value lines that the runtime
+// reads, a title profile next to it, and play.sh --dry-run with PS4_8GB=1 lists them all as 8 GB mode settings.
+func TestTitle8GBProfiles(t *testing.T) {
+	files, err := filepath.Glob("../../profiles/8gb/*.env")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no 8 GB profiles found: %v", err)
+	}
+	for _, f := range files {
+		title := strings.TrimSuffix(filepath.Base(f), ".env")
+		if _, err := os.Stat("../../profiles/" + title + ".env"); err != nil {
+			t.Errorf("%s: no title profile profiles/%s.env", f, title)
+		}
+		body, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, line := range strings.Split(string(body), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			name, value, ok := strings.Cut(line, "=")
+			if !ok || name == "" || value == "" || strings.ContainsAny(name, " \t") {
+				t.Errorf("%s: bad line %q", f, line)
+				continue
+			}
+			names = append(names, name+"="+value)
+			out, _ := exec.Command("grep", "-rlF", "--include=*.c", "--include=*.h", "--include=*.m", "--include=*.mm",
+				"--include=*.cpp", "\""+name+"\"", "../runtime").Output()
+			if len(out) == 0 {
+				t.Errorf("%s: nothing reads %s", f, name)
+			}
+		}
+		cmd := exec.Command("bash", "../../scripts/play.sh", title, ".", "--dry-run")
+		cmd.Env = append(cleanEnv(), "PS4_8GB=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("PS4_8GB=1 play.sh --dry-run %s: %v\n%s", title, err, out)
+		}
+		for _, n := range names {
+			if !strings.Contains(string(out), n+" (8 GB mode)") {
+				t.Errorf("%s: play.sh did not list %s as an 8 GB mode setting\n%s", f, n, out)
+			}
+		}
+	}
+}
+
+// cleanEnv: the environment without PS4_* words (a developer's shell may set some).
+func cleanEnv() []string {
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "PS4_") {
+			env = append(env, e)
+		}
+	}
+	return env
+}
+
+// TestPlay8GBMode: the 8 GB mode is off unless PS4_8GB=1; with it its values replace the profile's but not the player's own;
+// on a Mac with 8 GB or less play.sh prints a hint and still does not turn it on.
+func TestPlay8GBMode(t *testing.T) {
+	const title = "CUSA02299"
+	run := func(env ...string) string {
+		cmd := exec.Command("bash", "../../scripts/play.sh", title, ".", "--dry-run")
+		cmd.Env = append(cleanEnv(), env...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("play.sh %v: %v\n%s", env, err, out)
+		}
+		return string(out)
+	}
+	const big, small = "PS4_HOST_MEMSIZE=25769803776", "PS4_HOST_MEMSIZE=8589934592"
+	off := run(big)
+	if strings.Contains(off, "PS4_LOW_MEMORY") || strings.Contains(off, "8 GB") || !strings.Contains(off, "PS4_UPSCALE_FACTOR=2\n") {
+		t.Errorf("default (24 GB): 8 GB mode words or hint present, or the profile's upscale factor missing:\n%s", off)
+	}
+	hint := run(small)
+	if !strings.Contains(hint, "PS4_8GB=1 scripts/play.sh") || strings.Contains(hint, "PS4_LOW_MEMORY") {
+		t.Errorf("8 GB Mac: want the hint and no 8 GB mode words:\n%s", hint)
+	}
+	if quiet := run(small, "PS4_8GB=0"); strings.Contains(quiet, "PS4_8GB=1") || strings.Contains(quiet, "PS4_LOW_MEMORY") {
+		t.Errorf("PS4_8GB=0: hint or 8 GB mode words present:\n%s", quiet)
+	}
+	on := run(big, "PS4_8GB=1")
+	for _, w := range []string{"PS4_LOW_MEMORY=1 (8 GB mode)", "PS4_UPSCALE_FACTOR=1 (8 GB mode)"} {
+		if !strings.Contains(on, w) {
+			t.Errorf("PS4_8GB=1: %q missing:\n%s", w, on)
+		}
+	}
+	if strings.Contains(on, "PS4_UPSCALE_FACTOR=2") || strings.Contains(on, "(yours)") {
+		t.Errorf("PS4_8GB=1: the profile's value or a (yours) label for an 8 GB mode word:\n%s", on)
+	}
+	if mine := run(big, "PS4_8GB=1", "PS4_UPSCALE_FACTOR=2"); !strings.Contains(mine, "PS4_UPSCALE_FACTOR=2 (yours)") ||
+		strings.Contains(mine, "PS4_UPSCALE_FACTOR=1") {
+		t.Errorf("PS4_8GB=1 with the player's own upscale factor: want theirs:\n%s", mine)
+	}
+}
