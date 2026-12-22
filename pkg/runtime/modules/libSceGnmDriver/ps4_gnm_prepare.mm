@@ -10,6 +10,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <unistd.h>
@@ -291,7 +292,9 @@ struct Functions {
 };
 
 // Creates the object of one pipeline the archive holds, from the archive (a miss fails, never compiles).
-void MakeObject(id<MTLDevice> dev, const std::string& key, uint64_t hash, Functions& fns, Prebuilt* keep, std::mutex& mu) {
+// from: a closed archive file opened for this (nil: the open archives).
+bool MakeObject(id<MTLDevice> dev, const std::string& key, uint64_t hash, Functions& fns, Prebuilt* keep, std::mutex& mu,
+                id<MTLBinaryArchive> from = nil) {
     namespace ls = ps4gnm_lib_store;
     namespace ar = ps4gnm_pso_archive;
     namespace st = ps4gnm_pipeline_state;
@@ -300,11 +303,12 @@ void MakeObject(id<MTLDevice> dev, const std::string& key, uint64_t hash, Functi
             uint64_t k[2];
             memcpy(k, key.data(), sizeof(k));
             id<MTLFunction> fn = fns.Get(k[0], ls::kKernel);
-            if (!fn) return;
+            if (!fn) return false;
             MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
             d.computeFunction = fn;
             if (k[1] > 0 && k[1] <= 1024) d.maxTotalThreadsPerThreadgroup = (NSUInteger)k[1];
-            ar::Attach(d);
+            if (from) d.binaryArchives = @[ from ];
+            else ar::Attach(d);
             id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:d
                                                                                options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                                             reflection:nil
@@ -313,11 +317,13 @@ void MakeObject(id<MTLDevice> dev, const std::string& key, uint64_t hash, Functi
                 std::lock_guard<std::mutex> lk(mu);
                 keep->compute[hash] = p;
             }
+            return p != nil;
         } else if (st::State s; st::Parse(key.data(), key.size(), &s)) {
             id<MTLFunction> vs = fns.Get(s.vs, ls::kVertex), ps = s.ps ? fns.Get(s.ps, ls::kFragment) : nil;
-            if (!vs || (s.ps && !ps)) return;
+            if (!vs || (s.ps && !ps)) return false;
             MTLRenderPipelineDescriptor* d = st::Describe(s, vs, ps);
-            ar::Attach(d);
+            if (from) d.binaryArchives = @[ from ];
+            else ar::Attach(d);
             id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d
                                                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                                            reflection:nil
@@ -326,8 +332,10 @@ void MakeObject(id<MTLDevice> dev, const std::string& key, uint64_t hash, Functi
                 std::lock_guard<std::mutex> lk(mu);
                 keep->render[hash] = p;
             }
+            return p != nil;
         }
     }
+    return false;
 }
 
 } // namespace
@@ -339,18 +347,87 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     namespace ar = ps4gnm_pso_archive;
     namespace st = ps4gnm_pipeline_state;
     Progress pr;
-    std::vector<std::pair<const std::string*, uint64_t>> todo;
-    for (const std::string& s : states) {
-        const uint64_t h = st::StableHash(s.data(), s.size());
-        if (keep || !ar::Contains(h)) todo.push_back({&s, h});
-    }
+    std::vector<std::pair<const std::string*, uint64_t>> todo, all;
+    for (const std::string& s : states) all.push_back({&s, st::StableHash(s.data(), s.size())});
+    // Pipelines that only a closed archive file holds (PS4_GNM_PSO_BULK=2, PS4_LOW_MEMORY) are there already: their
+    // objects (keep) come from their file, opened once per file and closed again; without keep nothing is to do.
+    // Before this they were compiled again and archived a second time (SotC: 49 s instead of 9 s at every start).
+    std::vector<size_t> rest;
+    const auto groups = ar::GroupByClosedFile(all.size(), [&](size_t i) { return ar::ClosedFileOf(all[i].second); }, &rest);
+    size_t in_closed = 0;
+    for (const auto& g : groups) in_closed += g.second.size();
+    for (size_t i : rest)
+        if (keep || !ar::Contains(all[i].second)) todo.push_back(all[i]);
     pr.total = states.size();
-    if (todo.empty()) {
+    if (todo.empty() && (groups.empty() || !keep)) {
         pr.done = pr.present = pr.total;
         return pr;
     }
     // files of 64 (the default): a file of many more costs several times the memory once it is open
     Functions fns;
+    if (!groups.empty() && keep) {
+        // at most PS4_GNM_PREPARE_FILE_MB (default 512) of opened files at once (a 512-pipeline file takes ~240 MiB)
+        const char* fm = getenv("PS4_GNM_PREPARE_FILE_MB");
+        const uint64_t cap = (fm && atoll(fm) > 0 ? (uint64_t)atoll(fm) : 512ull) << 20;
+        std::mutex gm;
+        std::condition_variable gcv;
+        uint64_t open_bytes = 0;
+        std::atomic<size_t> gnext{0}, gdone{0}, from_file{0}, compiled{0};
+        std::mutex keep_mu;
+        std::vector<std::thread> gthreads;
+        const double t0 = CFAbsoluteTimeGetCurrent();
+        for (unsigned j = 0; j < (ctl ? ctl->Threads() : (jobs ? jobs : 1)); ++j)
+            gthreads.emplace_back([&] {
+                for (size_t g; (g = gnext.fetch_add(1)) < groups.size();) {
+                    const uint64_t bytes = ar::ClosedFileBytes(groups[g].first);
+                    {
+                        std::unique_lock<std::mutex> lk(gm);
+                        gcv.wait(lk, [&] { return open_bytes == 0 || open_bytes + bytes <= cap; });
+                        open_bytes += bytes;
+                    }
+                    @autoreleasepool {
+                        id<MTLBinaryArchive> a = ar::OpenClosedFile(groups[g].first);
+                        for (size_t i : groups[g].second) {
+                            const std::string& key = *all[i].first;
+                            if (a && MakeObject(dev, key, all[i].second, fns, keep, keep_mu, a)) from_file++;
+                            else if (MakeObject(dev, key, all[i].second, fns, keep, keep_mu, nil) ||
+                                     [&] { // not in its file after all: compiled (Metal's cache), not archived again
+                                         @autoreleasepool {
+                                             st::State s;
+                                             if (key.size() == st::kComputeKeyBytes || !st::Parse(key.data(), key.size(), &s))
+                                                 return false;
+                                             id<MTLFunction> vs = fns.Get(s.vs, ls::kVertex),
+                                                             ps = s.ps ? fns.Get(s.ps, ls::kFragment) : nil;
+                                             if (!vs || (s.ps && !ps)) return false;
+                                             id<MTLRenderPipelineState> p =
+                                                 [dev newRenderPipelineStateWithDescriptor:st::Describe(s, vs, ps) error:nil];
+                                             if (!p) return false;
+                                             std::lock_guard<std::mutex> lk(keep_mu);
+                                             keep->render[all[i].second] = p;
+                                             return true;
+                                         }
+                                     }())
+                                compiled++;
+                            gdone++;
+                        }
+                        a = nil;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(gm);
+                        open_bytes -= bytes;
+                    }
+                    gcv.notify_all();
+                }
+            });
+        while (gdone < in_closed) {
+            usleep(200000);
+            pr.done = pr.present = gdone;
+            if (tick) tick(pr);
+        }
+        for (std::thread& t : gthreads) t.join();
+        fprintf(stderr, "[gnm-prepare] %zu pipelines of %zu closed archive files made from their file (%zu compiled) in %.1f s\n",
+                (size_t)from_file, groups.size(), (size_t)compiled, CFAbsoluteTimeGetCurrent() - t0);
+    }
     const size_t there = states.size() - todo.size();
     std::atomic<size_t> next{0}, done{there}, present{there}, stored{0}, failed{0};
     std::mutex keep_mu; // *keep

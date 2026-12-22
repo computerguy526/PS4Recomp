@@ -108,7 +108,54 @@ static void test_pressure(void) {
     CHECK(!ps4_gpumem_effective_over(0, now, now)); // the hold has ended at its end time
 }
 
+// sm8gb4: caps yield to the preset, idle-release words, arena keep
+static void test_caps_and_idle(void) {
+    char b[24];
+    // preset off: unchanged ("explicit word wins", NULL when unset)
+    CHECK(strcmp(ps4_lowmem_pick_cap("2560", 0, 768, 0, b, sizeof(b)), "2560") == 0);
+    CHECK(ps4_lowmem_pick_cap(NULL, 0, 768, 0, b, sizeof(b)) == NULL);
+    // preset on: a profile's larger cache yields, a smaller explicit one stays
+    CHECK(strcmp(ps4_lowmem_pick_cap("2560", 1, 768, 0, b, sizeof(b)), "768") == 0);
+    CHECK(strcmp(ps4_lowmem_pick_cap("512", 1, 768, 0, b, sizeof(b)), "512") == 0);
+    CHECK(strcmp(ps4_lowmem_pick_cap("768", 1, 768, 0, b, sizeof(b)), "768") == 0);
+    CHECK(strcmp(ps4_lowmem_pick_cap("0", 1, 768, 0, b, sizeof(b)), "768") == 0);   // "no budget" = unlimited: capped
+    CHECK(strcmp(ps4_lowmem_pick_cap("junk", 1, 768, 0, b, sizeof(b)), "768") == 0);
+    CHECK(strcmp(ps4_lowmem_pick_cap(NULL, 1, 768, 0, b, sizeof(b)), "768") == 0);
+    CHECK(strcmp(ps4_lowmem_pick_cap("2560", 1, 768, 1, b, sizeof(b)), "2560") == 0); // KEEP_WORDS=1: word wins
+    // the SotC case end to end: texture cache policy gets the preset's quarter of the GPU budget
+    ps4_lowmem_preset p;
+    ps4_lowmem_preset_init(&p, 24 * GiB, "1");
+    CHECK(p.staging_idle_s == 10 && p.arena_keep == 4);
+    char bg[24], bt[24];
+    ps4_gpumem_policy gp;
+    ps4_gpumem_policy_init(&gp, 24 * GiB, NULL, ps4_lowmem_pick_cap(NULL, 1, p.gpu_budget_mb, 0, bg, sizeof(bg)), NULL);
+    ps4_texcache_policy tp;
+    ps4_texcache_policy_init(&tp, &gp, ps4_lowmem_pick_cap("2560", 1, p.tex_cache_mb, 0, bt, sizeof(bt)), NULL);
+    CHECK(tp.budget == p.tex_cache_mb * MiB);
+    // idle words
+    CHECK(ps4_gnm_idle_word_ns(NULL, 0) == 0);
+    CHECK(ps4_gnm_idle_word_ns(NULL, 10) == 10 * S);  // preset default
+    CHECK(ps4_gnm_idle_word_ns("0", 10) == 0);        // explicit off beats the preset
+    CHECK(ps4_gnm_idle_word_ns("30", 10) == 30 * S);
+    CHECK(ps4_gnm_idle_word_ns("3601", 0) == 0);
+    CHECK(ps4_gnm_idle_word_ns("5s", 0) == 0);
+    CHECK(ps4_gnm_idle_word_ns("", 10) == 0);
+    CHECK(!ps4_gnm_idle_due(100 * S, 95 * S, 0));       // off
+    CHECK(!ps4_gnm_idle_due(100 * S, 95 * S, 10 * S));
+    CHECK(ps4_gnm_idle_due(100 * S, 90 * S, 10 * S));
+    CHECK(!ps4_gnm_idle_due(100 * S, 101 * S, 10 * S)); // used after now (another thread's stamp)
+    // arena keep
+    ps4_lowmem_preset off;
+    ps4_lowmem_preset_init(&off, 24 * GiB, NULL);
+    CHECK(ps4_gnm_arena_keep(NULL, &off, 16) == 16);
+    CHECK(ps4_gnm_arena_keep(NULL, &p, 16) == 4);
+    CHECK(ps4_gnm_arena_keep("8", &p, 16) == 8);
+    CHECK(ps4_gnm_arena_keep("0", &p, 16) == 4); // 0 = not set (as before)
+    CHECK(ps4_gnm_arena_keep("x", &off, 16) == 16);
+}
+
 int main(void) {
+    test_caps_and_idle();
     test_preset_words();
     test_preset_values();
     test_pick();

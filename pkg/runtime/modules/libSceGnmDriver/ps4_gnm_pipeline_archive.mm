@@ -567,6 +567,25 @@ bool InClosedFile(uint64_t key) {
     return A.closed.count(key) != 0 && A.keys.count(key) == 0;
 }
 
+int ClosedFileOf(uint64_t key) {
+    if (A.closed.empty()) return -1;
+    std::lock_guard<std::mutex> lk(A.mu);
+    if (A.keys.count(key)) return -1;
+    const auto it = A.closed.find(key);
+    return it == A.closed.end() ? -1 : it->second;
+}
+
+uint64_t ClosedFileBytes(int file_no) {
+    const auto it = A.closed_files.find(file_no); // not written after Open
+    return it == A.closed_files.end() ? 0 : it->second;
+}
+
+id<MTLBinaryArchive> OpenClosedFile(int file_no) {
+    if (!A.dev || file_no < 0) return nil;
+    NSError* e = nil;
+    return NewArchive(A.dev, [NSURL fileURLWithPath:@(FilePath(file_no).c_str())], &e);
+}
+
 namespace {
 // Closed files opened for single pipelines (BuildClosed). Everything but the counters: on q only.
 struct Demand {

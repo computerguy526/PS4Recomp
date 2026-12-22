@@ -398,6 +398,44 @@ void ps4_lowmem_preset_init(ps4_lowmem_preset *p, uint64_t mem_total, const char
     p->window_idle_s = 2;
     p->scrub_s = 10;
     p->window_mb = 4;
+    p->staging_idle_s = 10;
+    p->arena_keep = 4;
+}
+
+const char *ps4_lowmem_pick_cap(const char *env, int preset_on, uint64_t preset_value, int keep_words, char *buf,
+                                unsigned long size) {
+    if (!preset_on || keep_words || !buf || size < 2) return ps4_lowmem_pick(env, preset_on, preset_value, buf, size);
+    if (env) {
+        char *e = NULL;
+        const unsigned long long v = strtoull(env, &e, 10);
+        if (e != env && e && !*e && v > 0 && v <= preset_value) return env;
+    }
+    snprintf(buf, size, "%llu", (unsigned long long)preset_value);
+    return buf;
+}
+
+uint64_t ps4_gnm_idle_word_ns(const char *env, uint64_t preset_s) {
+    uint64_t s = env ? 0 : preset_s;
+    if (env && *env) {
+        char *e = NULL;
+        const unsigned long long v = strtoull(env, &e, 10);
+        if (e && !*e && v >= 1 && v <= 3600) s = v;
+    }
+    return s * 1000000000ull;
+}
+
+int ps4_gnm_idle_due(uint64_t now_ns, uint64_t last_ns, uint64_t idle_ns) {
+    return idle_ns && now_ns >= last_ns && now_ns - last_ns >= idle_ns;
+}
+
+unsigned long ps4_gnm_arena_keep(const char *env, const ps4_lowmem_preset *preset, unsigned long stock) {
+    if (env && *env) {
+        char *e = NULL;
+        const unsigned long long v = strtoull(env, &e, 10);
+        if (e && !*e && v > 0 && v <= 4096) return (unsigned long)v;
+    }
+    if (preset && preset->on && preset->arena_keep) return (unsigned long)preset->arena_keep;
+    return stock;
 }
 
 uint64_t ps4_gnm_subwindow_bytes(const char *env, const ps4_lowmem_preset *preset) {

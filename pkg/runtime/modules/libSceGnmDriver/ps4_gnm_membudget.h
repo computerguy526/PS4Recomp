@@ -200,10 +200,28 @@ uint64_t ps4_gpumem_overlap(uint64_t lo, uint64_t hi, const uint64_t (*ranges)[2
 typedef struct ps4_lowmem_preset {
     int on;
     uint64_t gpu_budget_mb, tex_cache_mb, window_idle_s, scrub_s, window_mb;
+    uint64_t staging_idle_s; // PS4_GNM_STAGING_IDLE_S default (10)
+    uint64_t arena_keep;     // PS4_GNM_ARENA_KEEP default (4 free 4 MiB upload chunks instead of 16)
 } ps4_lowmem_preset;
 void ps4_lowmem_preset_init(ps4_lowmem_preset *p, uint64_t mem_total, const char *word);
 // The value to use for one word: the environment's when set, else the preset's (as text in buf), else NULL.
 const char *ps4_lowmem_pick(const char *env, int preset_on, uint64_t preset_value, char *buf, unsigned long size);
+
+// A size cap under the preset (GPU budget, texture cache): the smaller of the explicit word and the preset's value.
+// A title profile that raises a cache for big Macs (SotC: PS4_GNM_TEX_CACHE_MB=2560) must not undo the 8 GB caps;
+// an explicit "0" (= no cache budget) or junk counts as unlimited, so the preset value is used. Preset off: as
+// ps4_lowmem_pick. PS4_LOW_MEMORY_KEEP_WORDS=1 (keep_words) restores "explicit word wins" for the caps.
+const char *ps4_lowmem_pick_cap(const char *env, int preset_on, uint64_t preset_value, int keep_words, char *buf,
+                                unsigned long size);
+
+// Idle-release words (PS4_GNM_STAGING_IDLE_S, PS4_GNM_PSO_IDLE_S, PS4_GNM_TEMPLATE_LAZY): seconds as a decimal
+// integer in [1, 3600]; NULL/"0"/junk = off (0) unless the preset gives a default (preset_s, used only when env is
+// NULL). Returns nanoseconds.
+uint64_t ps4_gnm_idle_word_ns(const char *env, uint64_t preset_s);
+// 1 when something last used at last_ns is idle at now_ns (idle_ns 0: never; a last use after now: not idle).
+int ps4_gnm_idle_due(uint64_t now_ns, uint64_t last_ns, uint64_t idle_ns);
+// Free 4 MiB upload-arena chunks kept: PS4_GNM_ARENA_KEEP (positive) wins, else the preset's arena_keep, else stock.
+unsigned long ps4_gnm_arena_keep(const char *env, const ps4_lowmem_preset *preset, unsigned long stock);
 
 // Size of the shared no-copy window a small guest range is bound through (PS4_GNM_WINDOW_MB; 16 MiB stock, 4 MiB
 // with the low-memory preset). A no-copy buffer wires every page it covers, so a smaller window pins less. `env`

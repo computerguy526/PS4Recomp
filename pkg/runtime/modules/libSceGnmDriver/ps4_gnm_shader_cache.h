@@ -67,6 +67,9 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16],
 // True if the cache holds at least one entry for this key's program+rt (a bucket exists; entries named at start-up
 // count even while they load). the preparation re-translates a recorded program whose key has none.
 bool HasKeyEntries(const Key& key);
+// PS4_GNM_TEMPLATE_LAZY: frees the templates of buckets no lookup used for idle_ns (ps4_gnm_idle_release.h);
+// returns the buckets unloaded, *templates the templates freed. Any thread.
+size_t UnloadIdle(uint64_t now_ns, uint64_t idle_ns, size_t* templates);
 
 // Diagnostics: why Lookup finds no entry of this key for the draw (bucket state; each same-key entry's mismatch).
 std::string ExplainMiss(const Key& key, const uint32_t ud[16], gcn_read_guest_fn read, void* ctx);

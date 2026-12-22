@@ -32,6 +32,7 @@
 #include "ps4_gnm_blob_cache.h"
 #include "ps4_gnm_gcn_ahead.h"
 #include "ps4_game_key.h"
+#include "ps4_gnm_idle_release.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -149,6 +150,8 @@ struct Bucket {
     bool loading = false;           // files are being deserialized by the startup loader
     std::vector<uint32_t> odd;      // entries with another resource layout than entries[0]
     std::vector<MaskIndex> masks;   // one per draw slot mask seen (at most kMaxMasks)
+    uint64_t last_ns = 0;           // last lookup or store (PS4_GNM_TEMPLATE_LAZY)
+    uint32_t users = 0;             // lookups between taking entries[0] and their compare (UnloadIdle skips it)
 };
 // Distinct slot masks indexed per bucket; draws with yet another mask compare every entry.
 constexpr size_t kMaxMasks = 32;
@@ -182,6 +185,7 @@ Cache C;
 void AddEntryLocked(Bucket& b, const Entry& e) {
     const uint32_t idx = (uint32_t)b.entries.size();
     b.entries.push_back(e);
+    b.last_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (C.ahead) C.by_code[e.key.code_hash[0]].emplace_back(e.key.bucket, idx);
     if (!gcn_shader_same_resource_layout(e.tmpl, b.entries[0].tmpl)) {
         b.odd.push_back(idx);
@@ -718,10 +722,12 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
             if (C.ahead && pass == 0) C.asked.insert(key.code_hash[0]);
             auto it = C.buckets.find(key.bucket);
             if (it == C.buckets.end()) return done(nullptr);
-            const Bucket& b = it->second;
+            Bucket& b = it->second;
+            b.last_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (!b.loading && b.files.empty()) {
                 if (b.entries.empty()) return done(nullptr);
                 base = b.entries[0].tmpl;
+                b.users++; // (UnloadIdle leaves the bucket alone until the compare below is done)
                 break;
             }
             C.not_ready++;
@@ -794,6 +800,7 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
                 if (test(i)) break;
         }
         C.compared += compared;
+        if (b.users) b.users--;
         static const bool verify_index = getenv("PS4_GNM_GCN_INDEX_VERIFY") != nullptr;
         if (verify_index) {
             // Debug (PS4_GNM_GCN_INDEX_VERIFY): the index must pick what a scan over every entry
@@ -830,6 +837,37 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
     }
     gcn_draw_spec_destroy(ds);
     return done(hit);
+}
+
+size_t UnloadIdle(uint64_t now_ns, uint64_t idle_ns, size_t* templates) {
+    if (templates) *templates = 0;
+    if (!C.enabled || !idle_ns) return 0;
+    std::vector<gcn_shader*> gone;
+    size_t buckets = 0;
+    {
+        std::lock_guard<std::mutex> lk(C.mu);
+        const size_t pending = C.pending.load();
+        for (auto& [id, b] : C.buckets) {
+            if (!ps4gnm_idle::BucketUnloadable(b.loading, b.files.size(), b.entries.size(), b.users, b.last_ns, now_ns,
+                                               idle_ns, C.ahead, pending))
+                continue;
+            // back to "not deserialized yet": the next lookup loads the files again (LoadBucket)
+            for (Entry& e : b.entries) {
+                b.files.push_back(e.name);
+                gone.push_back(e.tmpl);
+                e.tmpl = nullptr;
+            }
+            b.entries.clear();
+            b.entries.shrink_to_fit();
+            b.odd.clear();
+            b.masks.clear();
+            buckets++;
+        }
+    }
+    for (gcn_shader* t : gone) // outside the lock: nothing refers to them any more
+        if (t) gcn_shader_destroy(t);
+    if (templates) *templates = gone.size();
+    return buckets;
 }
 
 bool HasKeyEntries(const Key& key) {

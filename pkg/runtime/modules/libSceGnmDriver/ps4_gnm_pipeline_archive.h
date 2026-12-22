@@ -91,6 +91,31 @@ void Attach(MTLComputePipelineDescriptor* d);
 bool Contains(uint64_t stable_key);
 // True if only a file that stays closed holds the pipeline: building it takes as long as a new one.
 bool InClosedFile(uint64_t stable_key);
+// The closed file that holds the pipeline (-1: none, or it is in an open archive / queued), and that file's
+// estimated memory when open (EstimateBytes). The preparation before play opens each such file once, makes its
+// pipelines' objects from it and closes it again (OpenClosedFile; the caller drops the archive), instead of
+// compiling them all again (SotC: 16,751 pipelines took 49 s and were archived a second time).
+int ClosedFileOf(uint64_t stable_key);
+uint64_t ClosedFileBytes(int file_no);
+id<MTLBinaryArchive> OpenClosedFile(int file_no);
+// Groups pipeline keys by their closed file (pure; file_of returns -1 for keys of no closed file, which go to
+// *rest in their order). Files ascending, keys in their input order.
+template <class FileOf>
+std::vector<std::pair<int, std::vector<size_t>>> GroupByClosedFile(size_t n, FileOf file_of, std::vector<size_t>* rest) {
+    std::vector<std::pair<int, size_t>> in;
+    for (size_t i = 0; i < n; ++i) {
+        const int f = file_of(i);
+        if (f >= 0) in.push_back({f, i});
+        else if (rest) rest->push_back(i);
+    }
+    std::stable_sort(in.begin(), in.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::pair<int, std::vector<size_t>>> out;
+    for (const auto& [f, i] : in) {
+        if (out.empty() || out.back().first != f) out.push_back({f, {}});
+        out.back().second.push_back(i);
+    }
+    return out;
+}
 // Whether the renderer builds a pipeline inside the frame, or in the background with its draw left out
 // meanwhile. Inside the frame only what is quick there, i.e. what an open archive holds (`archived`): the
 // list of pipelines built by earlier sessions (`listed`) also names those whose archive is closed, was

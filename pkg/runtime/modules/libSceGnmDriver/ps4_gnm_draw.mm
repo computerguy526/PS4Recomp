@@ -122,6 +122,7 @@
 #include "ps4_gnm_unjitter.h"
 #include "ps4_gnm_decal_bias.h"
 #include "ps4_gnm_upload_arena.h"
+#include "ps4_gnm_idle_release.h"
 #include "ps4_gnm_util_passes.h"
 #include "ps4_gnm_vertex_layout.h"
 #include "ps4_metal_screen.h"
@@ -920,6 +921,7 @@ struct State {
     id<MTLComputePipelineState> detile_pso = nil;
     std::unordered_map<uint64_t, id<MTLBuffer>> detile_maps;
     std::unordered_map<uint32_t, id<MTLBuffer>> detile_staging; // by size class (log2 of the length)
+    std::unordered_map<uint32_t, uint64_t> detile_staging_use;  // last use by class (PS4_GNM_STAGING_IDLE_S)
     // indirect quad-list draws (EncodeQuadListIndirect): the conversion kernel; the shared quad
     // pattern of the non-indexed ones (quad_pattern_quads quads) and the largest quad count a
     // draw asked of it (written by the kernel, read by the encoder to grow the pattern)
@@ -1015,7 +1017,15 @@ struct State {
     std::unordered_set<uint64_t> msl_on_disk; // hashes of <msl_cache_dir>/<hash>.metal (CP thread)
     std::string msl_cache_dir;
     bool async_compile = true;
-    std::unordered_map<std::string, id<MTLRenderPipelineState>> gfx_pipes;
+    // (GfxPipe: the pipeline plus what PS4_GNM_PSO_IDLE_S needs; converts to and from the pipeline)
+    struct GfxPipe {
+        id<MTLRenderPipelineState> pso = nil;
+        uint64_t stable = 0; // made before play: its key in prebuilt.render (dropped together)
+        uint64_t last = 0;   // last lookup (g_mem.tick), with PS4_GNM_PSO_IDLE_S only
+        GfxPipe& operator=(id<MTLRenderPipelineState> p) { pso = p; return *this; }
+        operator id<MTLRenderPipelineState>() const { return pso; }
+    };
+    std::unordered_map<std::string, GfxPipe> gfx_pipes;
     std::unordered_map<uint64_t, id<MTLComputePipelineState>> cs_pipes;
     // compute pipelines built in the background for CsVariantFallback, by Shader::uid (async_mu)
     std::unordered_map<uint64_t, id<MTLComputePipelineState>> cs_pipes_bg;
@@ -1942,6 +1952,13 @@ struct GpuMem {
     // system memory pressure (PS4_GNM_MEMPRESSURE): over-budget behaviour until this time (CLOCK_UPTIME_RAW ns)
     std::atomic<uint64_t> pressure_until{0}, pressure_events{0};
     uint64_t park_cap = 0; // PS4_GNM_TEX_VOLATILE (ps4_gnm_texpark.h): parked-bytes cap, 0 = off
+    // sm8gb4 idle release (ps4_gnm_idle_release.h): PS4_GNM_STAGING_IDLE_S, PS4_GNM_PSO_IDLE_S, PS4_GNM_TEMPLATE_LAZY
+    uint64_t staging_idle_ns = 0, pso_idle_ns = 0, tmpl_idle_ns = 0;
+    uint64_t idle_last = 0, play_start = 0;
+    bool prebuilt_purged = false;
+    std::atomic<uint64_t> staging_freed{0}, staging_freed_bytes{0}, psos_dropped{0}, prebuilt_dropped{0},
+        tmpl_buckets{0}, tmpl_freed{0}, prebuilt_live{0};
+    std::atomic<int64_t> purge_foot_before{-1}; // footprint just before the one-time prebuilt purge (MiB)
 };
 GpuMem g_mem;
 // The texture cache as seen by the sampler thread (set once the cache exists).
@@ -1977,8 +1994,18 @@ void StartGpuMemSampler(uint64_t mem_size) {
     ps4_lowmem_preset low{};
     ps4_lowmem_preset_init(&low, ps4_gpumem_mem_total(), getenv("PS4_LOW_MEMORY"));
     char b_gpu[24], b_tex[24], b_idle[24], b_scrub[24];
-    const char* w_gpu = ps4_lowmem_pick(getenv("PS4_GNM_GPU_BUDGET_MB"), low.on, low.gpu_budget_mb, b_gpu, sizeof(b_gpu));
-    const char* w_tex = ps4_lowmem_pick(getenv("PS4_GNM_TEX_CACHE_MB"), low.on, low.tex_cache_mb, b_tex, sizeof(b_tex));
+    // the caps yield to the preset (a title profile's bigger cache must not undo it); PS4_LOW_MEMORY_KEEP_WORDS=1: word wins
+    const char* kw = getenv("PS4_LOW_MEMORY_KEEP_WORDS");
+    const int keep_words = kw && kw[0] == '1' && !kw[1];
+    const char* w_gpu = ps4_lowmem_pick_cap(getenv("PS4_GNM_GPU_BUDGET_MB"), low.on, low.gpu_budget_mb, keep_words, b_gpu, sizeof(b_gpu));
+    const char* w_tex = ps4_lowmem_pick_cap(getenv("PS4_GNM_TEX_CACHE_MB"), low.on, low.tex_cache_mb, keep_words, b_tex, sizeof(b_tex));
+    g_mem.staging_idle_ns = ps4_gnm_idle_word_ns(getenv("PS4_GNM_STAGING_IDLE_S"), low.on ? low.staging_idle_s : 0);
+    g_mem.pso_idle_ns = ps4_gnm_idle_word_ns(getenv("PS4_GNM_PSO_IDLE_S"), 0);
+    g_mem.tmpl_idle_ns = ps4_gnm_idle_word_ns(getenv("PS4_GNM_TEMPLATE_LAZY"), 0);
+    if (g_mem.staging_idle_ns || g_mem.pso_idle_ns || g_mem.tmpl_idle_ns)
+        fprintf(stderr, "[gnm-mem] idle release: staging %llu s, pipelines %llu s, shader templates %llu s (0 = off)\n",
+                (unsigned long long)(g_mem.staging_idle_ns / 1000000000ull), (unsigned long long)(g_mem.pso_idle_ns / 1000000000ull),
+                (unsigned long long)(g_mem.tmpl_idle_ns / 1000000000ull));
     const char* w_idle = ps4_lowmem_pick(getenv("PS4_GNM_GPU_WINDOW_IDLE_S"), low.on, low.window_idle_s, b_idle, sizeof(b_idle));
     const char* w_scrub = ps4_lowmem_pick(getenv("PS4_GNM_MEM_SCRUB"), low.on, low.scrub_s, b_scrub, sizeof(b_scrub));
     // the policy is needed by GuestBuffer even if the accounting below cannot start
@@ -2127,6 +2154,14 @@ void StartGpuMemSampler(uint64_t mem_size) {
                             ps.known, ps.closed, ps.closed_files, (unsigned long long)ps.asked,
                             (unsigned long long)ps.from_file, ps.open_files, (unsigned long long)(ps.open_bytes >> 20));
                 }
+                if (g_mem.staging_idle_ns || g_mem.pso_idle_ns || g_mem.tmpl_idle_ns)
+                    fprintf(stderr, "[gnm-mem] idle release: staging freed %llu (%llu MiB); render pipelines dropped %llu "
+                                    "(made before play and never asked %llu; %llu made before play still held), footprint before "
+                                    "that purge %lld MiB; template buckets unloaded %llu (%llu templates)\n",
+                            (unsigned long long)g_mem.staging_freed.load(), (unsigned long long)(g_mem.staging_freed_bytes.load() >> 20),
+                            (unsigned long long)g_mem.psos_dropped.load(), (unsigned long long)g_mem.prebuilt_dropped.load(),
+                            (unsigned long long)g_mem.prebuilt_live.load(), (long long)g_mem.purge_foot_before.load(),
+                            (unsigned long long)g_mem.tmpl_buckets.load(), (unsigned long long)g_mem.tmpl_freed.load());
             }
             // PS4_GNM_MEM_SCRUB=<seconds>: zero pages that reads of unmapped guest addresses left (recomp_vm_release.h)
             if (scrub_s && s.t_ns - scrub_last >= scrub_s * 1000000000ull && S.ctx) {
@@ -2230,6 +2265,73 @@ void EvictDetileCaches() {
     for (auto& [k, b] : S.detile_staging) S.be->Evict(b, OpenSeqMax());
     S.detile_maps.clear();
     S.detile_staging.clear();
+}
+
+// sm8gb4 idle release (encoder thread, from Commit, at most once a second): staging classes, render pipelines,
+// translation-cache templates not used for their word's seconds (ps4_gnm_idle_release.h). Each is re-created on use.
+void IdleRelease() {
+    if (!g_mem.staging_idle_ns && !g_mem.pso_idle_ns && !g_mem.tmpl_idle_ns) return;
+    const uint64_t now = g_mem.tick;
+    if (!g_mem.play_start) g_mem.play_start = now;
+    if (now - g_mem.idle_last < 1000000000ull) return;
+    g_mem.idle_last = now;
+    if (g_mem.staging_idle_ns) {
+        for (auto it = S.detile_staging.begin(); it != S.detile_staging.end();) {
+            const auto u = S.detile_staging_use.find(it->first);
+            const uint64_t last = u == S.detile_staging_use.end() ? 0 : u->second;
+            if (ps4_gnm_idle_due(now, last, g_mem.staging_idle_ns)) {
+                g_mem.staging_freed.fetch_add(1, std::memory_order_relaxed);
+                g_mem.staging_freed_bytes.fetch_add(it->second.length, std::memory_order_relaxed);
+                S.be->Evict(it->second, OpenSeqMax()); // (a command buffer in flight keeps it until it completes)
+                it = S.detile_staging.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (g_mem.pso_idle_ns) {
+        uint64_t dropped = 0, pre = 0;
+        if (ps4gnm_idle::PrebuiltPurgeDue(g_mem.prebuilt_purged, g_mem.play_start, now, g_mem.pso_idle_ns)) {
+            g_mem.prebuilt_purged = true;
+            g_mem.purge_foot_before.store((int64_t)(ps4_gpumem_footprint_bytes() >> 20));
+            std::unordered_set<uint64_t> live;
+            for (const auto& [k, gp] : S.gfx_pipes)
+                if (gp.stable) live.insert(gp.stable);
+            for (auto it = S.prebuilt.render.begin(); it != S.prebuilt.render.end();) {
+                if (!live.count(it->first)) {
+                    it = S.prebuilt.render.erase(it);
+                    pre++;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto it = S.gfx_pipes.begin(); it != S.gfx_pipes.end();) {
+            State::GfxPipe& gp = it->second;
+            if (!gp.last) gp.last = now; // made since the last sweep
+            if (gp.pso && ps4_gnm_idle_due(now, gp.last, g_mem.pso_idle_ns)) {
+                if (gp.stable) S.prebuilt.render.erase(gp.stable);
+                it = S.gfx_pipes.erase(it);
+                dropped++;
+            } else {
+                ++it;
+            }
+        }
+        if (dropped) g_mem.psos_dropped.fetch_add(dropped, std::memory_order_relaxed);
+        if (pre) {
+            g_mem.prebuilt_dropped.fetch_add(pre, std::memory_order_relaxed);
+            g_mem.psos_dropped.fetch_add(pre, std::memory_order_relaxed);
+        }
+        g_mem.prebuilt_live.store(S.prebuilt.render.size(), std::memory_order_relaxed);
+    }
+    if (g_mem.tmpl_idle_ns) {
+        size_t t = 0;
+        const size_t b = ps4gnm_shader_cache::UnloadIdle(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), g_mem.tmpl_idle_ns, &t);
+        if (b) {
+            g_mem.tmpl_buckets.fetch_add(b, std::memory_order_relaxed);
+            g_mem.tmpl_freed.fetch_add(t, std::memory_order_relaxed);
+        }
+    }
 }
 
 void SweepGuestWindows() {
@@ -3481,6 +3583,7 @@ void Commit() {
     EndEncoders();
     g_mem.tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     SweepGuestWindows();
+    IdleRelease();
     AliasPruneReleased();
     EvictTextures();
     {
@@ -8986,6 +9089,7 @@ id<MTLBuffer> TextureStaging(uint64_t bytes, GnmCmdTarget target) {
     if ((1ull << cls) < bytes) return nil;
     // Main and Upload share a queue; the async compute queue needs its own scratch buffers.
     const uint32_t key = cls + (target == GnmCmdTarget::AsyncCompute ? 64 : 0);
+    S.detile_staging_use[key] = g_mem.tick;
     const auto it = S.detile_staging.find(key);
     if (it != S.detile_staging.end()) return it->second;
     id<MTLBuffer> staging = [S.dev newBufferWithLength:(NSUInteger)(1ull << cls) options:MTLResourceStorageModePrivate];
@@ -11169,6 +11273,7 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
     if (last_pso && key == last_key) return last_pso;
     auto it = S.gfx_pipes.find(key);
     if (it != S.gfx_pipes.end()) {
+        it->second.last = g_mem.tick;
         if (it->second) {
             last_key = key;
             last_pso = it->second;
@@ -11205,7 +11310,10 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
         RecordPipelineState(stable_key.data(), stable_key.size());
         g_guest.SetFailed(guest.id, false);
         g_compile.prebuilt_render_hits++;
-        S.gfx_pipes[key] = pb->second;
+        State::GfxPipe& gp = S.gfx_pipes[key];
+        gp = pb->second;
+        gp.stable = stable;
+        gp.last = g_mem.tick;
         return pb->second;
     }
     static const bool trust_list = [] {
@@ -22609,9 +22717,10 @@ template <class Describe> void PresentStats(Describe&& describe) {
     if (g_replay) g_replay->SetDirect(false);
     // PS4_GNM_ARENA_KEEP=<n>: free 4 MiB upload chunks kept, instead of UploadArena::kKeep
     static const size_t arena_keep = [] {
-        const char* v = getenv("PS4_GNM_ARENA_KEEP");
-        const size_t n = v ? (size_t)strtoull(v, nullptr, 10) : 0;
-        return n ? n : UploadArena::kKeep;
+        // (4 with PS4_LOW_MEMORY unless the word is set)
+        ps4_lowmem_preset low{};
+        ps4_lowmem_preset_init(&low, ps4_gpumem_mem_total(), getenv("PS4_LOW_MEMORY"));
+        return (size_t)ps4_gnm_arena_keep(getenv("PS4_GNM_ARENA_KEEP"), &low, UploadArena::kKeep);
     }();
     S.arena.keep.store(arena_keep, std::memory_order_relaxed);
     g_gpu_opt.Present(presents + 1);
