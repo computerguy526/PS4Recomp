@@ -3420,6 +3420,13 @@ void TextureCache::Clear() {
 }
 
 // ---- PS4_GNM_TEX_VOLATILE (ps4_gnm_texpark.h) ----
+void TextureCache::DropParked() {
+    TimedLock lk(mutex_);
+    std::vector<Entry*> parked;
+    parked_.TakeAll(&parked);
+    FreeParkedLocked(parked);
+}
+
 bool TextureCache::ParkLocked(Entry* e) {
     // only a plain sampled texture in shared memory: nothing else hangs off it
     if (!park_cap_ || e->kind != Entry::Sampled || !e->tex || e->samples > 1 || e->alias || e->volume ||

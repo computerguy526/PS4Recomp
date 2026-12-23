@@ -238,6 +238,36 @@ uint64_t ps4_gpumem_pressure_until(unsigned long level, uint64_t now_ns, uint64_
 // Over-budget state the renderer acts on: the budget's own, or a pressure hold not yet ended.
 int ps4_gpumem_effective_over(int budget_over, uint64_t now_ns, uint64_t pressure_until_ns);
 
+// ---- GPU out-of-memory guard (PS4_GNM_OOM_GUARD=1, default off) ----
+// A command buffer that Metal fails with an out-of-memory error loses its GPU work; the game then reads garbage
+// and can ask for huge draw captures, so device memory runs away. With the guard, such a failure holds the
+// renderer over budget for 30 s and asks for an immediate purge, draw captures are capped per frame, and while
+// the charged total is above 1.5 x RAM no new device buffer over 16 MiB is made.
+typedef struct ps4_oomguard {
+    int on;
+    uint64_t capture_frame_bytes; // captured vertices per frame at most (0 = no cap)
+    uint64_t refuse_charged;      // charged total above which large buffers are refused (0 = never)
+} ps4_oomguard;
+#define PS4_GNM_OOM_HOLD_NS 30000000000ull
+#define PS4_GNM_OOM_REFUSE_BYTES (16ull << 20)
+// word: PS4_GNM_OOM_GUARD ("1" = on). capture_mb: PS4_GNM_CAPTURE_FRAME_MB (NULL or junk = 256, "0" = no cap).
+void ps4_oomguard_init(ps4_oomguard *g, const char *word, const char *capture_mb, uint64_t mem_total);
+// 1 for Metal's out-of-memory failure: MTLCommandBufferErrorOutOfMemory (8) or a description naming it.
+int ps4_gpumem_is_oom(long code, const char *description);
+// The hold end after a failure at now_ns (never earlier than until_ns).
+uint64_t ps4_gpumem_oom_hold(uint64_t now_ns, uint64_t until_ns);
+// Which failures get a log line: the first 3, then the powers of two (n counts from 1).
+int ps4_gpumem_oom_log_due(uint64_t n);
+// Captured vertex bytes of the current frame. A new window starts with a new frame, or after 1 s without one
+// (a game that stopped presenting must not lose every later capture).
+typedef struct ps4_capture_window {
+    uint64_t frame, start_ns, used;
+} ps4_capture_window;
+// 1 and counted when `bytes` more may be captured in this frame; 0 when the draw must be skipped.
+int ps4_capture_admit(ps4_capture_window *w, const ps4_oomguard *g, uint64_t frame, uint64_t now_ns, uint64_t bytes);
+// 1 when a new device buffer of `bytes` must not be made.
+int ps4_oomguard_refuse(const ps4_oomguard *g, uint64_t charged, uint64_t bytes);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1142,6 +1142,8 @@ public:
     // PS4_GNM_TEX_VOLATILE (ps4_gnm_texpark.h): evicted sampled textures are parked volatile instead of freed, up to
     // cap bytes (0: off, the default). Set once, before the first lookup.
     void SetParkCap(uint64_t cap_bytes) { park_cap_ = cap_bytes; }
+    // Frees every parked texture now (PS4_GNM_OOM_GUARD, after a GPU out-of-memory failure).
+    void DropParked();
     struct ParkStats {
         uint64_t count = 0, bytes = 0;     // parked now
         uint64_t parked = 0, revived = 0;  // totals: parked, taken back with their contents

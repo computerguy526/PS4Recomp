@@ -41,6 +41,8 @@ struct UploadArena {
     void (*on_new)(id<MTLBuffer>) = nullptr;
     void (*on_drop)(id<MTLBuffer>) = nullptr;
     void (*on_retired)(id<MTLBuffer>, uint64_t seq) = nullptr;
+    // PS4_GNM_OOM_GUARD: false refuses a new buffer of `size` bytes (the Alloc fails); unset: all are made
+    bool (*admit)(size_t size) = nullptr;
 
     bool Alloc(id<MTLDevice> dev, size_t size, size_t align, __strong id<MTLBuffer>* out, size_t* off,
                void** ptr) {
@@ -78,6 +80,7 @@ struct UploadArena {
             }
         }
         if (!b) {
+            if (admit && !admit(size)) return false;
             b = [dev newBufferWithLength:std::max(size, kChunk) options:MTLResourceStorageModeShared];
             if (b) ++made, made_bytes += b.length;
             if (b && on_new) on_new(b);

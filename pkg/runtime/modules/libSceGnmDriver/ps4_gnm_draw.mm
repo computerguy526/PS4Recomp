@@ -1951,6 +1951,12 @@ struct GpuMem {
     std::atomic<uint64_t> refused_large{0}, refused_holes{0}, refused_written{0}, copies{0}, copy_bytes{0};
     // system memory pressure (PS4_GNM_MEMPRESSURE): over-budget behaviour until this time (CLOCK_UPTIME_RAW ns)
     std::atomic<uint64_t> pressure_until{0}, pressure_events{0};
+    // PS4_GNM_OOM_GUARD (ps4_gnm_membudget.h): set by StartGpuMemSampler; the hold and purge request come from
+    // the completion handler
+    ps4_oomguard oom{};
+    std::atomic<uint64_t> oom_until{0}, oom_fails{0}, oom_capture_skips{0}, oom_refused{0};
+    std::atomic<bool> oom_purge{false};
+    ps4_capture_window capture{}; // encoder thread
     uint64_t park_cap = 0; // PS4_GNM_TEX_VOLATILE (ps4_gnm_texpark.h): parked-bytes cap, 0 = off
     // sm8gb4 idle release (ps4_gnm_idle_release.h): PS4_GNM_STAGING_IDLE_S, PS4_GNM_PSO_IDLE_S, PS4_GNM_TEMPLATE_LAZY
     uint64_t staging_idle_ns = 0, pso_idle_ns = 0, tmpl_idle_ns = 0;
@@ -1987,6 +1993,15 @@ void TakeGpuMemSample(ps4_gpumem_sample* s) {
     s->footprint = ps4_gpumem_footprint_bytes();
     s->device = S.dev ? (uint64_t)S.dev.currentAllocatedSize : 0;
     ps4_gpumem_windows_read(&g_mem.wins, s);
+}
+
+// PS4_GNM_OOM_GUARD: false when a new device buffer of `size` bytes must not be made. Any thread.
+bool OomAdmitBuffer(uint64_t size) {
+    if (!ps4_oomguard_refuse(&g_mem.oom, g_mem.charged.load(std::memory_order_relaxed), size)) return true;
+    g_mem.oom_refused.fetch_add(1, std::memory_order_relaxed);
+    RLog("oom-refuse", "[gnm-mem] out-of-memory guard: a %llu MiB buffer refused (charged %llu MiB)",
+         (unsigned long long)(size >> 20), (unsigned long long)(g_mem.charged.load() >> 20));
+    return false;
 }
 
 void StartGpuMemSampler(uint64_t mem_size) {
@@ -2035,6 +2050,14 @@ void StartGpuMemSampler(uint64_t mem_size) {
             dispatch_resume(s_press);
         }
     }
+    ps4_oomguard_init(&g_mem.oom, getenv("PS4_GNM_OOM_GUARD"), getenv("PS4_GNM_CAPTURE_FRAME_MB"), ps4_gpumem_mem_total());
+    if (g_mem.oom.on) {
+        S.arena.admit = +[](size_t size) { return OomAdmitBuffer(size); };
+        fprintf(stderr, "[gnm-mem] out-of-memory guard on: captures %llu MiB a frame (0 = no cap), buffers over 16 MiB "
+                        "refused above %llu MiB charged\n",
+                (unsigned long long)(g_mem.oom.capture_frame_bytes >> 20),
+                (unsigned long long)(g_mem.oom.refuse_charged >> 20));
+    }
     g_mem.tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!ps4_gpumem_windows_init(&g_mem.wins, mem_size, kAcctWindow)) return;
     g_mem.wired_base = ps4_gpumem_wired_bytes();
@@ -2072,8 +2095,9 @@ void StartGpuMemSampler(uint64_t mem_size) {
             const int change = ps4_gpumem_budget_update(&budget, &g_mem.policy, charged);
             g_mem.charged.store(charged, std::memory_order_relaxed);
             const bool pressed = ps4_gpumem_effective_over(0, s.t_ns, g_mem.pressure_until.load(std::memory_order_relaxed));
-            g_mem.over.store(ps4_gpumem_effective_over(budget.over != 0, s.t_ns,
-                                                       g_mem.pressure_until.load(std::memory_order_relaxed)) != 0,
+            const uint64_t hold_until = std::max(g_mem.pressure_until.load(std::memory_order_relaxed),
+                                                 g_mem.oom_until.load(std::memory_order_relaxed));
+            g_mem.over.store(ps4_gpumem_effective_over(budget.over != 0, s.t_ns, hold_until) != 0,
                              std::memory_order_release);
             if (pressed && !was_pressed && scrub_s) scrub_last = 0; // pressure began: give back unmapped-address pages now
             was_pressed = pressed;
@@ -2144,6 +2168,11 @@ void StartGpuMemSampler(uint64_t mem_size) {
                             (unsigned long long)(db[1] >> 20), (unsigned long long)dc[2], (unsigned long long)(db[2] >> 20),
                             (unsigned long long)dc[3], (unsigned long long)(db[3] >> 20));
                 }
+                if (g_mem.oom.on)
+                    fprintf(stderr, "[gnm-mem] out-of-memory guard: %llu command buffers failed, %llu captures skipped, "
+                                    "%llu large buffers refused\n",
+                            (unsigned long long)g_mem.oom_fails.load(), (unsigned long long)g_mem.oom_capture_skips.load(),
+                            (unsigned long long)g_mem.oom_refused.load());
                 fprintf(stderr, "[gnm-mem] sweeps: %.1f ms total, longest %.2f ms since the last line\n",
                         g_mem.sweep_ns.exchange(0, std::memory_order_relaxed) / 1e6,
                         g_mem.sweep_max_ns.exchange(0, std::memory_order_relaxed) / 1e6);
@@ -2338,11 +2367,22 @@ void SweepGuestWindows() {
     g_mem.copies_open.clear(); // their upload chunks are recycled once this command buffer is done
     if (!g_mem.on) return;
     RetirePendingWindows();
-    const bool over = g_mem.over.load(std::memory_order_acquire);
+    bool over = g_mem.over.load(std::memory_order_acquire);
     const uint64_t now = g_mem.tick;
+    // PS4_GNM_OOM_GUARD: a failed command buffer purges at once; no textures are parked while its hold lasts
+    const bool oom_purge = g_mem.oom.on && g_mem.oom_purge.exchange(false, std::memory_order_acq_rel);
+    if (oom_purge) {
+        over = true;
+        g_mem.last_sweep = 0;
+    }
+    if (g_mem.oom.on && S.tex && g_mem.park_cap) {
+        const bool hold = now < g_mem.oom_until.load(std::memory_order_relaxed);
+        if (oom_purge) S.tex->DropParked();
+        S.tex->SetParkCap(hold ? 0 : g_mem.park_cap);
+    }
     // once a second; over budget at every commit until a sweep has run in this state
     static bool swept_over = false;
-    if (now - g_mem.last_sweep < 1000000000ull && !(over && !swept_over)) return;
+    if (!oom_purge && now - g_mem.last_sweep < 1000000000ull && !(over && !swept_over)) return;
     g_mem.last_sweep = now;
     swept_over = over;
     if (g_mem.policy.idle_ns && now - g_mem.last_refused_clear >= g_mem.policy.idle_ns) {
@@ -2367,7 +2407,7 @@ void SweepGuestWindows() {
         RLog("gpumem-release", "[gnm-mem] released %llu guest window buffers (%llu MiB)%s", (unsigned long long)n_rel,
              (unsigned long long)(bytes >> 20), over ? " (over budget)" : " (idle)");
     }
-    if (ps4_gpumem_purge_due(&g_mem.purge, over, g_mem.charged.load(std::memory_order_relaxed))) {
+    if (ps4_gpumem_purge_due(&g_mem.purge, over, g_mem.charged.load(std::memory_order_relaxed)) || oom_purge) {
         // staging caches are re-created on demand (they leave the residency sets after the open seq)
         EvictDetileCaches();
         std::lock_guard<std::mutex> lk(S.arena.free_mu);
@@ -3419,7 +3459,22 @@ void CommitDoneFn(void* p, const GnmCompletion& c) {
     }
     RunFences();
     NoteSeqCompleted();
-    if (c.failed) {
+    bool oom_quiet = false; // PS4_GNM_OOM_GUARD: an out-of-memory failure past the third prints no details
+    if (c.failed && g_mem.oom.on && ps4_gpumem_is_oom((long)c.error.code, c.error.localizedDescription.UTF8String)) {
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        g_mem.oom_until.store(ps4_gpumem_oom_hold(now, g_mem.oom_until.load()));
+        g_mem.over.store(true, std::memory_order_release);
+        g_mem.oom_purge.store(true, std::memory_order_release);
+        const uint64_t n = g_mem.oom_fails.fetch_add(1, std::memory_order_relaxed) + 1;
+        oom_quiet = n > 3;
+        if (ps4_gpumem_oom_log_due(n))
+            fprintf(stderr, "[gnm-mem] GPU out of memory: command buffer gnm-%llu failed (%llu so far): purging and "
+                            "holding over budget for 30 s; charged %llu MiB\n",
+                    (unsigned long long)d->cmd_index, (unsigned long long)n,
+                    (unsigned long long)(g_mem.charged.load() >> 20));
+        if (oom_quiet && d->tickets) GmCommandBufferFailed(*d->tickets);
+    }
+    if (c.failed && !oom_quiet) {
         // how long the seq ran on the GPU tells a hang (about the system's time limit) from a fault
         // (cut short); the error's userInfo carries what Metal says beyond its generic description
         fprintf(stderr, "[gnm-draw] command buffer gnm-%llu failed after %.1f ms on the GPU: %s\n",
@@ -9098,6 +9153,7 @@ id<MTLBuffer> TextureStaging(uint64_t bytes, GnmCmdTarget target) {
     S.detile_staging_use[key] = g_mem.tick;
     const auto it = S.detile_staging.find(key);
     if (it != S.detile_staging.end()) return it->second;
+    if (g_mem.oom.on && !OomAdmitBuffer(1ull << cls)) return nil;
     id<MTLBuffer> staging = [S.dev newBufferWithLength:(NSUInteger)(1ull << cls) options:MTLResourceStorageModePrivate];
     if (!staging) return nil;
     S.be->MakeResident(staging, GnmResidencyClass::Builtin);
@@ -9495,7 +9551,9 @@ id<MTLTexture> PackedArrayFor(const ImageDesc& img, bool encode) {
             total += bw * bh * 16 * slices;
         }
         if (pa.staging) S.be->Evict(pa.staging, OpenSeqMax());
-        pa.staging = [S.dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
+        pa.staging = g_mem.oom.on && !OomAdmitBuffer(total)
+                         ? nil
+                         : [S.dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
         if (!pa.staging) return nil;
         S.be->MakeResident(pa.staging, GnmResidencyClass::Builtin);
     }
@@ -19649,6 +19707,14 @@ void DrawEncode(DrawRec& r) {
                 NoteSkip(SkipReason::RectSize);
                 return;
             }
+            if (g_mem.oom.on && !ps4_capture_admit(&g_mem.capture, &g_mem.oom, S.present_idx,
+                                                   clock_gettime_nsec_np(CLOCK_UPTIME_RAW), bytes)) {
+                g_mem.oom_capture_skips.fetch_add(1, std::memory_order_relaxed);
+                RLog("capture-cap", "%s: out-of-memory guard: a triangle capture of %llu bytes over the frame's cap; skipped",
+                     args.name, (unsigned long long)bytes);
+                NoteSkip(SkipReason::RectSize);
+                return;
+            }
             if (!S.arena.Alloc(S.dev, (size_t)bytes, 16, &rect_bufs.vertices, &voff, &vp_)) {
                 RLog("pv-arena", "%s: no arena memory for the %llu bytes of a triangle capture; skipped", args.name,
                      (unsigned long long)bytes);
@@ -19694,6 +19760,14 @@ void DrawEncode(DrawRec& r) {
             if (bytes > kRectCaptureBytes) {
                 RLog("rect-size", "%s: RectList of %u vertices x %u instances needs %llu bytes; skipped", args.name, n,
                      inst, (unsigned long long)bytes);
+                NoteSkip(SkipReason::RectSize);
+                return;
+            }
+            if (g_mem.oom.on && !ps4_capture_admit(&g_mem.capture, &g_mem.oom, S.present_idx,
+                                                   clock_gettime_nsec_np(CLOCK_UPTIME_RAW), bytes)) {
+                g_mem.oom_capture_skips.fetch_add(1, std::memory_order_relaxed);
+                RLog("capture-cap", "%s: out-of-memory guard: a RectList capture of %llu bytes over the frame's cap; skipped",
+                     args.name, (unsigned long long)bytes);
                 NoteSkip(SkipReason::RectSize);
                 return;
             }

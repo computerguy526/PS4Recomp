@@ -469,3 +469,41 @@ uint64_t ps4_gpumem_pressure_until(unsigned long level, uint64_t now_ns, uint64_
 int ps4_gpumem_effective_over(int budget_over, uint64_t now_ns, uint64_t pressure_until_ns) {
     return budget_over || now_ns < pressure_until_ns;
 }
+
+void ps4_oomguard_init(ps4_oomguard *g, const char *word, const char *capture_mb, uint64_t mem_total) {
+    memset(g, 0, sizeof(*g));
+    if (!word || strcmp(word, "1") != 0) return;
+    g->on = 1;
+    uint64_t mb = parse_u64(capture_mb);
+    const int zero = capture_mb && capture_mb[0] == '0' && capture_mb[1] == 0;
+    if (!zero && (!mb || mb > (UINT64_MAX >> 20))) mb = 256;
+    g->capture_frame_bytes = mb << 20;
+    g->refuse_charged = mem_total / 2 * 3; // 0 when the size is unknown: never
+}
+
+int ps4_gpumem_is_oom(long code, const char *description) {
+    return code == 8 || (description && strstr(description, "OutOfMemory") != NULL);
+}
+
+uint64_t ps4_gpumem_oom_hold(uint64_t now_ns, uint64_t until_ns) {
+    const uint64_t end = now_ns + PS4_GNM_OOM_HOLD_NS;
+    return end > until_ns ? end : until_ns;
+}
+
+int ps4_gpumem_oom_log_due(uint64_t n) { return n && (n <= 3 || (n & (n - 1)) == 0); }
+
+int ps4_capture_admit(ps4_capture_window *w, const ps4_oomguard *g, uint64_t frame, uint64_t now_ns, uint64_t bytes) {
+    if (!g->on || !g->capture_frame_bytes) return 1;
+    if (frame != w->frame || now_ns - w->start_ns >= 1000000000ull) {
+        w->frame = frame;
+        w->start_ns = now_ns;
+        w->used = 0;
+    }
+    if (bytes > g->capture_frame_bytes || w->used > g->capture_frame_bytes - bytes) return 0;
+    w->used += bytes;
+    return 1;
+}
+
+int ps4_oomguard_refuse(const ps4_oomguard *g, uint64_t charged, uint64_t bytes) {
+    return g->on && g->refuse_charged && bytes > PS4_GNM_OOM_REFUSE_BYTES && charged > g->refuse_charged;
+}

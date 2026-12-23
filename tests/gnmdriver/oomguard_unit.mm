@@ -1,0 +1,112 @@
+// Host test of PS4_GNM_OOM_GUARD (ps4_gnm_membudget.h): the decisions the completion handler and the encoder take
+// after a Metal out-of-memory failure, driven with synthetic failures, plus the upload arena's admit hook.
+// No GPU: the arena is given no device and only its refusal path is run.
+#include "ps4_gnm_membudget.h"
+#include "ps4_gnm_upload_arena.h"
+
+#include <stdio.h>
+
+static int fails;
+#define CHECK(c)                                                         \
+    do {                                                                 \
+        if (!(c)) {                                                      \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #c); \
+            fails++;                                                     \
+        }                                                                \
+    } while (0)
+
+static const uint64_t GiB = 1ull << 30, MiB = 1ull << 20, S = 1000000000ull;
+
+static void test_words(void) {
+    ps4_oomguard g;
+    for (const char *w : {(const char *)NULL, "0", "yes", "11"}) {
+        ps4_oomguard_init(&g, w, NULL, 8 * GiB);
+        CHECK(!g.on && !g.capture_frame_bytes && !g.refuse_charged);
+    }
+    ps4_oomguard_init(&g, "1", NULL, 8 * GiB);
+    CHECK(g.on && g.capture_frame_bytes == 256 * MiB && g.refuse_charged == 12 * GiB);
+    ps4_oomguard_init(&g, "1", "64", 8 * GiB);
+    CHECK(g.capture_frame_bytes == 64 * MiB);
+    ps4_oomguard_init(&g, "1", "0", 8 * GiB);
+    CHECK(g.capture_frame_bytes == 0);
+    ps4_oomguard_init(&g, "1", "junk", 0);
+    CHECK(g.capture_frame_bytes == 256 * MiB && g.refuse_charged == 0);
+}
+
+static void test_error_kind(void) {
+    CHECK(ps4_gpumem_is_oom(8, NULL));
+    CHECK(ps4_gpumem_is_oom(1, "Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"));
+    CHECK(!ps4_gpumem_is_oom(2, "Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)"));
+    CHECK(!ps4_gpumem_is_oom(1, NULL));
+}
+
+// 11 failures in one burst, as in the SotC run: the hold moves with the last one, the log stays short, and the
+// renderer acts over budget until the hold ends.
+static void test_failure_burst(void) {
+    uint64_t until = 0, lines = 0;
+    for (uint64_t n = 1; n <= 11; ++n) {
+        const uint64_t now = 100 * S + n * S / 10;
+        until = ps4_gpumem_oom_hold(now, until);
+        CHECK(until == now + PS4_GNM_OOM_HOLD_NS);
+        lines += ps4_gpumem_oom_log_due(n);
+    }
+    CHECK(lines == 5); // 1, 2, 3, 4, 8
+    CHECK(ps4_gpumem_oom_hold(0, until) == until); // never earlier
+    CHECK(ps4_gpumem_effective_over(0, until - 1, until));
+    CHECK(!ps4_gpumem_effective_over(0, until, until));
+    CHECK(!ps4_gpumem_oom_log_due(0));
+    CHECK(ps4_gpumem_oom_log_due(2048) && !ps4_gpumem_oom_log_due(2748));
+}
+
+static void test_capture_cap(void) {
+    ps4_oomguard off, on;
+    ps4_oomguard_init(&off, NULL, NULL, 8 * GiB);
+    ps4_oomguard_init(&on, "1", NULL, 8 * GiB);
+    ps4_capture_window w{};
+    for (int i = 0; i < 100; ++i) CHECK(ps4_capture_admit(&w, &off, 1, S, 64 * MiB));
+    for (int i = 0; i < 4; ++i) CHECK(ps4_capture_admit(&w, &on, 1, S, 64 * MiB));
+    CHECK(!ps4_capture_admit(&w, &on, 1, S, 1));       // the frame is full
+    CHECK(ps4_capture_admit(&w, &on, 2, S, 64 * MiB)); // the next frame starts empty
+    CHECK(!ps4_capture_admit(&w, &on, 2, S, 257 * MiB));
+    CHECK(ps4_capture_admit(&w, &on, 2, S, 192 * MiB)); // a refused draw counts nothing
+    CHECK(!ps4_capture_admit(&w, &on, 2, S + S / 2, 1));
+    CHECK(ps4_capture_admit(&w, &on, 2, 2 * S, 1)); // no present for 1 s: a new window
+    CHECK(!ps4_capture_admit(&w, &on, 2, 2 * S, UINT64_MAX));
+}
+
+static uint64_t s_charged;
+static ps4_oomguard s_guard;
+static int s_asked;
+
+static void test_refuse_and_arena(void) {
+    ps4_oomguard_init(&s_guard, "1", NULL, 8 * GiB);
+    CHECK(!ps4_oomguard_refuse(&s_guard, 12 * GiB, 64 * MiB));
+    CHECK(ps4_oomguard_refuse(&s_guard, 12 * GiB + 1, 64 * MiB));
+    CHECK(!ps4_oomguard_refuse(&s_guard, 37 * GiB, 16 * MiB)); // small buffers always
+    ps4_oomguard off;
+    ps4_oomguard_init(&off, NULL, NULL, 8 * GiB);
+    CHECK(!ps4_oomguard_refuse(&off, 37 * GiB, 64 * MiB));
+
+    ps4draw::UploadArena arena;
+    arena.admit = +[](size_t size) {
+        s_asked++;
+        return !ps4_oomguard_refuse(&s_guard, s_charged, size);
+    };
+    s_charged = 37 * GiB;
+    id<MTLBuffer> b = nil;
+    size_t off_ = 0;
+    void *p = NULL;
+    CHECK(!arena.Alloc(nil, 64 * MiB, 16, &b, &off_, &p));
+    CHECK(s_asked == 1 && !b && arena.cur.empty() && !arena.made);
+}
+
+int main(void) {
+    test_words();
+    test_error_kind();
+    test_failure_burst();
+    test_capture_cap();
+    test_refuse_and_arena();
+    if (fails) return fprintf(stderr, "oomguard_unit: %d failures\n", fails), 1;
+    puts("oomguard_unit: ok");
+    return 0;
+}
