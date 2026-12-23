@@ -2,7 +2,7 @@
 
 Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nightly-*`) are unchanged.
 
-## mac-1.1.3 (draft, not released)
+## mac-1.1.3 (2026-12-22)
 
 - **Experimental 8 GB mode, off by default.** `PS4_8GB=1 ./scripts/play.sh <TITLE_ID> build` adds the settings of
   `profiles/8gb/<TITLE_ID>.env` (both titles have one) on top of the title profile; a variable you set yourself still
@@ -13,20 +13,30 @@ Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nig
   hint (`PS4_8GB=0` hides it); the mode is never turned on by itself.
 - **How it was measured:** on a 24 GB M4 Pro with a memory-limited simulator (a helper process holds the rest of the
   memory locked, so about 4.5 GB is left for the game), **not on a real 8 GB Mac**. Single runs per setting. Under that
-  limit, without the mode: 7-10 % (`CUSA02299`) and 22 % (`CUSA08034`) of frames late, with heavy swapping; with it:
-  1-3 % and about 4 % late, peak footprint about 6.6-6.9 GB and 6.4-6.8 GB, little or no swapping. A real 8 GB Mac
-  also has a smaller GPU working-set limit and fewer GPU cores, which the simulator does not reproduce.
+  limit, without the mode 7-10 % (`CUSA02299`) and 22 % (`CUSA08034`) of frames were late, with heavy swapping; with it
+  1-3 % and 1-4 %, with peak footprints of about 6.6 GB (`CUSA02299`) and 6.4 GB (`CUSA08034`) and little or no
+  swapping. A real 8 GB Mac also has a smaller GPU working-set limit and fewer GPU cores, which the simulator does not
+  reproduce, so expect it to be slower than these numbers.
+- **Known limit:** with the mode on, the first play session of `CUSA08034` after preparation compiles 2 shaders once
+  (its 1600x900 path is not in the shipped list yet); later sessions compile nothing.
 - New runtime words used by the mode (all off unless `PS4_LOW_MEMORY` or set by hand): `PS4_GNM_TEX_VOLATILE`,
   `PS4_GNM_STAGING_IDLE_S` (idle upload buffers given back; 10 s with `PS4_LOW_MEMORY`), `PS4_GNM_WINDOW_MB`,
   `PS4_GNM_PSO_BULK=2` (pipeline-archive files kept closed), `PS4_GNM_HEAP_RELIEF`; under `PS4_LOW_MEMORY` the GPU
-  budget and texture cache words of a profile are capped by the preset (`PS4_LOW_MEMORY_KEEP_WORDS=1`: old rule).
+  budget and texture cache words of a profile are capped by the preset, so a profile's larger texture cache no longer
+  undoes the low-memory mode (`PS4_LOW_MEMORY_KEEP_WORDS=1`: old rule).
   Measured to give nothing on these titles and left off: `PS4_GNM_PSO_IDLE_S`, `PS4_GUEST_DISCARD`; `PS4_GNM_TEMPLATE_LAZY`
   is available but not part of the mode.
 - Preparation with closed archive files: pipelines that only a closed archive file holds are made from that file
   (opened once per file) instead of being compiled and archived a second time at every start (one title took 49 s
-  instead of 5 s to start, and its cache grew each time). Default mode does not keep files closed and is unchanged.
+  instead of 5 s to start, and its cache grew each time). Now a second start adds no duplicate archive files and makes
+  its pipelines from the closed files in 0.4-2.4 s. Default mode does not keep files closed and is unchanged.
+- First start of `CUSA08034`: the preparation before play replays the recorded shaders on a freshly started process,
+  where the game's memory is not mapped yet, so one program with an open texture table was prepared for other table
+  entries than the game uses and was translated again on the first route (3 compiles while playing, a 0.6 s hitch).
+  `PS4_GNM_NO_ADDRESS_CHECK=1` (set in the `CUSA08034` profile only) reads such entries as they are, in the preparation
+  and in play. The profile changed, so an existing `CUSA08034` cache prepares again once (a few minutes).
 - Default mode (no `PS4_8GB`) on a 24 GB Mac: first start, preparation time, frame pacing, pictures and shader compiles
-  while playing measured equal to mac-1.1.2.
+  while playing measured equal to mac-1.1.2 (apart from the `CUSA08034` first-start fix above).
 - No game content is included.
 
 ## mac-1.1.2 (2026-12-22)
