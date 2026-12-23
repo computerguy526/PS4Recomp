@@ -3460,7 +3460,9 @@ void CommitDoneFn(void* p, const GnmCompletion& c) {
     RunFences();
     NoteSeqCompleted();
     bool oom_quiet = false; // PS4_GNM_OOM_GUARD: an out-of-memory failure past the third prints no details
-    if (c.failed && g_mem.oom.on && ps4_gpumem_is_oom((long)c.error.code, c.error.localizedDescription.UTF8String)) {
+    if (c.failed && g_mem.oom.on &&
+        ps4_gpumem_is_oom(c.error.domain.UTF8String, (long)c.error.code, c.error.localizedDescription.UTF8String,
+                          c.error.userInfo.description.UTF8String)) {
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         g_mem.oom_until.store(ps4_gpumem_oom_hold(now, g_mem.oom_until.load()));
         g_mem.over.store(true, std::memory_order_release);

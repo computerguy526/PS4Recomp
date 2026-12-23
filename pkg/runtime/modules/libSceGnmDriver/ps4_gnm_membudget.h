@@ -252,8 +252,11 @@ typedef struct ps4_oomguard {
 #define PS4_GNM_OOM_REFUSE_BYTES (16ull << 20)
 // word: PS4_GNM_OOM_GUARD ("1" = on). capture_mb: PS4_GNM_CAPTURE_FRAME_MB (NULL or junk = 256, "0" = no cap).
 void ps4_oomguard_init(ps4_oomguard *g, const char *word, const char *capture_mb, uint64_t mem_total);
-// 1 for Metal's out-of-memory failure: MTLCommandBufferErrorOutOfMemory (8) or a description naming it.
-int ps4_gpumem_is_oom(long code, const char *description);
+// 1 for Metal's out-of-memory failure: MTLCommandBufferErrorOutOfMemory (8 in MTLCommandBufferErrorDomain), or a
+// description or userInfo text naming it. Metal 4 reports the failed commit as MTL4CommandQueueErrorDomain error 1
+// ("The operation couldn't be completed") and names the out-of-memory only in the underlying errors of userInfo.
+// Any argument may be NULL.
+int ps4_gpumem_is_oom(const char *domain, long code, const char *description, const char *user_info);
 // The hold end after a failure at now_ns (never earlier than until_ns).
 uint64_t ps4_gpumem_oom_hold(uint64_t now_ns, uint64_t until_ns);
 // Which failures get a log line: the first 3, then the powers of two (n counts from 1).

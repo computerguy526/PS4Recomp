@@ -481,8 +481,10 @@ void ps4_oomguard_init(ps4_oomguard *g, const char *word, const char *capture_mb
     g->refuse_charged = mem_total / 2 * 3; // 0 when the size is unknown: never
 }
 
-int ps4_gpumem_is_oom(long code, const char *description) {
-    return code == 8 || (description && strstr(description, "OutOfMemory") != NULL);
+int ps4_gpumem_is_oom(const char *domain, long code, const char *description, const char *user_info) {
+    if (code == 8 && domain && strcmp(domain, "MTLCommandBufferErrorDomain") == 0) return 1;
+    return (description && strstr(description, "OutOfMemory") != NULL) ||
+           (user_info && strstr(user_info, "OutOfMemory") != NULL);
 }
 
 uint64_t ps4_gpumem_oom_hold(uint64_t now_ns, uint64_t until_ns) {

@@ -34,10 +34,17 @@ static void test_words(void) {
 }
 
 static void test_error_kind(void) {
-    CHECK(ps4_gpumem_is_oom(8, NULL));
-    CHECK(ps4_gpumem_is_oom(1, "Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"));
-    CHECK(!ps4_gpumem_is_oom(2, "Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)"));
-    CHECK(!ps4_gpumem_is_oom(1, NULL));
+    const char *m3 = "MTLCommandBufferErrorDomain", *m4 = "MTL4CommandQueueErrorDomain";
+    CHECK(ps4_gpumem_is_oom(m3, 8, NULL, NULL));
+    CHECK(ps4_gpumem_is_oom(m3, 1, "Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)", NULL));
+    CHECK(!ps4_gpumem_is_oom(m3, 2, "Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)", NULL));
+    // Metal 4 as seen on the 8 GB M2: the top error says nothing, userInfo holds the cause
+    CHECK(ps4_gpumem_is_oom(m4, 1, "The operation couldn\xe2\x80\x99t be completed.",
+                            "{ NSMultipleUnderlyingErrorsKey = (\"Error Domain=MTL4CommandQueueErrorDomain Code=3 "
+                            "Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)\"); }"));
+    CHECK(!ps4_gpumem_is_oom(m4, 1, "The operation couldn't be completed.", "{ Code=1 Timeout }"));
+    CHECK(!ps4_gpumem_is_oom(m4, 8, NULL, NULL)); // 8 means out of memory only in the Metal 3 domain
+    CHECK(!ps4_gpumem_is_oom(NULL, 1, NULL, NULL));
 }
 
 // 11 failures in one burst, as in the SotC run: the hold moves with the last one, the log stays short, and the
