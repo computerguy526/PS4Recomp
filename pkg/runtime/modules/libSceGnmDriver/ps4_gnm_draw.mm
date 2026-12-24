@@ -12012,6 +12012,7 @@ TessAuto& TessAutoState() {
 bool TessAutoOn() { return TessAutoState().t.on != 0; }
 uint32_t TessAutoTakeMeshDraws() { return std::exchange(TessAutoState().mesh_draws, 0u); } // encoder thread
 std::atomic<bool> g_tess_mesh_off{false};
+std::atomic<uint64_t> g_tess_compute_prebuilt_hits{0}; // compute-tessellator pipelines made before play, taken after the switch
 bool MeshTessOff() { return g_tess_mesh_off.load(std::memory_order_relaxed); }
 
 // A completed command buffer (completion thread) under PS4_GNM_TESS=auto.
@@ -12158,6 +12159,7 @@ struct TessPipelineState {
     // the capacities sized from it: they only grow.
     id<MTLBuffer> tess_feedback = nil;
     mutable uint32_t tess_points = 0, tess_indices = 0;
+    mutable bool tess_points_fitted = false, tess_indices_fitted = false; // PS4_GNM_TESS_FIT (FitCapacity)
     // Mesh tessellation (TessPath::Mesh): ds_ps_pso is the object (ps4_tess_object) + mesh (the DS's
     // mesh function) + fragment pipeline; mesh holds all but patch_count, patches_per_object and
     // base_instance, set per draw.
@@ -12674,6 +12676,11 @@ ps4gnm_tess_pipe::State TessStateOf(const RenderState& rs, const uint32_t color_
 }
 
 static ps4gnm_tess_pipe::Table<TessPipelineState>& s_tess_prebuilt = *new ps4gnm_tess_pipe::Table<TessPipelineState>;
+// PS4_GNM_TESS=auto: the compute-tessellator pipelines of the records whose warm-up pipeline is a mesh one, made
+// before play too, so that the switch to the compute tessellator (TessAutoNote) builds none in a frame
+static ps4gnm_tess_pipe::Table<TessPipelineState>& s_tess_prebuilt_compute = *new ps4gnm_tess_pipe::Table<TessPipelineState>;
+// the warm-up asks GetTessPipelinesImpl for a record's compute-tessellator pipeline (as after the auto switch)
+static bool g_prebuild_compute = false;
 
 // The guest record of a tessellation pipeline as the draw asks for it; none (id 0) without guest ids.
 ps4gnm_guest::Pipeline TessPipeRecord(const Shader* ls, const Shader* hs, const Shader* ds, const Shader* ps, uint32_t index_mode,
@@ -12688,8 +12695,9 @@ ps4gnm_guest::Pipeline TessPipeRecord(const Shader* ls, const Shader* hs, const 
 // What the warm-up made for this draw's pipeline, or nullptr. A hit does the record keeping the build does.
 const TessPipelineState* TakePrebuiltTess(const Shader* ls, const Shader* hs, const Shader* ds, const Shader* ps,
                                           const RenderState& rs, const uint32_t color_fmt[8], const uint32_t write_mask[8],
-                                          uint32_t depth_fmt, uint32_t samples, bool alpha_to_cov, uint32_t index_mode) {
-    if (s_tess_prebuilt.Empty() || PrebuiltOff()) return nullptr;
+                                          uint32_t depth_fmt, uint32_t samples, bool alpha_to_cov, uint32_t index_mode,
+                                          ps4gnm_tess_pipe::Table<TessPipelineState>& table = s_tess_prebuilt) {
+    if (table.Empty() || PrebuiltOff()) return nullptr;
     for (int i = 0; i < 8; ++i)
         if (color_fmt[i] && (rs.blend[i].unsupported || rs.blend[i].dual_source)) return nullptr; // (not in the key)
     const ps4gnm_guest::Pipeline p =
@@ -12717,7 +12725,7 @@ const TessPipelineState* TakePrebuiltTess(const Shader* ls, const Shader* hs, co
         RefreshShaderBindings(const_cast<Shader*>(ds));
         return true;
     };
-    TessPipelineState* got = ps4gnm_tess_pipe::TakeBound(s_tess_prebuilt, p.id, ps ? ps->msl_hash : 0, bind);
+    TessPipelineState* got = ps4gnm_tess_pipe::TakeBound(table, p.id, ps ? ps->msl_hash : 0, bind);
     if (!got) return nullptr;
     NoteGuestPipeline(ps4gnm_guest::TessSet(ls->guest, hs->guest, ds->guest, (uint8_t)(index_mode < 3 ? index_mode : 0)));
     NoteGuestPipeline(p);
@@ -12760,7 +12768,7 @@ const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs
 
     // PS4_GNM_TESS=auto after a mesh out-of-memory failure: no mesh pipeline is used; sets with a mesh function
     // take their compute-tessellator pipeline (kept with the bridge's), others what they had
-    const bool mesh_off = MeshTessOff();
+    const bool mesh_off = MeshTessOff() || g_prebuild_compute;
     if (mesh_off) {
         if (auto bit = s_tess_bridge.find(key); bit != s_tess_bridge.end() && bit->second.ds_ps_pso &&
                                                  !bit->second.mesh_tess)
@@ -12769,6 +12777,14 @@ const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs
     auto pit = s_tess_pipelines.find(key);
     if (pit != s_tess_pipelines.end() && !(mesh_off && pit->second.mesh_tess)) {
         return pit->second.ds_ps_pso ? &pit->second : nullptr;
+    }
+    // after the auto switch: the compute-tessellator pipeline the warm-up made for this record (kept with the bridge's)
+    if (mesh_off && !g_prebuilding.load(std::memory_order_relaxed)) {
+        if (const TessPipelineState* pb = TakePrebuiltTess(ls, hs, vs, ps, rs, color_fmt, write_mask, depth_fmt, samples,
+                                                           alpha_to_cov, index_mode, s_tess_prebuilt_compute)) {
+            g_tess_compute_prebuilt_hits.fetch_add(1, std::memory_order_relaxed);
+            return &s_tess_bridge.insert_or_assign(key, *pb).first->second;
+        }
     }
     // made before play (PrebuildTessPipelines): no function, no pipeline is made here
     if (!g_prebuilding.load(std::memory_order_relaxed) && !mesh_off) {
@@ -12838,9 +12854,11 @@ const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs
     if (mesh_off && !tsh.pending && tsh.ds_mesh_fn) {
         // the set has a mesh function, the session no longer uses it: its compute DS (the store has it)
         bool dp = false;
+        // (the warm-up compiles it at once: no draw waits for it)
         if (!tsh.ds_pull_fn && !tsh.ds_pull_text.empty())
             tsh.ds_pull_fn = CompileStageFn(tsh.ds_pull_text.c_str(), true, "main0", "Tess DS (compute tessellation)",
-                                            tsh.ds_addr, ps4gnm_lib_store::kVertex, &tsh.ds_key, &dp);
+                                            tsh.ds_addr, ps4gnm_lib_store::kVertex, &tsh.ds_key,
+                                            g_prebuild_compute ? nullptr : &dp);
         if (!tsh.ds_pull_fn) {
             if (dp) {
                 g_tess_async.skipped_draws.fetch_add(1, std::memory_order_relaxed);
@@ -13092,7 +13110,7 @@ const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Sh
 size_t PrebuildTessPipelines(const ps4gnm_guest::Contents& c, std::vector<TessWarmSet>& sets) {
     namespace pg = ps4gnm_guest;
     namespace ls = ps4gnm_lib_store;
-    size_t made = 0, failed = 0, records = 0, no_ps = 0, waiting = 0;
+    size_t made = 0, failed = 0, records = 0, no_ps = 0, waiting = 0, made_compute = 0, failed_compute = 0;
     const double t0 = CFAbsoluteTimeGetCurrent();
     struct Stand {
         std::unique_ptr<Shader> sh[3];
@@ -13174,8 +13192,23 @@ size_t PrebuildTessPipelines(const ps4gnm_guest::Contents& c, std::vector<TessWa
             const TessPipelineState* r = GetTessPipelinesImpl(st.sh[0].get(), st.sh[1].get(), st.sh[2].get(), px, rs, color_fmt,
                                                               write_mask, depth_fmt, samples, a2c, mode, &compiling);
             if (r && r->ds_ps_pso) {
+                const bool mesh = r->mesh_tess;
                 s_tess_prebuilt.Put(p.id, *r, ps_msl);
                 ++made;
+                // PS4_GNM_TESS=auto: its compute-tessellator pipeline as well (what the draw takes after the switch)
+                if (mesh && TessAutoOn() && !s_tess_prebuilt_compute.Has(p.id)) {
+                    g_prebuild_compute = true;
+                    bool cc = false;
+                    const TessPipelineState* rc = GetTessPipelinesImpl(st.sh[0].get(), st.sh[1].get(), st.sh[2].get(), px, rs,
+                                                                       color_fmt, write_mask, depth_fmt, samples, a2c, mode, &cc);
+                    g_prebuild_compute = false;
+                    if (rc && rc->ds_ps_pso && !rc->mesh_tess) {
+                        s_tess_prebuilt_compute.Put(p.id, *rc, ps_msl);
+                        ++made_compute;
+                    } else {
+                        ++failed_compute;
+                    }
+                }
             } else if (compiling) {
                 ++waiting;
             } else {
@@ -13184,7 +13217,7 @@ size_t PrebuildTessPipelines(const ps4gnm_guest::Contents& c, std::vector<TessWa
         }
         g_prebuilding = false;
     }
-    g_compile.prebuilt_other += made;
+    g_compile.prebuilt_other += made + made_compute;
     for (TessWarmSet& w : sets)
         for (gcn_shader* x : w.sh)
             if (x) gcn_shader_destroy(x);
@@ -13193,7 +13226,10 @@ size_t PrebuildTessPipelines(const ps4gnm_guest::Contents& c, std::vector<TessWa
         fprintf(stderr, "[gnm-tess] %zu of %zu recorded tessellation pipelines made before play in %.2f s (%zu failed, %zu without "
                         "their pixel shader, %zu still compiling)\n",
                 made, records, CFAbsoluteTimeGetCurrent() - t0, failed, no_ps, waiting);
-    return made;
+    if (made_compute || failed_compute)
+        fprintf(stderr, "[gnm-tess] auto: %zu compute-tessellator pipelines of mesh records made before play (%zu failed)\n",
+                made_compute, failed_compute);
+    return made + made_compute;
 }
 
 // A stage of a geometry shader set, compiled once a draw needs it.
@@ -17607,9 +17643,24 @@ void TessCapacities(const TessPipelineState& tp, uint32_t patch_count, uint32_t*
         return std::min(v, hi);
     };
     const uint32_t old_points = tp.tess_points, old_indices = tp.tess_indices;
-    tp.tess_points = grow(old_points, need_points, kMinPoints, kMaxPoints);
-    tp.tess_indices = grow(old_indices, need_indices, kMinIndices, kMaxIndices);
-    if (old_points && (tp.tess_points != old_points || tp.tess_indices != old_indices))
+    // PS4_GNM_TESS_FIT=1: sized from the feedback (twice the most one draw needed) instead of the 64 Ki / 256 Ki floor
+    static const bool fit = [] {
+        const char* e = getenv("PS4_GNM_TESS_FIT");
+        return e && !strcmp(e, "1");
+    }();
+    const bool was_fitted = tp.tess_points_fitted && tp.tess_indices_fitted;
+    if (fit) {
+        constexpr uint32_t kFitPoints = 1u << 10, kFitIndices = 1u << 12;
+        tp.tess_points = ps4gnm_tess::FitCapacity(old_points, need_points, kMinPoints, kMaxPoints, true, kFitPoints,
+                                                  &tp.tess_points_fitted);
+        tp.tess_indices = ps4gnm_tess::FitCapacity(old_indices, need_indices, kMinIndices, kMaxIndices, true, kFitIndices,
+                                                   &tp.tess_indices_fitted);
+    } else {
+        tp.tess_points = grow(old_points, need_points, kMinPoints, kMaxPoints);
+        tp.tess_indices = grow(old_indices, need_indices, kMinIndices, kMaxIndices);
+    }
+    const bool grew = tp.tess_points > old_points || tp.tess_indices > old_indices;
+    if (old_points && grew && (!fit || was_fitted))
         RLog("tess-grow", "compute tessellation needed %u points / %u indices (had %u / %u): patches of earlier "
              "draws were dropped; now %u / %u", need_points, need_indices, old_points, old_indices, tp.tess_points,
              tp.tess_indices);
@@ -17644,6 +17695,7 @@ struct TessTimer {
     uint32_t used = 0, missed = 0; // slots of the sampled frame; spans without room
     std::vector<Span> spans;       // the sampled frame's (read at the next sample)
     uint64_t frames = 0;
+    uint32_t samples = 0; // sampled frames so far: at most 40 (GPU timestamps, 1 per 4 s)
     // A span's slot pair, or ~0u (not sampling, or no room)
     uint32_t Begin() {
         if (!sampling) return ~0u;
@@ -17678,6 +17730,7 @@ void TessTimer::Frame() {
     const double now = CFAbsoluteTimeGetCurrent();
     if (now < next_t) return;
     next_t = now + 4.0;
+    if (samples > 40) return;
     if (armed && !spans.empty()) {
         std::vector<uint64_t> ns(used);
         if (S.be->ReadTimestamps(0, used, ns.data())) {
@@ -17704,7 +17757,7 @@ void TessTimer::Frame() {
     armed = false;
     spans.clear();
     used = missed = 0;
-    sampling = true; // the frame starting now
+    sampling = ++samples <= 40; // the frame starting now (the 41st call only prints the 40th)
 }
 namespace {
 static bool g_flushing_tess = false;
@@ -17956,6 +18009,19 @@ bool CanHoistPrePass(const DrawArgs& args, const DrawRec& r, const Shader& first
 // per draw (~550 a frame in Spider-Man). 0 (default): off. 1: on. verify: the pre-pass runs as before, and a
 // batched copy of each HS writes into a check buffer; one frame every 4 s the copies are compared with the
 // real outputs (byte for byte, once the GPU is done): [gnm-tess-batch] lines.
+// PS4_GNM_TESS_BATCH_KERNELS=1 (with PS4_GNM_TESS_BATCH=1): the compute tessellator's kernels (count, offsets,
+// emit) are deferred with the HS: per draw LS | HS | count | offsets | emit took 4 barriers (~500 a frame in
+// Spider-Man on the compute tessellator); batched, 4 per flush. The draws' kernels have their own scratch buffers;
+// the feedback they share takes atomic maxima only. Default off.
+bool TessBatchKernels() {
+    static const bool on = [] {
+        const char* e = getenv("PS4_GNM_TESS_BATCH_KERNELS");
+        return e && !strcmp(e, "1");
+    }();
+    return on;
+}
+uint64_t g_tess_batched_kernels = 0; // encoder thread: draws whose tessellator kernels were deferred
+
 int TessBatchMode() {
     static const int m = [] {
         const char* e = getenv("PS4_GNM_TESS_BATCH");
@@ -18436,7 +18502,8 @@ void EncodeTessDraw(DrawRec& r) {
                 std::max<uint32_t>(1u, std::min<uint32_t>(64u, (uint32_t)tpipe->ls_pso.maxTotalThreadsPerThreadgroup));
             // (TessBatchMode): the LS runs at once, before the deferred HS dispatches of earlier draws
             // (it does not read what they write); verify keeps the whole pre-pass live
-            const int batch_mode = tess_kernels ? 0 : TessBatchMode();
+            // with the compute tessellator only under PS4_GNM_TESS_BATCH_KERNELS=1 (its kernels join the HS's group)
+            const int batch_mode = tess_kernels ? (TessBatchMode() == 1 && TessBatchKernels() ? 1 : 0) : TessBatchMode();
             // closes the batching steps below on every way out of this draw (a failed HS bind returns early)
             ps4gnm_batch::DeferGuard<GnmBackend> defer_guard(S.be.get());
             if (batch_mode) S.be->DeferKeep(true);
@@ -18494,7 +18561,8 @@ void EncodeTessDraw(DrawRec& r) {
             S.be->DispatchThreads(hs_threads, MTLSizeMake(hs_tg_x, 1, 1));
             const bool hs_writes_guest = !S.buffer_stores.empty();
             FlushBufferStores();
-            if (deferred) {
+            // the compute tessellator's kernels stay in the group (phases after the HS's), closed below
+            if (deferred && !tess_kernels) {
                 S.be->DeferEnd();
                 defer_guard.open = false;
                 if (hs_writes_guest) S.be->DeferFlush(); // in order with what reads guest memory
@@ -18589,6 +18657,12 @@ void EncodeTessDraw(DrawRec& r) {
                 S.cbarriers_total += 3;
                 g_cstate.Reset(S.be->EncoderSerial()); // the kernels' bindings replaced the tracked ones
                 tess_out.push_back(t);
+                if (deferred) { // PS4_GNM_TESS_BATCH_KERNELS: HS | count | offsets | emit of every draw, phase by phase
+                    S.be->DeferEnd();
+                    defer_guard.open = false;
+                    if (hs_writes_guest) S.be->DeferFlush();
+                    g_tess_batched_kernels++;
+                }
             }
         }
         if (timed != ~0u) g_tess_timer.End(timed, TessTimer::kPrePass);
@@ -23470,6 +23544,13 @@ template <class Describe> void PresentStats(Describe&& describe) {
         fprintf(stderr, "[gnm-tess] sets this session: %llu from the preparation's translations, %llu translated in play (%.0f ms on the encoder thread)\n",
                 (unsigned long long)g_compile.tess_sets_prepared.load(), (unsigned long long)g_compile.live_tess_sets.load(),
                 g_compile.live_tess_sets_us.load() / 1000.0);
+        if (TessBatchKernels())
+            fprintf(stderr, "[gnm-tess] compute tessellator kernels batched with the HS for %llu draws this session\n",
+                    (unsigned long long)g_tess_batched_kernels);
+        if (TessAutoOn())
+            fprintf(stderr, "[gnm-tess] auto: %s; %llu compute-tessellator pipelines taken from the warm-up\n",
+                    MeshTessOff() ? "compute tessellator (switched)" : "mesh tessellator",
+                    (unsigned long long)g_tess_compute_prebuilt_hits.load());
         if (TessAsyncMsl())
             fprintf(stderr, "[gnm-tess] sets translated in the background this session: %llu (%llu draws left out meanwhile)\n",
                     (unsigned long long)g_tess_async.msl_started.load(), (unsigned long long)g_tess_async.msl_skipped_draws.load());

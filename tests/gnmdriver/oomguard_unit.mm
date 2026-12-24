@@ -1,6 +1,7 @@
 // Host test of PS4_GNM_OOM_GUARD (ps4_gnm_membudget.h): the decisions the completion handler and the encoder take
 // after a Metal out-of-memory failure, driven with synthetic failures, plus the upload arena's admit hook.
 // No GPU: the arena is given no device and only its refusal path is run.
+#include "ps4_gnm_tessellator.h"
 #include "ps4_gnm_membudget.h"
 #include "ps4_gnm_upload_arena.h"
 #include "ps4_gnm_nocopy_index.h"
@@ -411,6 +412,39 @@ static void test_tess_auto(void) {
     CHECK(t.switched);
 }
 
+// PS4_GNM_TESS_FIT (ps4gnm_tess::FitCapacity): compute tessellation capacities from the feedback
+static void test_tess_fit(void) {
+    using ps4gnm_tess::FitCapacity;
+    const uint32_t lo = 1u << 16, hi = 1u << 24, flo = 1u << 10;
+    bool f = false;
+    // off: the old rule (floor, power-of-two growth, never shrinking)
+    CHECK(FitCapacity(0, 0, lo, hi, false, flo, &f) == lo && !f);
+    CHECK(FitCapacity(lo, 300, lo, hi, false, flo, &f) == lo);
+    CHECK(FitCapacity(lo, lo + 1, lo, hi, false, flo, &f) == lo * 2);
+    CHECK(FitCapacity(hi, hi * 2u - 1u, lo, hi, false, flo, &f) == hi);
+    // on, before the first report: the default floor
+    f = false;
+    uint32_t c = FitCapacity(0, 0, lo, hi, true, flo, &f);
+    CHECK(c == lo && !f);
+    // first report (Spider-Man-like: a draw needs ~600 points): one shrink to 2x need, power of two
+    c = FitCapacity(c, 600, lo, hi, true, flo, &f);
+    CHECK(c == 2048 && f);
+    // smaller needs later: no shrink
+    c = FitCapacity(c, 10, lo, hi, true, flo, &f);
+    CHECK(c == 2048);
+    // a bigger draw: grows to 2x its need
+    c = FitCapacity(c, 3000, lo, hi, true, flo, &f);
+    CHECK(c == 8192);
+    // tiny need: the fit floor
+    bool g = false;
+    CHECK(FitCapacity(lo, 3, lo, hi, true, flo, &g) == flo && g);
+    // the ceiling holds
+    bool h = false;
+    CHECK(FitCapacity(lo, hi, lo, hi, true, flo, &h) == hi);
+    // a reset feedback (need 0 again) keeps the fitted value
+    CHECK(FitCapacity(8192, 0, lo, hi, true, flo, &f) == 8192);
+}
+
 int main(void) {
     test_words();
     test_error_kind();
@@ -422,6 +456,7 @@ int main(void) {
     test_exit_hold();
     test_nocopy_dedup();
     test_tess_auto();
+    test_tess_fit();
     if (fails) return fprintf(stderr, "oomguard_unit: %d failures\n", fails), 1;
     puts("oomguard_unit: ok");
     return 0;

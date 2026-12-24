@@ -74,6 +74,33 @@ inline uint32_t OffsetsThreads(uint32_t patch_count, uint32_t pso_max) {
 constexpr uint32_t kMaxPointsPerPatch = 65 * 65;
 constexpr uint32_t kMaxIndicesPerPatch = 64 * 64 * 2 * 3;
 
+// One capacity (points or indices) of a compute tessellation, per pipeline, never shrinking but once.
+// have: the capacity so far (0: none yet); need: the most one draw of the pipeline needed so far (the GPU-written
+// Feedback; 0 = not reported yet); lo / hi: the floor and ceiling (lo is the default floor, e.g. 64 Ki points).
+// Without fit: the power of two from max(have, lo) up to need. With fit (PS4_GNM_TESS_FIT=1), once a need was
+// reported: twice the need rounded up to a power of two, at least fit_lo; the default floor taken before the first
+// report is given up once (*fitted turns true), then the capacity only grows again. Spider-Man's tessellated draws
+// need ~3 triangles per patch, so the 64 Ki points + 256 Ki indices floor held ~2 MiB per draw instance (~200 MiB of
+// upload arena a frame) for a few KiB used.
+inline uint32_t FitCapacity(uint32_t have, uint32_t need, uint32_t lo, uint32_t hi, bool fit, uint32_t fit_lo,
+                            bool* fitted) {
+    auto pow2_up = [hi](uint64_t v, uint32_t from) {
+        uint64_t c = from;
+        while (c < v && c < hi) c <<= 1;
+        return (uint32_t)(c < hi ? c : hi);
+    };
+    if (!fit || need == 0) {
+        if (fit && *fitted) return have; // (a pipeline whose feedback was reset: keep what it had)
+        return pow2_up(need, have > lo ? have : lo);
+    }
+    const uint32_t want = pow2_up((uint64_t)need * 2, fit_lo);
+    if (!*fitted) {
+        *fitted = true;
+        return want; // the one shrink from the default floor
+    }
+    return want > have ? want : have;
+}
+
 struct Params {
     uint32_t domain;         // Domain
     uint32_t partitioning;   // Partitioning

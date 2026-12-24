@@ -4,6 +4,7 @@
 // renderer last bound are back afterwards. A simulated encoder (synthetic tessellation pre-passes) checks it.
 #include "ps4_gnm_dispatch_batch.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -101,6 +102,68 @@ void TestOrderAndState() {
     Check(bat.batch.Empty(), "empty after the flush");
     bat.Flush();
     Check(bat.e.ran.size() == want.size(), "an empty flush does nothing");
+}
+
+// The compute tessellator's pre-pass (PS4_GNM_TESS_BATCH_KERNELS): LS at once, then a group of HS | count | offsets |
+// emit (4 phases), each with its own scratch buffers. Batched over n draws: 4 barriers in all instead of 4 per draw,
+// every kernel of a draw after that draw's previous kernel, each seeing its own bindings.
+// draw i: LS pso 1 (buf0 100+i); HS pso 2 (buf0 200+i); count pso 3 (buf0 400+i, buf1 counts 500+i); offsets pso 4
+// (buf1 500+i, tex0 = offsets 600+i); emit pso 5 (buf1 500+i, tex0 600+i)
+void TessKernelPrePass(Renderer& r, int i, bool batched) {
+    r.Pso(1), r.Buf(0, 100 + i), r.Dispatch();
+    if (batched) r.batch.Begin();
+    r.Barrier();
+    r.Pso(2), r.Buf(0, 200 + i), r.Dispatch();
+    r.Barrier();
+    r.Pso(3), r.Buf(0, 400 + i), r.Buf(1, 500 + i), r.Dispatch();
+    r.Barrier();
+    r.Pso(4), r.Tex(0, 600 + i), r.Dispatch();
+    r.Barrier();
+    r.Pso(5), r.Dispatch();
+    if (batched) r.batch.End();
+}
+
+void TestComputeTessKernelPhases() {
+    constexpr int n = 6;
+    Renderer live, bat;
+    for (int i = 0; i < n; ++i) TessKernelPrePass(live, i, false), TessKernelPrePass(bat, i, true);
+    Check(bat.batch.Items() == 4 * n && bat.batch.Groups() == n, "HS + 3 kernels deferred per draw");
+    bat.Flush();
+    size_t bars_live = 0, bars_bat = 0;
+    for (auto& x : live.e.ran) bars_live += x == "|";
+    for (auto& x : bat.e.ran) bars_bat += x == "|";
+    Check(bars_live == 4 * n, "unbatched: 4 barriers per draw: " + std::to_string(bars_live));
+    Check(bars_bat == 4, "batched: 4 barriers in all: " + std::to_string(bars_bat));
+    // the same dispatches with the same bindings, in phase order: all LS, | all HS, | all count, | ...
+    std::vector<std::string> sorted_live, sorted_bat;
+    for (auto& x : live.e.ran)
+        if (x != "|") sorted_live.push_back(x);
+    for (auto& x : bat.e.ran)
+        if (x != "|") sorted_bat.push_back(x);
+    // LS of draw i > 0 sees draw i-1's later binds in both runs except buf0; compare the deferred ones only
+    std::vector<std::string> k_live, k_bat;
+    for (auto& x : sorted_live)
+        if (x.rfind("D1", 0) != 0) k_live.push_back(x);
+    for (auto& x : sorted_bat)
+        if (x.rfind("D1", 0) != 0) k_bat.push_back(x);
+    std::sort(k_live.begin(), k_live.end());
+    std::sort(k_bat.begin(), k_bat.end());
+    Check(k_live == k_bat, "every kernel sees the bindings it saw unbatched");
+    int phase = 0, last_pso = 1;
+    bool ordered = true;
+    for (auto& x : bat.e.ran) {
+        if (x == "|") {
+            ++phase;
+            continue;
+        }
+        const int pso = x[1] - '0';
+        if (pso == 1) ordered = ordered && phase == 0;
+        else ordered = ordered && pso == phase + 1 && pso >= last_pso;
+        last_pso = pso;
+    }
+    Check(ordered, "phase p holds only the p-th kernel of every draw");
+    Check(bat.e.pso == bat.cur && bat.e.table.buf[1] == bat.mirror.buf[1] && bat.e.table.tex[0] == bat.mirror.tex[0],
+          "table and pipeline restored");
 }
 
 void TestSlotsOnlyLaterBound() {
@@ -227,6 +290,7 @@ void TestGuardKeep() {
 
 int main() {
     TestOrderAndState();
+    TestComputeTessKernelPhases();
     TestSlotsOnlyLaterBound();
     TestPhasesAndMinimalWrites();
     TestEncoderEndsMidGroup();
