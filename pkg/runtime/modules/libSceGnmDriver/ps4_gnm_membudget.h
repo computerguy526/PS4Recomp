@@ -326,6 +326,25 @@ void ps4_oomprobe_site_add(ps4_oomprobe_site t[PS4_OOMPROBE_SITES], int line, co
 // "fn:line n=N X.X MiB (big N max M MiB); ..." of the `top` sites with the most bytes. Returns the sites in use.
 int ps4_oomprobe_site_format(char *out, size_t cap, const ps4_oomprobe_site t[PS4_OOMPROBE_SITES], int top);
 
+// ---- Tessellation path fallback (PS4_GNM_TESS=auto, default off) ----
+// On a machine whose GPU fails command buffers holding mesh-shader tessellation draws out of memory (8 GB M2:
+// 0 of 76k buffers without mesh draws failed, ~half of those with them; at 3.8-4.3 of 5.5 GB allocated, so not a
+// working-set or per-buffer size limit), the mesh path loses whole command buffers (missing effects). With
+// "auto" the mesh tessellator runs until the first such failure; from then on, for the rest of the process,
+// tessellated draws take the compute tessellator. Sticky: the failures are device-wide and do not stop once begun,
+// a re-probe would cost a failed buffer (and its picture) each time, and the compute pipelines stay built.
+typedef struct ps4_tess_auto {
+    int on;        // PS4_GNM_TESS=auto
+    int switched;  // the compute tessellator was chosen
+    uint64_t oom_mesh_failures; // out-of-memory failures of buffers with mesh draws seen (incl. those after)
+} ps4_tess_auto;
+// word: PS4_GNM_TESS.
+void ps4_tess_auto_init(ps4_tess_auto *t, const char *word);
+// A completed command buffer: failed / out of memory / the mesh draws it held. 1 exactly once: at the first
+// out-of-memory failure of a buffer with mesh draws while on (the caller switches and logs). Not thread-safe:
+// callers serialise (one completion thread, or a lock).
+int ps4_tess_auto_note(ps4_tess_auto *t, int failed, int oom, uint32_t mesh_draws);
+
 #ifdef __cplusplus
 }
 #endif

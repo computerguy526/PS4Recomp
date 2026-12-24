@@ -3746,7 +3746,11 @@ struct CommitDone {
     bool census = false;
     ps4_oomprobe_cb probe{}; // PS4_GNM_OOM_PROBE
     bool probed = false;
+    uint32_t mesh_draws = 0; // PS4_GNM_TESS=auto: mesh draws it holds
 };
+bool TessAutoOn();
+uint32_t TessAutoTakeMeshDraws();
+void TessAutoNote(bool failed, bool oom, uint32_t mesh_draws, uint64_t cmd_index);
 
 // At a commit (encoder thread), after the arena's chunks went to `done`: the work since the commit before.
 void ProbeTake(CommitDone* done) {
@@ -3801,6 +3805,11 @@ void CommitDoneFn(void* p, const GnmCompletion& c) {
     }
     RunFences();
     NoteSeqCompleted();
+    if (c.failed && d->mesh_draws && TessAutoOn())
+        TessAutoNote(true,
+                     ps4_gpumem_is_oom(c.error.domain.UTF8String, (long)c.error.code,
+                                       c.error.localizedDescription.UTF8String, c.error.userInfo.description.UTF8String),
+                     d->mesh_draws, d->cmd_index);
     if (d->probed) {
         const bool oom = c.failed && ps4_gpumem_is_oom(c.error.domain.UTF8String, (long)c.error.code,
                                                        c.error.localizedDescription.UTF8String,
@@ -4033,6 +4042,7 @@ void Commit() {
     done->arena = &S.arena;
     S.arena.Take(&done->chunks);
     ProbeTake(done);
+    done->mesh_draws = TessAutoTakeMeshDraws();
     done->log = std::move(S.cmd_log);
     S.cmd_log.reset();
     uint64_t seq, gen;
@@ -4170,6 +4180,7 @@ void CommitAsync() {
     done->arena = &S.arena;
     S.arena.Take(&done->chunks);
     ProbeTake(done);
+    done->mesh_draws = TessAutoTakeMeshDraws();
     done->log = std::move(S.cmd_log);
     S.cmd_log.reset();
     uint64_t seq, gen;
@@ -11966,6 +11977,56 @@ bool TessMeshBridge() {
 }
 TessAsyncStats g_tess_async;
 
+// PS4_GNM_TESS=auto (ps4_gnm_membudget.h): the mesh tessellator until the first command buffer with mesh draws
+// fails out of memory, then the compute tessellator for the rest of the process. The decision is taken on a
+// completion thread (TessAutoNote); the encoder reads g_tess_mesh_off in GetTessPipelinesImpl.
+struct TessAuto {
+    ps4_tess_auto t{};
+    std::mutex mu;
+    double t0 = 0, switched_s = 0;
+    uint32_t mesh_draws = 0; // encoder thread: mesh draws encoded since the last commit
+};
+TessAuto& TessAutoState() {
+    static TessAuto& a = *[] {
+        TessAuto* p = new TessAuto; // never destroyed: completion threads and atexit use it
+        ps4_tess_auto_init(&p->t, getenv("PS4_GNM_TESS"));
+        p->t0 = CFAbsoluteTimeGetCurrent();
+        if (p->t.on) {
+            fprintf(stderr, "[gnm-tess] PS4_GNM_TESS=auto: mesh tessellator until a command buffer with mesh draws fails "
+                            "out of memory, then the compute tessellator\n");
+            atexit(+[] {
+                TessAuto& a = TessAutoState();
+                std::lock_guard<std::mutex> lk(a.mu);
+                if (a.t.switched)
+                    fprintf(stderr, "[gnm-tess] auto: switched to the compute tessellator at %.1f s; %llu out-of-memory "
+                                    "failures of buffers with mesh draws in all\n",
+                            a.switched_s, (unsigned long long)a.t.oom_mesh_failures);
+                else
+                    fprintf(stderr, "[gnm-tess] auto: mesh tessellator kept (no out-of-memory failure with mesh draws)\n");
+            });
+        }
+        return p;
+    }();
+    return a;
+}
+bool TessAutoOn() { return TessAutoState().t.on != 0; }
+uint32_t TessAutoTakeMeshDraws() { return std::exchange(TessAutoState().mesh_draws, 0u); } // encoder thread
+std::atomic<bool> g_tess_mesh_off{false};
+bool MeshTessOff() { return g_tess_mesh_off.load(std::memory_order_relaxed); }
+
+// A completed command buffer (completion thread) under PS4_GNM_TESS=auto.
+void TessAutoNote(bool failed, bool oom, uint32_t mesh_draws, uint64_t cmd_index) {
+    TessAuto& a = TessAutoState();
+    if (!a.t.on || !failed) return;
+    std::lock_guard<std::mutex> lk(a.mu);
+    if (!ps4_tess_auto_note(&a.t, failed, oom, mesh_draws)) return;
+    a.switched_s = CFAbsoluteTimeGetCurrent() - a.t0;
+    g_tess_mesh_off.store(true, std::memory_order_relaxed);
+    fprintf(stderr, "[gnm-tess] auto: command buffer gnm-%llu with %u mesh draws failed out of memory: tessellated draws "
+                    "take the compute tessellator from now on\n",
+            (unsigned long long)cmd_index, mesh_draws);
+}
+
 id<MTLFunction> CompileStageFn(const char* raw_msl, bool invariant_pos, const char* entry_name,
                                const char* tag, uint64_t code_addr, uint32_t store_stage = 0,
                                ps4gnm_lib_store::Key* key = nullptr, bool* pending = nullptr) {
@@ -12115,7 +12176,8 @@ constexpr bool kMeshTessDefault = true;
 // How tessellated draws are tessellated. PS4_GNM_TESS: unset = the backend's hardware tessellation
 // (Metal 3), else the mesh tessellator where the backend has mesh draws (Metal 4), else the compute
 // tessellator; "compute" / "mesh" pick those (mesh where the backend has mesh draws, else the default);
-// "0" skips tessellated draws (PrepareDrawRegs).
+// "0" skips tessellated draws (PrepareDrawRegs); "auto" = the default (mesh on Metal 4), switching to the compute
+// tessellator after a mesh out-of-memory failure (TessAutoNote, MeshTessOff).
 enum class TessPath : uint8_t { Hardware, Compute, Mesh };
 TessPath ChosenTessPath() {
     static const TessPath path = [] {
@@ -12696,12 +12758,20 @@ const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs
     put(&a2c, 4);
     put(&rd, 4);
 
+    // PS4_GNM_TESS=auto after a mesh out-of-memory failure: no mesh pipeline is used; sets with a mesh function
+    // take their compute-tessellator pipeline (kept with the bridge's), others what they had
+    const bool mesh_off = MeshTessOff();
+    if (mesh_off) {
+        if (auto bit = s_tess_bridge.find(key); bit != s_tess_bridge.end() && bit->second.ds_ps_pso &&
+                                                 !bit->second.mesh_tess)
+            return &bit->second;
+    }
     auto pit = s_tess_pipelines.find(key);
-    if (pit != s_tess_pipelines.end()) {
+    if (pit != s_tess_pipelines.end() && !(mesh_off && pit->second.mesh_tess)) {
         return pit->second.ds_ps_pso ? &pit->second : nullptr;
     }
     // made before play (PrebuildTessPipelines): no function, no pipeline is made here
-    if (!g_prebuilding.load(std::memory_order_relaxed)) {
+    if (!g_prebuilding.load(std::memory_order_relaxed) && !mesh_off) {
         if (const TessPipelineState* pb =
                 TakePrebuiltTess(ls, hs, vs, ps, rs, color_fmt, write_mask, depth_fmt, samples, alpha_to_cov, index_mode))
             return &s_tess_pipelines.emplace(key, *pb).first->second;
@@ -12765,8 +12835,25 @@ const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs
         TessSetValid(tsh);
     }
     bool bridge = false; // this draw takes the compute tessellator while the mesh function compiles
+    if (mesh_off && !tsh.pending && tsh.ds_mesh_fn) {
+        // the set has a mesh function, the session no longer uses it: its compute DS (the store has it)
+        bool dp = false;
+        if (!tsh.ds_pull_fn && !tsh.ds_pull_text.empty())
+            tsh.ds_pull_fn = CompileStageFn(tsh.ds_pull_text.c_str(), true, "main0", "Tess DS (compute tessellation)",
+                                            tsh.ds_addr, ps4gnm_lib_store::kVertex, &tsh.ds_key, &dp);
+        if (!tsh.ds_pull_fn) {
+            if (dp) {
+                g_tess_async.skipped_draws.fetch_add(1, std::memory_order_relaxed);
+                if (compiling) *compiling = true;
+                return nullptr; // left out while it compiles
+            }
+            s_tess_bridge.emplace(key, TessPipelineState{});
+            return nullptr;
+        }
+        bridge = true;
+    }
     if (tsh.pending) {
-        if (TessMeshBridge() && tsh.mesh_pending && tsh.hs_fn) {
+        if ((TessMeshBridge() || mesh_off) && tsh.mesh_pending && tsh.hs_fn) {
             if (auto bit = s_tess_bridge.find(key); bit != s_tess_bridge.end()) {
                 if (bit->second.ds_ps_pso) {
                     g_tess_async.bridged_draws.fetch_add(1, std::memory_order_relaxed);
@@ -12856,7 +12943,7 @@ const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs
         return nullptr;
     }
 
-    if (tsh.ds_mesh_fn) {
+    if (tsh.ds_mesh_fn && !bridge) {
         const TessPipelineState* mp =
             MakeMeshTessPipeline(key, tsh, ls_pso, hs_pso, ps, rs, color_fmt, write_mask, depth_fmt, samples, alpha_to_cov);
         if (mp) {
@@ -17775,6 +17862,7 @@ void FlushPendingTess() {
                     g_probe.cur.mesh_groups += (p.patch_count + mp.patches_per_object - 1) / mp.patches_per_object;
                     g_probe.cur.patches += p.patch_count;
                 }
+                ++TessAutoState().mesh_draws;
                 S.be->DrawMesh((p.patch_count + mp.patches_per_object - 1) / mp.patches_per_object,
                                ps4gnm_tess::kObjectThreads, ps4gnm_tess::kMeshThreads);
             } else if (p.tpipe->compute_tess) {

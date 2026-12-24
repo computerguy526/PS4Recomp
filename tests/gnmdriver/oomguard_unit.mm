@@ -381,6 +381,36 @@ static void test_nocopy_dedup(void) {
     }
 }
 
+// PS4_GNM_TESS=auto: a stream of completions; only the first out-of-memory failure of a buffer with mesh draws
+// switches, once; off never switches (the laptop default path is untouched).
+static void test_tess_auto(void) {
+    ps4_tess_auto off;
+    const char *const words[] = {NULL, "", "mesh", "compute", "0", "AUTO", "auto1"};
+    for (const char *w : words) {
+        ps4_tess_auto_init(&off, w);
+        CHECK(!off.on);
+        CHECK(!ps4_tess_auto_note(&off, 1, 1, 500));
+        CHECK(!off.switched && !off.oom_mesh_failures);
+    }
+    ps4_tess_auto t;
+    ps4_tess_auto_init(&t, "auto");
+    CHECK(t.on && !t.switched);
+    for (int i = 0; i < 1000; ++i) CHECK(!ps4_tess_auto_note(&t, 0, 0, 192)); // passing buffers (laptop run)
+    CHECK(!ps4_tess_auto_note(&t, 1, 1, 0));   // out of memory without mesh draws (SotC-like): not tessellation
+    CHECK(!ps4_tess_auto_note(&t, 1, 0, 300)); // a timeout / fault with mesh draws: not this cause
+    CHECK(!t.switched && !t.oom_mesh_failures);
+    // the failure as Metal 4 reports it, through the same classifier the completion handler uses
+    const int oom = ps4_gpumem_is_oom("MTL4CommandQueueErrorDomain", 1, "The operation couldn't be completed.",
+                                      "{ NSUnderlyingError = { Code=8 kIOGPUCommandBufferCallbackErrorOutOfMemory } }");
+    CHECK(oom);
+    CHECK(ps4_tess_auto_note(&t, 1, oom, 2)); // smallest failed buffer of the probe run held 2 object threadgroups
+    CHECK(t.switched && t.oom_mesh_failures == 1);
+    for (int i = 0; i < 5; ++i) CHECK(!ps4_tess_auto_note(&t, 1, 1, 192)); // buffers already in flight: no 2nd switch
+    CHECK(t.switched && t.oom_mesh_failures == 6);
+    CHECK(!ps4_tess_auto_note(&t, 0, 0, 0)); // sticky: later good buffers do not switch back
+    CHECK(t.switched);
+}
+
 int main(void) {
     test_words();
     test_error_kind();
@@ -391,6 +421,7 @@ int main(void) {
     test_arena_cap();
     test_exit_hold();
     test_nocopy_dedup();
+    test_tess_auto();
     if (fails) return fprintf(stderr, "oomguard_unit: %d failures\n", fails), 1;
     puts("oomguard_unit: ok");
     return 0;

@@ -605,3 +605,16 @@ int ps4_oomprobe_site_format(char *out, size_t cap, const ps4_oomprobe_site t[PS
     }
     return used;
 }
+
+void ps4_tess_auto_init(ps4_tess_auto *t, const char *word) {
+    memset(t, 0, sizeof(*t));
+    t->on = word && strcmp(word, "auto") == 0;
+}
+
+int ps4_tess_auto_note(ps4_tess_auto *t, int failed, int oom, uint32_t mesh_draws) {
+    if (!t->on || !failed || !oom || !mesh_draws) return 0;
+    t->oom_mesh_failures++;
+    if (t->switched) return 0;
+    t->switched = 1;
+    return 1;
+}
