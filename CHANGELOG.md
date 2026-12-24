@@ -2,6 +2,32 @@
 
 Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nightly-*`) are unchanged.
 
+## mac-1.1.4 (2026-12-24)
+
+- **Shipped shader lists extended.** `CUSA02299`: 57 shaders and 128 pipelines that later runs met are added, so the
+  preparation before play covers them. `CUSA08034`: the shader and pipeline of the 8 GB mode's 1600x900 path are added
+  (mac-1.1.3 compiled them during the first play session). A changed list makes an existing cache prepare the new
+  entries once.
+- **New opt-in words for 8 GB Macs. All are off by default and no profile sets them**, including the 8 GB mode
+  profiles. To try one, put it in front of the launch command. Measured on an 8 GB M2 with `PS4_8GB=1`, one or two runs
+  per setting:
+  - `CUSA08034`: `PS4_GNM_NOCOPY_DEDUP=1 PS4_GNM_ARENA_CAP=1`. Without them the GPU runs out of memory after Continue
+    on this Mac and the game does not get through. With them: no failed command buffers in two runs of about 5.5 minutes
+    past Continue, at about 14.5 fps.
+  - `CUSA08034`: `PS4_MUTEX_POLL_US=200` makes the game's idle job threads wait for a release instead of spinning.
+    With the two words above: process CPU 461 % to 141 %, 13.6 to 14.7 frames a second, game speed 1.00.
+  - `CUSA02299`: `PS4_GNM_TESS=auto PS4_GNM_TESS_BATCH_KERNELS=1 PS4_GNM_TESS_FIT=1`. On this Mac the mesh-shader
+    tessellator fails out of memory and drops the Times Square fire and smoke; `auto` switches to the compute
+    tessellator at the first failure. Failed command buffers 4,515 to 2 and the effects are drawn; median frame interval
+    51-53 ms (53 ms before), 95th percentile 71-77 ms (67 ms before).
+- **Diagnostics, off by default:** `PS4_GNM_OOM_PROBE=1` logs what a command buffer that failed out of memory held;
+  `PS4_GNM_OOM_GUARD=1` reacts to such failures.
+- **Exit after a crash** now ends after the renderer's exit handlers, without running static destructors
+  (`PS4_GNM_EXIT_HOLD=0` turns off the wait for the encoder).
+- **Known limit:** `CUSA02299`: in the empty-cache check for this release, the preparation compiled nothing while playing,
+  but the next session compiled 2 render pipelines during play (1 draw skipped).
+- No game content is included.
+
 ## mac-1.1.3 (2026-12-22)
 
 - **Experimental 8 GB mode, off by default.** `PS4_8GB=1 ./scripts/play.sh <TITLE_ID> build` adds the settings of
