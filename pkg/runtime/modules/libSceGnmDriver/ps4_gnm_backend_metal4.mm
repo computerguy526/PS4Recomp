@@ -167,6 +167,7 @@ bool Metal4Backend::Init(id<MTLDevice> dev, std::string* why) {
     full_barriers_ = EnvOn("PS4_GNM_MTL4_FULL_BARRIERS");
     no_barriers_ = EnvOn("PS4_GNM_MTL4_NO_BARRIERS");
     check_residency_ = EnvOn("PS4_GNM_RESIDENCY_CHECK");
+    res_.TrackRemoved(check_residency_); // the ASSERT line says whether (and when) a resource left its set
     return true;
 }
 
@@ -321,7 +322,10 @@ void Metal4Backend::Evict(id<MTLAllocation> a, uint64_t after_seq) {
 void Metal4Backend::BeginPart(GnmCmdTarget t, NSString* label) {
     OpenGroup(QueueOf(t));
     TargetState& x = t_[(int)t];
+    // textures that left a table slot while no part was open (HoldSlot): the new part keeps them
+    std::vector<id> carry = std::move(x.part.keep);
     x.part = AcquirePart(t);
+    x.part.keep.insert(x.part.keep.end(), carry.begin(), carry.end());
     x.cb = x.part.cb;
     [x.cb beginCommandBufferWithAllocator:x.part.alloc];
     x.cb.label = label;
@@ -683,6 +687,22 @@ void Metal4Backend::CheckResident(id<MTLResource> r, const char* what) {
     if (!r || res_.ResidentFor(r, open_seq())) return;
     residency_asserts_.fetch_add(1, std::memory_order_relaxed);
     if (!reported_.insert((__bridge const void*)r).second) return;
+    // which allocation should hold it (a view's root texture), and whether that left its set: when,
+    // or never in one (a creation path without MakeResident)
+    const id<MTLAllocation> base = GnmResidency::Base((id<MTLAllocation>)r);
+    const void* key = base ? (__bridge const void*)base : (__bridge const void*)r;
+    GnmResidency::RemovedInfo ri;
+    char why[160];
+    if (res_.WasRemoved(key, &ri))
+        snprintf(why, sizeof(why), "removed (after seq %llu, retired at completed %llu)", (unsigned long long)ri.after_seq,
+                 (unsigned long long)ri.completed_seq);
+    else if (res_.Contains((id<MTLAllocation>)r))
+        snprintf(why, sizeof(why), "removal due before this seq");
+    else
+        snprintf(why, sizeof(why), "never in a set");
+    const TargetState& x = Cur();
+    NSString* el = x.cenc ? x.cenc.label : x.renc ? x.renc.label : nil;
+    const char* enc = el.length ? el.UTF8String : "-";
     const char* label = r.label.length ? r.label.UTF8String : nullptr;
     if (label) fprintf(stderr, "[gnm-residency] ASSERT %s %s not resident\n", what, label);
     else if ([r conformsToProtocol:@protocol(MTLBuffer)])
@@ -692,6 +712,8 @@ void Metal4Backend::CheckResident(id<MTLResource> r, const char* what) {
         fprintf(stderr, "[gnm-residency] ASSERT %s texture %p (%lux%lu fmt %lu) not resident\n", what,
                 (__bridge const void*)r, (unsigned long)((id<MTLTexture>)r).width,
                 (unsigned long)((id<MTLTexture>)r).height, (unsigned long)((id<MTLTexture>)r).pixelFormat);
+    fprintf(stderr, "[gnm-residency]   root %p: %s; open seq %llu, target %d, encoder %s\n", key, why,
+            (unsigned long long)open_seq(), (int)cur_, enc);
 }
 
 bool Metal4Backend::BeginRender(const GnmPassDesc& d) {
@@ -1407,6 +1429,7 @@ void Metal4Backend::OpTexture(GnmBackend* b, GnmStage st, uint32_t slot, __unsaf
     const MTLResourceID none = {};
     TargetState& x = m->Cur();
     Keep(x, t); // the table holds only its gpuResourceID
+    HoldSlot(x, (int)st, slot, t); // and keeps it while the slot does
     if (st == GnmStage::Vertex) m->NoteVertexTexture(t);
     const MTLResourceID id = t ? t.gpuResourceID : none;
     if (st == GnmStage::Compute) x.mirror.SetTex((int)slot, id._impl);

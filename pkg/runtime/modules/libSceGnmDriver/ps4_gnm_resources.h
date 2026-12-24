@@ -1234,6 +1234,8 @@ private:
     void GpuEntriesOverlappingLocked(uint64_t addr, uint64_t size, std::vector<Entry*>* out) const;
     void RebuildGpuIndexLocked() const;
     void RetireLocked(id<MTLTexture> t);
+    // PS4_GNM_EVICT_LOG=1 (diagnostics, default off): one line per texture the evictions take out
+    void LogEvictLocked(const char* why, const Entry* e, uint64_t completed_seq, uint64_t now_ns) const;
     TextureHooks hooks_;
     GpuCopyHook copy_hook_;
     id<MTLTexture> NewTextureLocked(MTLTextureDescriptor* td); // [device_ newTextureWithDescriptor:], reported

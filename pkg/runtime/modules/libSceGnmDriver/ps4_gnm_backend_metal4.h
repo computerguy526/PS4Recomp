@@ -217,6 +217,15 @@ private:
         // of them loaded and not written by a draw so far
         uint32_t tracked = 0, unwritten = 0;
         id<MTL4ArgumentTable> table[3] = {}; // GnmStage order
+        // The texture whose gpuResourceID each texture slot of table[] holds, retained while it is there.
+        // A table keeps its slots across parts, encoders and frames (and the dispatch batch's mirror, its
+        // snapshots and their put-back copy them), and a dispatch whose binds were skipped as already made
+        // (the renderer's per-encoder dedupe) reads what the slot holds. Part::keep alone lets a texture go
+        // once the part that bound it completed: its id then names freed memory, and a GPU read or write
+        // through it is a page fault (box8 8 GB faults; probe: a released texture's id read = BIF0 page
+        // fault, read, level 0, guilty dm 3, sideband 58, requestor 16). A texture leaving a slot goes to
+        // the open part's keep, so the work recorded with it still finds it.
+        id slot_tex[3][ps4gnm_batch::Slots::kTex] = {};
         uint64_t base[3][31] = {};           // gpuAddress bound at each buffer slot (BindBufferOffset)
         // dispatch batching: the compute pipeline last set, the compute table's contents (only kept
         // while batching is on) and the deferred dispatches of the open compute encoder
@@ -248,6 +257,15 @@ private:
     // keeps t alive until the open part's seq completed (Part::keep); a repeat of the last one is skipped
     static void Keep(TargetState& x, __unsafe_unretained id<MTLTexture> t) {
         if (t && (x.part.keep.empty() || x.part.keep.back() != t)) x.part.keep.push_back(t);
+    }
+    // a texture id written into slot `slot` of stage st's table: retained there (TargetState::slot_tex); the
+    // one it replaces is kept by the open part (or the next one, if none is open: BeginPart carries it)
+    static void HoldSlot(TargetState& x, int st, uint32_t slot, __unsafe_unretained id<MTLTexture> t) {
+        if (slot >= (uint32_t)ps4gnm_batch::Slots::kTex) return;
+        __strong id& held = x.slot_tex[st][slot];
+        if (held == (id)t) return;
+        if (held) x.part.keep.push_back(held);
+        held = t;
     }
     const TargetState& Cur() const { return t_[(int)cur_]; }
     void Recycle();                       // allocators, command buffers and bytes chunks of completed seqs

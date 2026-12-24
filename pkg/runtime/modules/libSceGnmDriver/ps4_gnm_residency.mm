@@ -47,6 +47,7 @@ void GnmResidency::Add(id<MTLAllocation> a, GnmResidencyClass c) {
         return;
     }
     entries_.emplace(k, Entry{a, (uint8_t)c, 0});
+    if (track_removed_) removed_.erase(k);
     [sets_[(int)c] addAllocation:a];
     dirty_[(int)c] = true;
 }
@@ -70,6 +71,10 @@ void GnmResidency::Retire(uint64_t completed_seq) {
         auto it = entries_.find(p.second);
         // skipped: re-added (remove_after 0) or removed again later (another record follows)
         if (it != entries_.end() && it->second.remove_after == p.first) {
+            if (track_removed_) {
+                if (removed_.size() >= (1u << 16)) removed_.clear();
+                removed_[it->first] = RemovedInfo{p.first, completed_seq};
+            }
             [sets_[it->second.cls] removeAllocation:it->second.a];
             dirty_[it->second.cls] = true;
             entries_.erase(it);
@@ -96,6 +101,22 @@ static id<MTLAllocation> BaseOf(id<MTLAllocation> a) {
     while (root.parentTexture) root = root.parentTexture;
     if (root.buffer) return root.buffer;
     return root != t ? root : nil;
+}
+
+id<MTLAllocation> GnmResidency::Base(id<MTLAllocation> a) { return a ? BaseOf(a) : nil; }
+
+void GnmResidency::TrackRemoved(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    track_removed_ = on;
+    if (!on) removed_.clear();
+}
+
+bool GnmResidency::WasRemoved(const void* a, RemovedInfo* out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = removed_.find(a);
+    if (it == removed_.end()) return false;
+    if (out) *out = it->second;
+    return true;
 }
 
 bool GnmResidency::Contains(id<MTLAllocation> a) const { return a && ResidentFor(a, 0); }

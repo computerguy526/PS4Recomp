@@ -3316,6 +3316,23 @@ void TextureCache::SupersededLocked(std::vector<Entry*>* v, std::vector<char>* s
     }
 }
 
+void TextureCache::LogEvictLocked(const char* why, const Entry* e, uint64_t completed_seq, uint64_t now_ns) const {
+    static const bool on = [] {
+        const char* v = getenv("PS4_GNM_EVICT_LOG");
+        return v && *v && strcmp(v, "0") != 0;
+    }();
+    static uint32_t n = 0;
+    if (!on || n >= 20000) return;
+    ++n;
+    fprintf(stderr,
+            "[gnm-evict] %s tex %p view %p twin %p addr 0x%llx %llu bytes %ux%u fmt %u kind %d last_seq %llu completed %llu "
+            "idle %llu ms\n",
+            why, (__bridge const void*)e->tex, (__bridge const void*)e->volume_view, (__bridge const void*)e->color_twin,
+            (unsigned long long)e->address, (unsigned long long)e->size, e->width, e->height, e->mtl_format, (int)e->kind,
+            (unsigned long long)e->last_seq, (unsigned long long)completed_seq,
+            (unsigned long long)(now_ns > e->last_ns ? (now_ns - e->last_ns) / 1000000 : 0));
+}
+
 void TextureCache::RetireLocked(id<MTLTexture> t) {
     if (!t) return;
     retired_.push_back(t);
@@ -3358,6 +3375,7 @@ TextureCache::EvictResult TextureCache::EvictSuperseded(uint64_t idle_ns, uint64
         auto range = entries_.equal_range(e->address);
         for (auto it = range.first; it != range.second; ++it) {
             if (it->second != e) continue;
+            LogEvictLocked("superseded", e, completed_seq, now_ns);
             RetireLocked(e->tex);
             r.count++;
             r.bytes += e->alloc_bytes;
@@ -3565,7 +3583,12 @@ TextureCache::EvictResult TextureCache::EvictSampled(const ps4_texcache_policy& 
         TrackLocked(it->second, -1);
         // work still using the texture keeps it alive: on Metal 3 its command buffer; on Metal 4 the
         // residency set until the removal's seq completed, and the part of each encoder that used it
-        if (!ParkLocked(it->second)) DropEntryLocked(it->second);
+        if (ParkLocked(it->second)) {
+            LogEvictLocked("sampled-parked", it->second, completed_seq, now_ns);
+        } else {
+            LogEvictLocked("sampled", it->second, completed_seq, now_ns);
+            DropEntryLocked(it->second);
+        }
         entries_.erase(it);  // other iterators of the multimap stay valid
     }
     if (park_cap_) TrimParkedLocked();

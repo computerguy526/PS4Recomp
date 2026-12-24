@@ -51,6 +51,16 @@ public:
     size_t PendingCount() const; // waiting for removal
     uint64_t AllocatedSize() const;
     void Probe(GnmResidencyProbe* out, bool top) const; // PS4_GNM_OOM_PROBE
+    // PS4_GNM_RESIDENCY_CHECK diagnostics: remember the allocations Retire took out of their set
+    // (address only, so a new object at the same address may match; bounded), for the ASSERT line.
+    void TrackRemoved(bool on);
+    struct RemovedInfo {
+        uint64_t after_seq = 0;     // the seq its removal waited for
+        uint64_t completed_seq = 0; // the completed seq of the Retire that took it out
+    };
+    bool WasRemoved(const void* a, RemovedInfo* out) const;
+    // the allocation that makes a resident (a texture view's root, a linear texture's buffer); nil: a
+    static id<MTLAllocation> Base(id<MTLAllocation> a);
 
 private:
     struct Entry {
@@ -66,6 +76,8 @@ private:
     std::unordered_map<const void*, Entry> entries_;
     // removals by seq (a min-heap: the smallest after_seq on top)
     std::priority_queue<Pending, std::vector<Pending>, std::greater<Pending>> pending_;
+    bool track_removed_ = false;
+    std::unordered_map<const void*, RemovedInfo> removed_;
 };
 
 } // namespace ps4gnm
