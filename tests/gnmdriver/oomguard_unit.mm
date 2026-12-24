@@ -445,6 +445,50 @@ static void test_tess_fit(void) {
     CHECK(FitCapacity(8192, 0, lo, hi, true, flo, &f) == 8192);
 }
 
+// sotcoom (12-24): a stall (live compile, a 1-s GPU command buffer, the process stopped by vmmap) between two commits
+// aged every window past press_ns at once; the first commit after it released them all, the next binds re-made them
+// while the released ones still lived for the open command buffer: no-copy counted 5.4-5.7 GB over 2.3-2.4 GB covered,
+// past the 5,461 MiB working set -> GPU out-of-memory failures (s8base after vmmap 2.1 s, s8fast after a 1.67-s frame).
+static void test_stall_clock(void) {
+    // the word: low-memory mode on by default (250 ms), off elsewhere; =0 off; ms value; junk = default
+    CHECK(ps4_gpumem_stall_word_ns(NULL, 1) == 250000000ull);
+    CHECK(ps4_gpumem_stall_word_ns(NULL, 0) == 0);
+    CHECK(ps4_gpumem_stall_word_ns("0", 1) == 0);
+    CHECK(ps4_gpumem_stall_word_ns("100", 0) == 100000000ull);
+    CHECK(ps4_gpumem_stall_word_ns("x", 1) == 250000000ull);
+    CHECK(ps4_gpumem_stall_word_ns("99999", 0) == 0);
+    // ordinary commits: the activity clock is the wall clock
+    uint64_t act = 5 * S, wall = 5 * S;
+    for (int i = 0; i < 600; ++i) {
+        const uint64_t w = wall + 3 * 1000000ull; // a commit every 3 ms
+        act = ps4_gpumem_activity_step(act, wall, w, 250000000ull);
+        wall = w;
+    }
+    CHECK(act == wall);
+    CHECK(ps4_gpumem_activity_step(act, wall, wall, 250000000ull) == act);     // same time
+    CHECK(ps4_gpumem_activity_step(act, wall, wall - 1, 250000000ull) == act); // clock went back: nothing
+    // the s8base case: windows bound at the last commit before a 2.1-s freeze, over budget (press 1 s)
+    ps4_gpumem_policy p{};
+    p.idle_ns = 2 * S;
+    p.press_ns = S;
+    const uint64_t last_use = act;
+    const uint64_t after = wall + 2100000000ull;
+    CHECK(ps4_gpumem_should_release(&p, after - wall + act, last_use, 1)); // wall clock (word off): all released
+    const uint64_t a1 = ps4_gpumem_activity_step(act, wall, after, 250000000ull);
+    CHECK(a1 == act + 250000000ull);
+    CHECK(!ps4_gpumem_should_release(&p, a1, last_use, 1)); // stall-aware: kept
+    CHECK(ps4_gpumem_activity_step(act, wall, after, 0) == act + 2100000000ull); // word 0: the old clock
+    // the windows still age while frames go on: unused for 1 s of commits after the stall -> released
+    uint64_t a = a1, w = after;
+    for (int i = 0; i < 300; ++i) {
+        a = ps4_gpumem_activity_step(a, w, w + 4000000ull, 250000000ull);
+        w += 4000000ull;
+    }
+    CHECK(ps4_gpumem_should_release(&p, a, last_use, 1));
+    // the s8fast case: a 1.67-s frame of one kernel wait (1,288 ms) between two commits
+    CHECK(!ps4_gpumem_should_release(&p, ps4_gpumem_activity_step(act, wall, wall + 1672000000ull, 250000000ull), last_use, 1));
+}
+
 int main(void) {
     test_words();
     test_error_kind();
@@ -457,6 +501,7 @@ int main(void) {
     test_nocopy_dedup();
     test_tess_auto();
     test_tess_fit();
+    test_stall_clock();
     if (fails) return fprintf(stderr, "oomguard_unit: %d failures\n", fails), 1;
     puts("oomguard_unit: ok");
     return 0;

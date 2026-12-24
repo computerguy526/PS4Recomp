@@ -221,6 +221,18 @@ const char *ps4_lowmem_pick_cap(const char *env, int preset_on, uint64_t preset_
 uint64_t ps4_gnm_idle_word_ns(const char *env, uint64_t preset_s);
 // 1 when something last used at last_ns is idle at now_ns (idle_ns 0: never; a last use after now: not idle).
 int ps4_gnm_idle_due(uint64_t now_ns, uint64_t last_ns, uint64_t idle_ns);
+
+// Renderer activity clock for the idle decisions taken at Commit (guest windows, guest pages, staging, textures,
+// pipelines: g_mem.tick). It follows the wall clock from commit to commit, but one gap longer than max_step_ns
+// (a stall: a live compile, a GPU command buffer of a second, the process stopped by vmmap or a debugger) adds
+// only max_step_ns. Otherwise a stall ages every window past press_ns at once, the first commit after it releases
+// them all, and the next binds re-make them while the released buffers still live for the open command buffer:
+// the no-copy total doubles past the working-set limit (sotcoom 12-24). max_step_ns 0: the wall clock as before.
+// A wall clock that did not move (or went back) leaves the clock where it is.
+uint64_t ps4_gpumem_activity_step(uint64_t act_ns, uint64_t prev_wall_ns, uint64_t wall_ns, uint64_t max_step_ns);
+// PS4_GNM_IDLE_STALL_MS=<ms> (0..10000; 0 = off): max_step_ns of the activity clock. Unset or not a number: 250 ms
+// in low-memory mode (preset_on), off otherwise.
+uint64_t ps4_gpumem_stall_word_ns(const char *env, int preset_on);
 // Free 4 MiB upload-arena chunks kept: PS4_GNM_ARENA_KEEP (positive) wins, else the preset's arena_keep, else stock.
 unsigned long ps4_gnm_arena_keep(const char *env, const ps4_lowmem_preset *preset, unsigned long stock);
 

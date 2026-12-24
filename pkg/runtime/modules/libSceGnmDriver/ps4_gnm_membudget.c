@@ -428,6 +428,22 @@ int ps4_gnm_idle_due(uint64_t now_ns, uint64_t last_ns, uint64_t idle_ns) {
     return idle_ns && now_ns >= last_ns && now_ns - last_ns >= idle_ns;
 }
 
+uint64_t ps4_gpumem_activity_step(uint64_t act_ns, uint64_t prev_wall_ns, uint64_t wall_ns, uint64_t max_step_ns) {
+    if (wall_ns <= prev_wall_ns) return act_ns;
+    uint64_t d = wall_ns - prev_wall_ns;
+    if (max_step_ns && d > max_step_ns) d = max_step_ns;
+    return act_ns + d;
+}
+
+uint64_t ps4_gpumem_stall_word_ns(const char *env, int preset_on) {
+    const uint64_t def = preset_on ? 250ull * 1000000ull : 0;
+    if (!env || !*env) return def;
+    char *e = NULL;
+    const unsigned long long v = strtoull(env, &e, 10);
+    if (e == env || !e || *e) return def;
+    return v <= 10000 ? v * 1000000ull : 0;
+}
+
 unsigned long ps4_gnm_arena_keep(const char *env, const ps4_lowmem_preset *preset, unsigned long stock) {
     if (env && *env) {
         char *e = NULL;

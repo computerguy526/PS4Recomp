@@ -1966,7 +1966,12 @@ struct GpuMem {
     bool on = false;
     std::atomic<bool> over{false};          // charged > budget (with hysteresis), set by the sampler
     std::atomic<uint64_t> charged{0};       // latest charged total, set by the sampler
-    uint64_t tick = 0;                      // encoder thread: time of the current Commit
+    uint64_t tick = 0;                      // encoder thread: time of the current Commit (activity clock, see wall)
+    // PS4_GNM_IDLE_STALL_MS (ps4_gpumem_activity_step): tick follows the wall clock, but a gap between two commits
+    // longer than stall_ns adds only stall_ns, so a stall does not age every window at once. wall: the last commit's
+    // wall time (0 before the first commit). stalls / stall_lost_ns: for the sweeps line.
+    uint64_t wall = 0, stall_ns = 0;
+    std::atomic<uint64_t> stalls{0}, stall_lost_ns{0};
     uint64_t last_sweep = 0, last_refused_clear = 0; // encoder thread
     ps4_gpumem_purge_state purge{};         // encoder thread
     // Released buffers stay alive while a command buffer in flight references them, so their
@@ -2218,6 +2223,11 @@ void StartGpuMemSampler(uint64_t mem_size) {
                 (unsigned long long)(g_mem.staging_idle_ns / 1000000000ull), (unsigned long long)(g_mem.pso_idle_ns / 1000000000ull),
                 (unsigned long long)(g_mem.tmpl_idle_ns / 1000000000ull));
     const char* w_idle = ps4_lowmem_pick(getenv("PS4_GNM_GPU_WINDOW_IDLE_S"), low.on, low.window_idle_s, b_idle, sizeof(b_idle));
+    g_mem.stall_ns = ps4_gpumem_stall_word_ns(getenv("PS4_GNM_IDLE_STALL_MS"), low.on);
+    if (g_mem.stall_ns)
+        fprintf(stderr, "[gnm-mem] idle clock: a gap over %llu ms between commits ages windows/textures by %llu ms only "
+                        "(PS4_GNM_IDLE_STALL_MS)\n",
+                (unsigned long long)(g_mem.stall_ns / 1000000ull), (unsigned long long)(g_mem.stall_ns / 1000000ull));
     const char* w_scrub = ps4_lowmem_pick(getenv("PS4_GNM_MEM_SCRUB"), low.on, low.scrub_s, b_scrub, sizeof(b_scrub));
     // the policy is needed by GuestBuffer even if the accounting below cannot start
     ps4_gpumem_policy_init(&g_mem.policy, ps4_gpumem_mem_total(), getenv("PS4_GNM_GPU_BUDGET_PCT"), w_gpu, w_idle);
@@ -2397,9 +2407,11 @@ void StartGpuMemSampler(uint64_t mem_size) {
                                     "%llu large buffers refused\n",
                             (unsigned long long)g_mem.oom_fails.load(), (unsigned long long)g_mem.oom_capture_skips.load(),
                             (unsigned long long)g_mem.oom_refused.load());
-                fprintf(stderr, "[gnm-mem] sweeps: %.1f ms total, longest %.2f ms since the last line\n",
+                fprintf(stderr, "[gnm-mem] sweeps: %.1f ms total, longest %.2f ms since the last line; stalls %llu (%.0f ms not counted as idle)\n",
                         g_mem.sweep_ns.exchange(0, std::memory_order_relaxed) / 1e6,
-                        g_mem.sweep_max_ns.exchange(0, std::memory_order_relaxed) / 1e6);
+                        g_mem.sweep_max_ns.exchange(0, std::memory_order_relaxed) / 1e6,
+                        (unsigned long long)g_mem.stalls.load(std::memory_order_relaxed),
+                        g_mem.stall_lost_ns.load(std::memory_order_relaxed) / 1e6);
                 if (ps4gnm_pso_archive::Enabled()) {
                     const ps4gnm_pso_archive::Stats ps = ps4gnm_pso_archive::GetStats();
                     fprintf(stderr, "[gnm-mem] pipelines: %zu in memory's archives, %zu left on disk in %zu files; %llu of these asked for "
@@ -4009,13 +4021,22 @@ void Commit() {
     FlushDeferredHleCopies();
     g_hold.since.store(0, std::memory_order_relaxed); // held compute work goes with this commit
     EndEncoders();
-    g_mem.tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t wall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!g_mem.wall) g_mem.tick = wall; // the activity clock starts at the first commit's wall time
+    else {
+        g_mem.tick = ps4_gpumem_activity_step(g_mem.tick, g_mem.wall, wall, g_mem.stall_ns);
+        if (g_mem.stall_ns && wall > g_mem.wall && wall - g_mem.wall > g_mem.stall_ns) {
+            g_mem.stalls.fetch_add(1, std::memory_order_relaxed);
+            g_mem.stall_lost_ns.fetch_add(wall - g_mem.wall - g_mem.stall_ns, std::memory_order_relaxed);
+        }
+    }
+    g_mem.wall = wall;
     SweepGuestWindows();
     IdleRelease();
     AliasPruneReleased();
     EvictTextures();
     {
-        const uint64_t d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g_mem.tick;
+        const uint64_t d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - wall;
         g_mem.sweep_ns.fetch_add(d, std::memory_order_relaxed);
         if (d > g_mem.sweep_max_ns.load(std::memory_order_relaxed)) g_mem.sweep_max_ns.store(d, std::memory_order_relaxed);
     }
