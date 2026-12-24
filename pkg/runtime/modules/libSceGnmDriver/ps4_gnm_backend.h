@@ -185,6 +185,14 @@ struct GnmBackendStats {
     uint64_t unstored = 0;          // attachments not stored because no draw wrote them (tracks_writes)
 };
 
+// PS4_GNM_OOM_PROBE: the residency sets at one moment (Metal 4).
+struct GnmResidencyProbe {
+    static const int kTop = 8;
+    uint64_t bytes[3] = {}, count[3] = {}, pending[3] = {}; // per GnmResidencyClass
+    uint64_t top_bytes[kTop] = {};                          // the largest allocations, descending
+    char top_label[kTop][48] = {};
+};
+
 // The defaults of every GnmBindOps entry: they abort, naming the op and the backend, so a backend
 // that leaves an op unset fails at its first bind with a message instead of a call through null.
 void GnmUnsetBindBuffer(GnmBackend*, GnmStage, uint32_t, __unsafe_unretained id<MTLBuffer>, uint64_t);
@@ -412,6 +420,8 @@ public:
     virtual bool IsResident(id<MTLAllocation> a) const = 0;
 
     virtual GnmBackendStats Stats() const = 0; // any thread
+    // PS4_GNM_OOM_PROBE (any thread); false: the backend has no residency sets. top: also the largest allocations.
+    virtual bool ProbeResidency(GnmResidencyProbe*, bool /*top*/) const { return false; }
     // The renderer's frame ended (its present; the holder of the encoder's state). Metal 4 predicts
     // the kind of each command buffer part from the part at the same position of the previous
     // frame (the allocator trim); Metal 3 does nothing.

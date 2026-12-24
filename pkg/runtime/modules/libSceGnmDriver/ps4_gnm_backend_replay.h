@@ -398,6 +398,7 @@ public:
     bool IsResident(id<MTLAllocation> a) const override { return inner_->IsResident(a); } // as far as replayed
 
     GnmBackendStats Stats() const override { return inner_->Stats(); }
+    bool ProbeResidency(GnmResidencyProbe* out, bool top) const override { return inner_->ProbeResidency(out, top); }
     void NoteFrameEnd() override {
         if (direct_) return inner_->NoteFrameEnd();
         ring_.Reserve(kFrameEnd, 0, 0, 0);

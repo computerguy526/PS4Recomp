@@ -50,6 +50,7 @@ public:
     size_t Count(GnmResidencyClass c) const; // of those, class c's (walks them)
     size_t PendingCount() const; // waiting for removal
     uint64_t AllocatedSize() const;
+    void Probe(GnmResidencyProbe* out, bool top) const; // PS4_GNM_OOM_PROBE
 
 private:
     struct Entry {

@@ -1970,6 +1970,101 @@ GpuMem g_mem;
 // The texture cache as seen by the sampler thread (set once the cache exists).
 std::atomic<TextureCache*> g_mem_tex{nullptr};
 
+// PS4_GNM_OOM_PROBE=1 (ps4_gnm_membudget.h; log only): what a command buffer that Metal fails out of memory
+// held, against the device's working set. Off: nothing is counted or printed.
+struct OomProbe {
+    bool on = false;                     // set by StartGpuMemSampler before any work
+    id<MTLDevice> dev = nil;
+    ps4_oomprobe_cb cur{};               // encoder thread: since the last commit
+    uint64_t draws0 = 0, dispatches0 = 0, passes0 = 0; // encoder thread
+    std::atomic<uint64_t> in_flight{0}, in_flight_bytes{0}, fails{0};
+    std::mutex mu;                       // stats, sites
+    ps4_oomprobe_stats stats{};
+    ps4_oomprobe_site sites[PS4_OOMPROBE_SITES]{}; // since the last [gnm-mem] line
+};
+OomProbe& g_probe = *new OomProbe; // never destroyed: completion threads and atexit use it
+
+void ProbeArenaNote(size_t size, int line, const char* fn) { // encoder thread
+    g_probe.cur.arena_bytes += size;
+    g_probe.cur.arena_largest = std::max<uint64_t>(g_probe.cur.arena_largest, size);
+    std::lock_guard<std::mutex> lk(g_probe.mu);
+    ps4_oomprobe_site_add(g_probe.sites, line, fn, size);
+}
+
+// The buffers with and without mesh draws that passed and failed, so far.
+void ProbeSummary() {
+    ps4_oomprobe_stats s;
+    {
+        std::lock_guard<std::mutex> lk(g_probe.mu);
+        s = g_probe.stats;
+    }
+    fprintf(stderr, "[gnm-oomprobe] summary: with mesh draws %llu failed / %llu ok, smallest failed %llu object "
+                    "threadgroups, largest passed %llu; without mesh draws %llu failed / %llu ok\n",
+            (unsigned long long)s.mesh_failed, (unsigned long long)s.mesh_ok,
+            (unsigned long long)(s.mesh_failed ? s.min_failed_groups : 0), (unsigned long long)s.max_passed_groups,
+            (unsigned long long)s.plain_failed, (unsigned long long)s.plain_ok);
+}
+
+// With each [gnm-mem] line: the arena's use per call site since the last one, and the summary.
+void ProbePeriodic() {
+    ps4_oomprobe_site sites[PS4_OOMPROBE_SITES];
+    {
+        std::lock_guard<std::mutex> lk(g_probe.mu);
+        memcpy(sites, g_probe.sites, sizeof(sites));
+        memset(g_probe.sites, 0, sizeof(g_probe.sites));
+    }
+    char text[1600];
+    const int used = ps4_oomprobe_site_format(text, sizeof(text), sites, 10);
+    fprintf(stderr, "[gnm-oomprobe] arena since the last line (%d sites): %s; device %llu MiB\n", used, text,
+            (unsigned long long)(g_probe.dev.currentAllocatedSize >> 20));
+    ProbeSummary();
+}
+
+// An out-of-memory failure (completion thread). d_cb: what the buffer held.
+void ProbeFailure(const ps4_oomprobe_cb& cb, uint64_t cmd_index, double gpu_start, double gpu_end,
+                  uint64_t arena_free_bytes) {
+    const uint64_t n = g_probe.fails.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!ps4_oomprobe_log_due(n)) return;
+    GnmResidencyProbe r{};
+    GnmBackend* be = g_hook_be.load(std::memory_order_acquire);
+    const bool have = be && be->ProbeResidency(&r, n <= 3);
+    ps4_gpumem_sample s{};
+    ps4_gpumem_windows_read(&g_mem.wins, &s);
+    TextureCache* tc = g_mem_tex.load(std::memory_order_acquire);
+    const TextureCache::MemStats ts = tc ? tc->GetMemStats() : TextureCache::MemStats{};
+    const TextureCache::ParkStats ps = tc ? tc->GetParkStats() : TextureCache::ParkStats{};
+    char ran[64];
+    if (gpu_start == 0)
+        snprintf(ran, sizeof(ran), "refused before start");
+    else
+        snprintf(ran, sizeof(ran), "ran %.1f ms", gpu_end > gpu_start ? (gpu_end - gpu_start) * 1e3 : 0.0);
+    fprintf(stderr, "[gnm-oomprobe] failure %llu gnm-%llu %s: allocated %llu of %llu MiB; resident%s guest "
+                    "%llu MiB/%llu (%llu leaving), textures %llu MiB/%llu (%llu), built-ins %llu MiB/%llu (%llu); "
+                    "no-copy %llu buffers %llu MiB over %llu MiB; arena made %llu (%llu MiB), free %llu MiB, in flight "
+                    "%llu MiB; textures sampled %llu, GPU-owned %llu, parked %llu MiB; %llu buffers in flight; "
+                    "held: %u draws, %u mesh draws, %llu object threadgroups, %llu patches, %u dispatches, %u passes, "
+                    "arena %llu KiB (largest %llu KiB, buffers %llu KiB)\n",
+            (unsigned long long)n, (unsigned long long)cmd_index, ran,
+            (unsigned long long)(g_probe.dev.currentAllocatedSize >> 20),
+            (unsigned long long)(g_probe.dev.recommendedMaxWorkingSetSize >> 20), have ? "" : " (unknown)",
+            (unsigned long long)(r.bytes[0] >> 20), (unsigned long long)r.count[0], (unsigned long long)r.pending[0],
+            (unsigned long long)(r.bytes[1] >> 20), (unsigned long long)r.count[1], (unsigned long long)r.pending[1],
+            (unsigned long long)(r.bytes[2] >> 20), (unsigned long long)r.count[2], (unsigned long long)r.pending[2],
+            (unsigned long long)s.nocopy_count, (unsigned long long)(s.nocopy_sum >> 20),
+            (unsigned long long)(s.nocopy_distinct >> 20), (unsigned long long)cb.arena_made,
+            (unsigned long long)(cb.arena_made_bytes >> 20), (unsigned long long)(arena_free_bytes >> 20),
+            (unsigned long long)(g_probe.in_flight_bytes.load() >> 20), (unsigned long long)(ts.sampled_bytes >> 20),
+            (unsigned long long)(ts.gpu_bytes >> 20), (unsigned long long)(ps.bytes >> 20),
+            (unsigned long long)g_probe.in_flight.load(), cb.draws, cb.mesh_draws,
+            (unsigned long long)cb.mesh_groups, (unsigned long long)cb.patches, cb.dispatches, cb.passes,
+            (unsigned long long)(cb.arena_bytes >> 10), (unsigned long long)(cb.arena_largest >> 10),
+            (unsigned long long)(cb.chunk_bytes >> 10));
+    if (have && n <= 3)
+        for (int i = 0; i < GnmResidencyProbe::kTop && r.top_bytes[i]; ++i)
+            fprintf(stderr, "[gnm-oomprobe]   resident #%d %llu MiB %s\n", i + 1,
+                    (unsigned long long)(r.top_bytes[i] >> 20), r.top_label[i]);
+}
+
 // Packed span key for guest_bufs: both base and length are 16 KiB aligned (low 14 bits zero).
 inline uint64_t PackGuestWinKey(uint64_t base, uint64_t end) {
     return (base >> 14) | (((end - base) >> 14) << 36);
@@ -2057,6 +2152,18 @@ void StartGpuMemSampler(uint64_t mem_size) {
                         "refused above %llu MiB charged\n",
                 (unsigned long long)(g_mem.oom.capture_frame_bytes >> 20),
                 (unsigned long long)(g_mem.oom.refuse_charged >> 20));
+    }
+    if (const char* e = getenv("PS4_GNM_OOM_PROBE"); e && strcmp(e, "1") == 0) {
+        g_probe.on = true;
+        g_probe.dev = S.dev;
+        ps4_oomprobe_stats_init(&g_probe.stats);
+        S.arena.note = ProbeArenaNote;
+        fprintf(stderr, "[gnm-oomprobe] on: %s, recommendedMaxWorkingSetSize %llu MiB, maxBufferLength %llu MiB, "
+                        "RAM %llu MiB\n",
+                S.dev.name.UTF8String, (unsigned long long)(S.dev.recommendedMaxWorkingSetSize >> 20),
+                (unsigned long long)(S.dev.maxBufferLength >> 20),
+                (unsigned long long)(ps4_gpumem_mem_total() >> 20));
+        atexit(ProbeSummary);
     }
     g_mem.tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!ps4_gpumem_windows_init(&g_mem.wins, mem_size, kAcctWindow)) return;
@@ -2168,6 +2275,7 @@ void StartGpuMemSampler(uint64_t mem_size) {
                             (unsigned long long)(db[1] >> 20), (unsigned long long)dc[2], (unsigned long long)(db[2] >> 20),
                             (unsigned long long)dc[3], (unsigned long long)(db[3] >> 20));
                 }
+                if (g_probe.on) ProbePeriodic();
                 if (g_mem.oom.on)
                     fprintf(stderr, "[gnm-mem] out-of-memory guard: %llu command buffers failed, %llu captures skipped, "
                                     "%llu large buffers refused\n",
@@ -3422,7 +3530,27 @@ struct CommitDone {
     std::vector<ps4_metal_screen_present_op> present_fail; // present events raised if the seq fails
     uint32_t census_draws = 0, census_dispatches = 0; // PS4_GNM_PASS_CENSUS: what the seq holds
     bool census = false;
+    ps4_oomprobe_cb probe{}; // PS4_GNM_OOM_PROBE
+    bool probed = false;
 };
+
+// At a commit (encoder thread), after the arena's chunks went to `done`: the work since the commit before.
+void ProbeTake(CommitDone* done) {
+    if (!g_probe.on) return;
+    ps4_oomprobe_cb& cb = g_probe.cur;
+    cb.draws = (uint32_t)(S.n_draws - g_probe.draws0);
+    cb.dispatches = (uint32_t)(S.n_dispatches - g_probe.dispatches0);
+    cb.passes = (uint32_t)(S.passes_total - g_probe.passes0);
+    g_probe.draws0 = S.n_draws, g_probe.dispatches0 = S.n_dispatches, g_probe.passes0 = S.passes_total;
+    for (id<MTLBuffer> b : done->chunks) cb.chunk_bytes += b.length;
+    cb.arena_made = S.arena.made;
+    cb.arena_made_bytes = S.arena.made_bytes;
+    done->probe = cb;
+    done->probed = true;
+    g_probe.in_flight.fetch_add(1, std::memory_order_relaxed);
+    g_probe.in_flight_bytes.fetch_add(cb.chunk_bytes, std::memory_order_relaxed);
+    cb = {};
+}
 
 void NoteSeqCompleted();
 
@@ -3459,6 +3587,26 @@ void CommitDoneFn(void* p, const GnmCompletion& c) {
     }
     RunFences();
     NoteSeqCompleted();
+    if (d->probed) {
+        const bool oom = c.failed && ps4_gpumem_is_oom(c.error.domain.UTF8String, (long)c.error.code,
+                                                       c.error.localizedDescription.UTF8String,
+                                                       c.error.userInfo.description.UTF8String);
+        {
+            std::lock_guard<std::mutex> lk(g_probe.mu);
+            if (!c.failed || oom) ps4_oomprobe_stats_add(&g_probe.stats, &d->probe, oom);
+        }
+        if (oom) {
+            uint64_t free_bytes = 0;
+            {
+                std::lock_guard<std::mutex> lk(d->arena->free_mu);
+                for (id<MTLBuffer> b : d->arena->free_list) free_bytes += b.length;
+                for (id<MTLBuffer> b : d->arena->free_big) free_bytes += b.length;
+            }
+            ProbeFailure(d->probe, d->cmd_index, c.gpu_start, c.gpu_end, free_bytes);
+        }
+        g_probe.in_flight.fetch_sub(1, std::memory_order_relaxed);
+        g_probe.in_flight_bytes.fetch_sub(d->probe.chunk_bytes, std::memory_order_relaxed);
+    }
     bool oom_quiet = false; // PS4_GNM_OOM_GUARD: an out-of-memory failure past the third prints no details
     if (c.failed && g_mem.oom.on &&
         ps4_gpumem_is_oom(c.error.domain.UTF8String, (long)c.error.code, c.error.localizedDescription.UTF8String,
@@ -3670,6 +3818,7 @@ void Commit() {
     // recycle upload chunks when the GPU is done with them
     done->arena = &S.arena;
     S.arena.Take(&done->chunks);
+    ProbeTake(done);
     done->log = std::move(S.cmd_log);
     S.cmd_log.reset();
     uint64_t seq, gen;
@@ -3806,6 +3955,7 @@ void CommitAsync() {
     done->tgt = kTgtAsync;
     done->arena = &S.arena;
     S.arena.Take(&done->chunks);
+    ProbeTake(done);
     done->log = std::move(S.cmd_log);
     S.cmd_log.reset();
     uint64_t seq, gen;
@@ -17403,6 +17553,11 @@ void FlushPendingTess() {
                 vb.Buffer(p.tf_buf, tf_inst_off, ps4gnm_tess::kMeshFactorsSlot);
                 vb.Buffer(g_mesh_feedback, 0, ps4gnm_tess::kMeshFeedbackSlot);
                 vb.Bytes(&mp, sizeof(mp), ps4gnm_tess::kMeshParamsSlot);
+                if (g_probe.on) {
+                    ++g_probe.cur.mesh_draws;
+                    g_probe.cur.mesh_groups += (p.patch_count + mp.patches_per_object - 1) / mp.patches_per_object;
+                    g_probe.cur.patches += p.patch_count;
+                }
                 S.be->DrawMesh((p.patch_count + mp.patches_per_object - 1) / mp.patches_per_object,
                                ps4gnm_tess::kObjectThreads, ps4gnm_tess::kMeshThreads);
             } else if (p.tpipe->compute_tess) {

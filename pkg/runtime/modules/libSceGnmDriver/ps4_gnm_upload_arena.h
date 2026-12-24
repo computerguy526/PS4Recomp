@@ -44,10 +44,14 @@ struct UploadArena {
     // PS4_GNM_OOM_GUARD: false refuses a new buffer of `size` bytes (the Alloc fails); unset: all are made
     bool (*admit)(size_t size) = nullptr;
 
+    // PS4_GNM_OOM_PROBE: every request, with its call site; unset: nothing
+    void (*note)(size_t size, int line, const char* fn) = nullptr;
+
     bool Alloc(id<MTLDevice> dev, size_t size, size_t align, __strong id<MTLBuffer>* out, size_t* off,
-               void** ptr) {
+               void** ptr, int line = __builtin_LINE(), const char* fn = __builtin_FUNCTION()) {
         if (size == 0) size = 4;
         used_bytes += size;
+        if (note) note(size, line, fn);
         if (!cur.empty()) {
             Chunk& c = cur.back();
             size_t o = (c.used + align - 1) & ~(align - 1);

@@ -91,6 +91,10 @@ public:
     // with compute (ps4_gnm_tessellator.h)
     void SetTessellationFactorBuffer(id<MTLBuffer>, uint64_t, uint64_t) override;
     void DrawPatches(uint32_t, uint32_t, uint32_t, id<MTLBuffer>, uint64_t, uint32_t, uint32_t) override;
+    bool ProbeResidency(GnmResidencyProbe* out, bool top) const override {
+        res_.Probe(out, top);
+        return true;
+    }
     void DrawMesh(uint32_t object_groups, uint32_t object_threads, uint32_t mesh_threads) override;
     uint32_t TimestampSlots() const override { return kTimestampSlots; }
     bool Timestamp(uint32_t index) override;

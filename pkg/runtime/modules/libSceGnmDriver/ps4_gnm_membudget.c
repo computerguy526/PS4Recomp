@@ -509,3 +509,64 @@ int ps4_capture_admit(ps4_capture_window *w, const ps4_oomguard *g, uint64_t fra
 int ps4_oomguard_refuse(const ps4_oomguard *g, uint64_t charged, uint64_t bytes) {
     return g->on && g->refuse_charged && bytes > PS4_GNM_OOM_REFUSE_BYTES && charged > g->refuse_charged;
 }
+
+void ps4_oomprobe_stats_init(ps4_oomprobe_stats *s) {
+    memset(s, 0, sizeof(*s));
+    s->min_failed_groups = UINT64_MAX;
+}
+
+void ps4_oomprobe_stats_add(ps4_oomprobe_stats *s, const ps4_oomprobe_cb *cb, int oom_failed) {
+    if (!cb->mesh_draws) {
+        if (oom_failed) s->plain_failed++;
+        else s->plain_ok++;
+        return;
+    }
+    if (oom_failed) {
+        s->mesh_failed++;
+        if (cb->mesh_groups < s->min_failed_groups) s->min_failed_groups = cb->mesh_groups;
+    } else {
+        s->mesh_ok++;
+        if (cb->mesh_groups > s->max_passed_groups) s->max_passed_groups = cb->mesh_groups;
+    }
+}
+
+int ps4_oomprobe_log_due(uint64_t n) { return n && (n <= 8 || (n & (n - 1)) == 0); }
+
+void ps4_oomprobe_site_add(ps4_oomprobe_site t[PS4_OOMPROBE_SITES], int line, const char *fn, uint64_t bytes) {
+    for (int i = 0; i < PS4_OOMPROBE_SITES; i++) {
+        ps4_oomprobe_site *e = &t[((unsigned)line + (unsigned)i) % PS4_OOMPROBE_SITES];
+        if (e->line && e->line != line) continue;
+        e->line = line;
+        e->fn = fn;
+        e->count++;
+        e->bytes += bytes;
+        if (bytes > PS4_OOMPROBE_BIG) {
+            e->big_count++;
+            e->big_bytes += bytes;
+            if (bytes > e->big_largest) e->big_largest = bytes;
+        }
+        return;
+    }
+}
+
+int ps4_oomprobe_site_format(char *out, size_t cap, const ps4_oomprobe_site t[PS4_OOMPROBE_SITES], int top) {
+    int used = 0;
+    unsigned char done[PS4_OOMPROBE_SITES] = {0};
+    size_t at = 0;
+    if (cap) out[0] = 0;
+    for (int i = 0; i < PS4_OOMPROBE_SITES; i++) used += t[i].line != 0;
+    for (int k = 0; k < top && k < used; k++) {
+        int best = -1;
+        for (int i = 0; i < PS4_OOMPROBE_SITES; i++)
+            if (t[i].line && !done[i] && (best < 0 || t[i].bytes > t[best].bytes)) best = i;
+        done[best] = 1;
+        const ps4_oomprobe_site *e = &t[best];
+        const int n = snprintf(out + at, cap - at, "%s%s:%d n=%llu %.1f MiB (big %llu %.1f MiB, max %.1f)",
+                               k ? "; " : "", e->fn ? e->fn : "?", e->line, (unsigned long long)e->count,
+                               (double)e->bytes / 1048576.0, (unsigned long long)e->big_count,
+                               (double)e->big_bytes / 1048576.0, (double)e->big_largest / 1048576.0);
+        if (n < 0 || (size_t)n >= cap - at) break;
+        at += (size_t)n;
+    }
+    return used;
+}

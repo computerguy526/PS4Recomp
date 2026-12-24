@@ -5,6 +5,7 @@
 #include "ps4_gnm_upload_arena.h"
 
 #include <stdio.h>
+#include <string.h>
 
 static int fails;
 #define CHECK(c)                                                         \
@@ -107,12 +108,61 @@ static void test_refuse_and_arena(void) {
     CHECK(s_asked == 1 && !b && arena.cur.empty() && !arena.made);
 }
 
+static void test_probe(void) {
+    CHECK(!ps4_oomprobe_log_due(0));
+    CHECK(ps4_oomprobe_log_due(1) && ps4_oomprobe_log_due(8));
+    CHECK(!ps4_oomprobe_log_due(9) && ps4_oomprobe_log_due(16) && !ps4_oomprobe_log_due(17));
+
+    ps4_oomprobe_stats st;
+    ps4_oomprobe_stats_init(&st);
+    ps4_oomprobe_cb cb = {};
+    ps4_oomprobe_stats_add(&st, &cb, 1);
+    cb.mesh_draws = 1;
+    cb.mesh_groups = 900;
+    ps4_oomprobe_stats_add(&st, &cb, 1);
+    cb.mesh_groups = 500;
+    ps4_oomprobe_stats_add(&st, &cb, 1);
+    cb.mesh_groups = 600;
+    ps4_oomprobe_stats_add(&st, &cb, 0);
+    cb.mesh_groups = 100;
+    ps4_oomprobe_stats_add(&st, &cb, 0);
+    CHECK(st.plain_failed == 1 && st.plain_ok == 0 && st.mesh_failed == 2 && st.mesh_ok == 2);
+    CHECK(st.min_failed_groups == 500 && st.max_passed_groups == 600);
+
+    ps4_oomprobe_site sites[PS4_OOMPROBE_SITES] = {};
+    ps4_oomprobe_site_add(sites, 10, "small", 100);
+    ps4_oomprobe_site_add(sites, 10 + PS4_OOMPROBE_SITES, "collides", 8 * MiB);
+    ps4_oomprobe_site_add(sites, 10, "small", 100);
+    ps4_oomprobe_site_add(sites, 10 + PS4_OOMPROBE_SITES, "collides", 6 * MiB);
+    char text[512];
+    CHECK(ps4_oomprobe_site_format(text, sizeof(text), sites, 1) == 2);
+    CHECK(strstr(text, "collides:74 n=2 14.0 MiB (big 2 14.0 MiB, max 8.0)") && !strstr(text, "small"));
+    CHECK(ps4_oomprobe_site_format(text, 8, sites, 2) == 2 && strlen(text) < 8);
+
+    // the arena reports each request with its caller, also one that is refused
+    static size_t s_size;
+    static int s_line;
+    ps4draw::UploadArena arena;
+    arena.note = +[](size_t size, int line, const char *fn) {
+        s_size = size;
+        s_line = fn && strcmp(fn, "test_probe") == 0 ? line : -1;
+    };
+    arena.admit = +[](size_t) { return false; };
+    id<MTLBuffer> b = nil;
+    size_t off_ = 0;
+    void *p = NULL;
+    const int here = __LINE__ + 1;
+    CHECK(!arena.Alloc(nil, 5 * MiB, 16, &b, &off_, &p));
+    CHECK(s_size == 5 * MiB && s_line == here);
+}
+
 int main(void) {
     test_words();
     test_error_kind();
     test_failure_burst();
     test_capture_cap();
     test_refuse_and_arena();
+    test_probe();
     if (fails) return fprintf(stderr, "oomguard_unit: %d failures\n", fails), 1;
     puts("oomguard_unit: ok");
     return 0;

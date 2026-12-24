@@ -10,6 +10,7 @@
 // tests/host/gpu_membudget_test.mm) plus the few system queries they are fed with. The renderer
 // (ps4_gnm_draw.mm) owns the buffers, the sampler thread and the eviction.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -270,6 +271,36 @@ typedef struct ps4_capture_window {
 int ps4_capture_admit(ps4_capture_window *w, const ps4_oomguard *g, uint64_t frame, uint64_t now_ns, uint64_t bytes);
 // 1 when a new device buffer of `bytes` must not be made.
 int ps4_oomguard_refuse(const ps4_oomguard *g, uint64_t charged, uint64_t bytes);
+
+// ---- GPU out-of-memory probe (PS4_GNM_OOM_PROBE=1, default off; log only) ----
+// What a command buffer held, carried with its completion record.
+typedef struct ps4_oomprobe_cb {
+    uint32_t draws, mesh_draws, dispatches, passes;
+    uint64_t mesh_groups, patches;       // mesh draws: object threadgroups (DrawMesh's first argument), patches
+    uint64_t arena_bytes, arena_largest; // upload arena memory asked for, the largest request
+    uint64_t chunk_bytes;                // the arena buffers it holds until it completes
+    uint64_t arena_made, arena_made_bytes; // arena buffers made since start, at its commit
+} ps4_oomprobe_cb;
+// Which command buffers passed and which failed out of memory, by their mesh draws.
+typedef struct ps4_oomprobe_stats {
+    uint64_t mesh_ok, mesh_failed, plain_ok, plain_failed;
+    uint64_t min_failed_groups, max_passed_groups; // over buffers with mesh draws; min is UINT64_MAX before one fails
+} ps4_oomprobe_stats;
+void ps4_oomprobe_stats_init(ps4_oomprobe_stats *s);
+void ps4_oomprobe_stats_add(ps4_oomprobe_stats *s, const ps4_oomprobe_cb *cb, int oom_failed);
+// Which failures get a probe line: the first 8, then the powers of two (n counts from 1).
+int ps4_oomprobe_log_due(uint64_t n);
+// Upload arena use per call site (keyed by source line). Requests over PS4_OOMPROBE_BIG are counted apart.
+#define PS4_OOMPROBE_SITES 64
+#define PS4_OOMPROBE_BIG (4ull << 20)
+typedef struct ps4_oomprobe_site {
+    int line; // 0: free slot
+    const char *fn;
+    uint64_t count, bytes, big_count, big_bytes, big_largest;
+} ps4_oomprobe_site;
+void ps4_oomprobe_site_add(ps4_oomprobe_site t[PS4_OOMPROBE_SITES], int line, const char *fn, uint64_t bytes);
+// "fn:line n=N X.X MiB (big N max M MiB); ..." of the `top` sites with the most bytes. Returns the sites in use.
+int ps4_oomprobe_site_format(char *out, size_t cap, const ps4_oomprobe_site t[PS4_OOMPROBE_SITES], int top);
 
 #ifdef __cplusplus
 }

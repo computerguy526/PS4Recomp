@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <algorithm>
 
@@ -135,6 +136,29 @@ uint64_t GnmResidency::AllocatedSize() const {
     uint64_t n = 0;
     for (int i = 0; i < kGnmResidencyClasses; ++i) n += sets_[i].allocatedSize;
     return n;
+}
+
+void GnmResidency::Probe(GnmResidencyProbe* out, bool top) const {
+    static_assert(kGnmResidencyClasses == 3, "GnmResidencyProbe's arrays");
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int i = 0; i < kGnmResidencyClasses; ++i) out->bytes[i] = sets_[i].allocatedSize;
+    for (auto& [k, e] : entries_) {
+        out->count[e.cls]++;
+        if (e.remove_after) out->pending[e.cls]++;
+        if (!top) continue;
+        const uint64_t n = e.a.allocatedSize;
+        if (n <= out->top_bytes[GnmResidencyProbe::kTop - 1]) continue;
+        int at = GnmResidencyProbe::kTop - 1;
+        while (at > 0 && out->top_bytes[at - 1] < n) {
+            out->top_bytes[at] = out->top_bytes[at - 1];
+            memcpy(out->top_label[at], out->top_label[at - 1], sizeof(out->top_label[at]));
+            --at;
+        }
+        out->top_bytes[at] = n;
+        NSString* label = [(id)e.a respondsToSelector:@selector(label)] ? [(id)e.a label] : nil;
+        snprintf(out->top_label[at], sizeof(out->top_label[at]), "%s/%s", kSetNames[e.cls] + 4,
+                 label ? label.UTF8String : "-");
+    }
 }
 
 } // namespace ps4gnm
