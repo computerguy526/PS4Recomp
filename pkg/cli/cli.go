@@ -60,6 +60,9 @@ type Config struct {
 	// the executable before analysis.
 	PatchFile string
 	Patches   []string
+	// GatedPatchFile lists instruction replacements built in beside the originals and chosen
+	// at run time with PS4_GUEST_PATCH=<name> (emitter/gated.go). Default off.
+	GatedPatchFile string
 }
 
 // stringList is a repeatable string flag.
@@ -120,6 +123,7 @@ func normalizeArgs(args []string) ([]string, []string) {
 		"-app-dir": true, "--app-dir": true,
 		"-patches": true, "--patches": true,
 		"-patch": true, "--patch": true,
+		"-gated-patches": true, "--gated-patches": true,
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -186,6 +190,7 @@ func ParseArgs(args []string) (*Config, error) {
 	fs.BoolVar(&cfg.JSON, "json", false, "Emit progress as JSON lines on stdout")
 	fs.StringVar(&cfg.PatchFile, "patches", "", "shadPS4-format patch XML applied before analysis")
 	fs.Var((*stringList)(&cfg.Patches), "patch", "Name of a patch set to apply (repeatable)")
+	fs.StringVar(&cfg.GatedPatchFile, "gated-patches", "", "Gated-patch file: instruction replacements chosen at run time with PS4_GUEST_PATCH=<name>")
 	fs.BoolVar(&cfg.Verbose, "verbose", cfg.Verbose, "Verbose logging")
 	fs.BoolVar(&cfg.Verbose, "v", cfg.Verbose, "Verbose logging (short)")
 	fs.BoolVar(&help, "help", false, "Show help message")
@@ -569,6 +574,19 @@ func Execute(args []string) (err error) {
 	em.Workers = cfg.Jobs
 	em.Funcs = funcs
 	em.HLE = hle
+	if cfg.GatedPatchFile != "" {
+		gf, err := os.Open(cfg.GatedPatchFile)
+		if err != nil {
+			return fmt.Errorf("gated patches: %w", err)
+		}
+		sites, err := emitter.ParseGatedPatches(gf)
+		gf.Close()
+		if err != nil {
+			return fmt.Errorf("gated patches %s: %w", cfg.GatedPatchFile, err)
+		}
+		em.SetGatedPatches(sites)
+		logf("             Gated patches: %s\n", em.GatedSummary())
+	}
 	cFiles, err := em.EmitAll(cfg.OutDir)
 	if err != nil {
 		return fmt.Errorf("failed to emit ARM64 assembly: %w", err)

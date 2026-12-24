@@ -84,6 +84,8 @@ type AsmEmitter struct {
 	Funcs   []disasm.ReachableFunc
 	HLE     *HLEReport
 	bb60fps bool
+	// gated holds the sites of the gated patches in this build by address (gated.go).
+	gated map[uint64]*GatedSite
 	// unresolved describes every import slot (PLT stub and GOT slot address) that no host
 	// shim and no loaded module satisfies. Each one is bound to shim_unresolved_stub.
 	unresolved map[uint64]unresolvedImport
@@ -404,6 +406,11 @@ func (e *AsmEmitter) EmitChunkedAsm(outDir string, targetBudget int) ([]string, 
 		if err := chunkErrs[chunkIdx]; err != nil {
 			return nil, err
 		}
+	}
+	if err := e.checkGatedUsed(); err != nil {
+		return nil, err
+	}
+	for chunkIdx := range chunks {
 		generatedFiles = append(generatedFiles,
 			filepath.Join(outDir, fmt.Sprintf("code_%03d.s", chunkIdx)),
 			filepath.Join(outDir, fmt.Sprintf("code_%03d_reg.c", chunkIdx)))
@@ -499,7 +506,14 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 				}
 				lastInst = inst
 				nextPC := inst.Address + uint64(inst.Inst.Len)
-				lines, err := l.LiftInstructionToBuf(inst, nextPC, fn, linesBuf[:0])
+				var lines []string
+				var err error
+				if g, isGated := e.gated[inst.Address]; isGated {
+					g.used.Add(1)
+					lines, err = l.LiftGatedToBuf(inst, g.repl, gateSymbol(g.Name), nextPC, fn, linesBuf[:0])
+				} else {
+					lines, err = l.LiftInstructionToBuf(inst, nextPC, fn, linesBuf[:0])
+				}
 				if err != nil {
 					fmt.Fprintf(w, "    // 0x%x: %s [UNSUPPORTED: %v]\n    brk #0\n", inst.Address, inst.Inst.String(), err)
 				} else {
@@ -672,12 +686,14 @@ func (e *AsmEmitter) EmitDispatch(path string, numChunks int) error {
 	w := &buf
 
 	fmt.Fprintf(w, "#include \"recomp_runtime.h\"\n\nvoid recomp_register_guest_modules(void);\n\n")
+	e.writeGateTable(w)
 
 	for i := range numChunks {
 		fmt.Fprintf(w, "void recomp_init_dispatch_chunk_%d(void);\n", i)
 	}
 
 	fmt.Fprintf(w, "\nvoid recomp_init_dispatch_table(void) {\n")
+	fmt.Fprintf(w, "    recomp_gates_init(recomp_gate_table, sizeof(recomp_gate_table) / sizeof(recomp_gate_table[0]) - 1);\n")
 	for i := range numChunks {
 		fmt.Fprintf(w, "    recomp_init_dispatch_chunk_%d();\n", i)
 	}
