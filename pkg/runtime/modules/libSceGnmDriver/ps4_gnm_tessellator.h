@@ -129,6 +129,10 @@ struct Kernels {
     id<MTLComputePipelineState> count = nil;
     id<MTLComputePipelineState> offsets = nil;
     id<MTLComputePipelineState> emit = nil;
+    // PS4_GNM_TESS_MULTI (ps4_gnm_tess_multi.h): the same over a table of draws' jobs (buffer 0 jobs, 1 header)
+    id<MTLComputePipelineState> count_multi = nil;
+    id<MTLComputePipelineState> offsets_multi = nil;
+    id<MTLComputePipelineState> emit_multi = nil;
     id<MTLFunction> object = nil; // the mesh tessellator's object function
 };
 

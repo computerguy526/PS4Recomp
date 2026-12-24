@@ -223,6 +223,11 @@ private:
         id<MTLComputePipelineState> cpso = nil;
         ps4gnm_batch::Slots mirror;
         ps4gnm_batch::Batch<id<MTLComputePipelineState>> defer;
+        // PS4_GNM_TESS_MULTI: the tessellator jobs of the batch (DeferTessJob), the latest HS phase among them,
+        // the multi kernels (unretained)
+        ps4gnm_tess::MultiList tess_jobs;
+        uint32_t tess_phase = 0;
+        void* tess_pso[3] = {};
         // QueueSignal after work not committed yet: issued right after this part's commit
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> signals;
     };
@@ -374,6 +379,7 @@ private:
     bool defer_on_ = !(getenv("PS4_GNM_DEFER_DISPATCH") && getenv("PS4_GNM_DEFER_DISPATCH")[0] == '0');
     bool defer_keep_ = false;
     uint64_t defer_flushes_ = 0, defer_items_ = 0, defer_barriers_saved_ = 0;
+    uint64_t tess_jobs_ = 0, tess_tables_ = 0; // PS4_GNM_TESS_MULTI: jobs batched, tables (3 dispatches each)
     void FlushDeferred(TargetState& x);
     bool Recording(const TargetState& x) const { return x.defer.Recording() && x.cenc; }
 
@@ -382,6 +388,7 @@ public:
     void DeferEnd() override;
     void DeferKeep(bool on) override { defer_keep_ = on; }
     void DeferFlush() override { FlushDeferred(Cur()); }
+    void DeferTessJob(const TessJobCmd& c) override;
     bool OpenSerial() const override { return Cur().cenc && Cur().serial; }
     bool DeferConfigured() const override { return defer_on_ && !full_barriers_ && !no_barriers_; }
 

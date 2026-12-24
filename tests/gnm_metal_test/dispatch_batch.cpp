@@ -3,6 +3,7 @@
 // phases, each dispatch sees exactly the argument table it was recorded with, and the table and pipeline the
 // renderer last bound are back afterwards. A simulated encoder (synthetic tessellation pre-passes) checks it.
 #include "ps4_gnm_dispatch_batch.h"
+#include "ps4_gnm_tess_multi.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -286,6 +287,109 @@ void TestGuardKeep() {
     Check(!be.keep && be.keep_offs == 1, "keep is off after the scope");
     Check(be.ends == 0, "no DeferEnd without a DeferBegin");
 }
+
+// PS4_GNM_TESS_MULTI: groups record only LS (at once) and HS (phase 1); at the flush the three multi kernels are
+// appended at phases 2, 3, 4 with the job table bound (buf0 jobs, buf1 header; the rest as the renderer left it): 4 barriers, 3 kernel dispatches in
+// all instead of 3 per draw, after every HS, and the renderer's table and pipeline are back afterwards. A group with
+// per-draw kernels (a draw that could not hand over a job) in the same batch keeps its own order.
+void TestMultiAppend() {
+    constexpr int n = 5;
+    Renderer r;
+    for (int i = 0; i < n; ++i) {
+        r.Pso(1), r.Buf(0, 100 + i), r.Dispatch();
+        r.batch.Begin();
+        r.Barrier();
+        r.Pso(2), r.Buf(0, 200 + i), r.Dispatch();
+        Check(r.batch.Phase() == 1, "the HS is phase 1");
+        r.batch.End();
+    }
+    TessKernelPrePass(r, 9, true); // a per-draw-kernel group: HS phase 1, count 2, offsets 3, emit 4
+    pb::Slots t = r.mirror;
+    t.SetBuf(0, 7000), t.SetBuf(1, 7001);
+    const uint64_t g[3] = {64, 1, 1}, tg[3] = {64, 1, 1};
+    r.batch.Append(2, 30, pb::Kind::Threads, g, tg, t);
+    r.batch.Append(3, 40, pb::Kind::Groups, g, tg, t);
+    r.batch.Append(4, 50, pb::Kind::Threads, g, tg, t);
+    Check(r.batch.Items() == (size_t)n + 4 + 3, "n HS + one per-draw group + 3 appended");
+    r.Flush();
+    size_t bars = 0;
+    int phase = 0;
+    bool order = true;
+    std::vector<std::string> by_phase[6];
+    for (auto& x : r.e.ran) {
+        if (x == "|") {
+            ++bars, ++phase;
+            continue;
+        }
+        if (phase < 6) by_phase[phase].push_back(x);
+    }
+    // phase 0 = the LS (6) run live before the flush; then | HS x 6 | count9 multi | off9 multi | emit9 multi
+    Check(bars == 4, "4 barriers: " + std::to_string(bars));
+    order = by_phase[1].size() == (size_t)n + 1 && by_phase[2].size() == 2 && by_phase[3].size() == 2 && by_phase[4].size() == 2;
+    Check(order, "phase sizes: HS of all, then per-draw kernel + multi kernel per phase");
+    Check(by_phase[2].size() == 2 && by_phase[2][0] == "D3:409,509,0,0" && by_phase[2][1] == "D30:7000,7001,609,0",
+          "count: the per-draw group's first, then the multi kernel with the job table");
+    Check(by_phase[3].size() == 2 && by_phase[3][1] == "D40:7000,7001,609,0", "offsets multi with the table");
+    Check(by_phase[4].size() == 2 && by_phase[4][1] == "D50:7000,7001,609,0", "emit multi with the table");
+    Check(r.e.pso == r.cur && r.e.table.buf[0] == r.mirror.buf[0] && r.e.table.buf[1] == r.mirror.buf[1] &&
+              r.e.table.tex[0] == r.mirror.tex[0],
+          "table and pipeline restored");
+    Check(r.batch.Empty(), "empty after the flush");
+}
+
+// Append while a draw is still recording (a flush in the middle of a group) leaves that group's recording alone.
+void TestMultiAppendKeepsRecording() {
+    Renderer r;
+    r.batch.Begin();
+    r.Barrier();
+    r.Pso(2), r.Buf(0, 5), r.Dispatch();
+    const uint64_t one[3] = {1, 1, 1};
+    r.batch.Append(2, 30, pb::Kind::Threads, one, one, r.mirror);
+    Check(r.batch.Recording() && r.batch.Phase() == 1, "still recording at phase 1");
+    r.Pso(3), r.Dispatch(); // the group goes on in phase 1
+    r.batch.End();
+    r.Flush();
+    const std::vector<std::string> want = {"|", "D2:5,0,0,0", "D3:5,0,0,0", "|", "D30:5,0,0,0"};
+    Check(r.e.ran == want, "the group's dispatches before the appended phase");
+}
+
+// The job list: tables of at most cap jobs, patch_first counted per table, the widest offsets threadgroup, and the
+// kernels' job lookup (MultiJobOf) finds every patch's job, jobs without patches never.
+void TestMultiList() {
+    namespace pt = ps4gnm_tess;
+    pt::MultiList l;
+    const uint32_t patches[7] = {3, 0, 1, 64, 0, 0, 7};
+    for (int i = 0; i < 7; ++i) {
+        pt::MultiJob j{};
+        j.p.patch_count = patches[i];
+        j.factors = 0x1000 * (i + 1);
+        l.Add(j, 32u << (i % 3));
+    }
+    auto one = l.Tables(pt::kMultiTableJobs);
+    Check(one.size() == 1 && one[0].jobs == 7 && one[0].threads == 75 && one[0].offsets_tg == 128, "one table");
+    const pt::MultiHeader* h = (const pt::MultiHeader*)one[0].bytes.data();
+    const pt::MultiJob* jobs = (const pt::MultiJob*)(one[0].bytes.data() + sizeof(pt::MultiHeader));
+    Check(h->n == 7 && h->total == 75, "header");
+    bool ok = true;
+    for (uint32_t id = 0; id < 75; ++id) {
+        const uint32_t k = pt::MultiJobOf(jobs, h->n, id);
+        const uint32_t patch = id - jobs[k].patch_first;
+        ok = ok && jobs[k].p.patch_count > 0 && patch < jobs[k].p.patch_count;
+        // job k owns ids [patch_first, patch_first + patch_count)
+        uint32_t first = 0;
+        for (uint32_t q = 0; q < k; ++q) first += patches[q];
+        ok = ok && first == jobs[k].patch_first && jobs[k].factors == 0x1000u * (k + 1);
+    }
+    Check(ok, "every thread finds its own job and patch");
+    auto cut = l.Tables(3);
+    Check(cut.size() == 3 && cut[0].jobs == 3 && cut[1].jobs == 3 && cut[2].jobs == 1, "cut into tables of 3");
+    Check(cut[0].threads == 4 && cut[1].threads == 64 && cut[2].threads == 7, "threads per table");
+    const pt::MultiJob* j1 = (const pt::MultiJob*)(cut[1].bytes.data() + sizeof(pt::MultiHeader));
+    Check(j1[0].patch_first == 0 && j1[1].patch_first == 64 && j1[2].patch_first == 64, "patch_first per table");
+    Check(cut[1].offsets_tg == 128 && cut[2].offsets_tg == 32, "offsets width per table");
+    l.Clear();
+    Check(l.Empty() && l.Tables(8).empty(), "cleared");
+}
 } // namespace
 
 int main() {
@@ -297,6 +401,9 @@ int main() {
     TestGuardClosesEarlyReturn();
     TestGuardLeavesNormalPathAlone();
     TestGuardKeep();
+    TestMultiAppend();
+    TestMultiAppendKeepsRecording();
+    TestMultiList();
     std::printf("dispatch_batch: %s\n", g_failed ? "FAILED" : "PASS");
     return g_failed;
 }

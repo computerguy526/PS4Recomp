@@ -32,6 +32,8 @@
 #include <memory>
 #include <string>
 
+#include "ps4_gnm_tess_multi.h"
+
 namespace ps4gnm {
 
 class GnmBackend;
@@ -291,6 +293,35 @@ public:
     virtual void DeferEnd() {}
     virtual void DeferKeep(bool) {}
     virtual void DeferFlush() {}
+    // PS4_GNM_TESS_MULTI (ps4_gnm_tess_multi.h): a draw instance's compute tessellator kernels (count, offsets,
+    // emit) as a job, given right after its HS inside its deferred group. While the group records (Metal 4) the job
+    // joins the batch: at the flush the batch's jobs run as three dispatches (ps4_tess_*_multi), after every HS of
+    // the batch. Otherwise at once: a barrier (the HS's factors), then the three kernels over this job alone.
+    // Pipelines unretained (the renderer keeps the kernels for the session).
+    struct TessJobCmd {
+        ps4gnm_tess::MultiJob job;
+        uint32_t offsets_tg; // ps4_tess_offsets' width for this job alone (OffsetsThreads)
+        uint32_t pad;
+        void* pso[3]; // count_multi, offsets_multi, emit_multi (id<MTLComputePipelineState>)
+    };
+    virtual void DeferTessJob(const TessJobCmd& c) { RunTessJob(c); }
+    // the job at once, through this backend's own calls (the compute encoder is open)
+    void RunTessJob(const TessJobCmd& c) {
+        ps4gnm_tess::MultiJob j = c.job;
+        j.patch_first = 0;
+        const ps4gnm_tess::MultiHeader h{1, j.p.patch_count, {0, 0}};
+        Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
+        BindBytes(GnmStage::Compute, 0, &j, sizeof(j));
+        BindBytes(GnmStage::Compute, 1, &h, sizeof(h));
+        SetComputePipeline((__bridge id<MTLComputePipelineState>)c.pso[0]);
+        if (j.p.patch_count) DispatchThreads(MTLSizeMake(j.p.patch_count, 1, 1), MTLSizeMake(64, 1, 1));
+        Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
+        SetComputePipeline((__bridge id<MTLComputePipelineState>)c.pso[1]);
+        Dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(c.offsets_tg, 1, 1));
+        Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
+        SetComputePipeline((__bridge id<MTLComputePipelineState>)c.pso[2]);
+        if (j.p.patch_count) DispatchThreads(MTLSizeMake(j.p.patch_count, 1, 1), MTLSizeMake(64, 1, 1));
+    }
     // the open compute encoder orders every dispatch (BeginCompute(true)): nothing to batch in it
     virtual bool OpenSerial() const { return false; }
     // whether DeferBegin can say yes at all (switches), for a backend in front of this one (ReplayBackend)

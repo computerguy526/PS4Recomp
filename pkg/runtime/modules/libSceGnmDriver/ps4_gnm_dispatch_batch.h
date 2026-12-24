@@ -62,6 +62,7 @@ public:
     size_t Items() const { return items_.size(); }
     uint32_t Groups() const { return groups_; }
     bool Recording() const { return recording_; }
+    uint32_t Phase() const { return phase_; } // the recording group's phase so far
 
     // A draw's deferred work starts / ends.
     void Begin() {
@@ -93,6 +94,22 @@ public:
         pool_.insert(pool_.end(), t.tex, t.tex + t.ntex);
         pool_.insert(pool_.end(), t.samp, t.samp + t.nsamp);
         items_.push_back(it);
+    }
+
+    // At the flush, before Replay: a dispatch of a group of its own at `phase` (after every group's earlier phases,
+    // with the barriers between them), bound as `t` (PS4_GNM_TESS_MULTI: one kernel over the draws' jobs).
+    void Append(uint32_t phase, const P& pso, Kind k, const uint64_t size[3], const uint64_t tpt[3], const Slots& t) {
+        const uint32_t g = groups_, p = phase_;
+        const bool r = recording_;
+        groups_ = g + 1; // its own group: Dispatch files it under groups_ - 1
+        phase_ = phase;
+        recording_ = false;
+        Dispatch(pso, k, size, tpt, t);
+        groups_ = g + 1;
+        phase_ = p;
+        recording_ = r;
+        if (phase > max_phase_) max_phase_ = phase;
+        if (phase > 0) open_barriers_ = true;
     }
 
     // Replays everything recorded: phase by phase, one barrier between phases (and one before phase 1 even

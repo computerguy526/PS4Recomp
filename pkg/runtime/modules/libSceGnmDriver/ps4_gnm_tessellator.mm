@@ -1418,6 +1418,144 @@ kernel void ps4_tess_emit(constant Params& p [[buffer(0)]], const device half* f
     int num_points, num_indices;
     Tessellate(p, factors, id, points, indices, base.x, base.y, num_points, num_indices);
 }
+
+// ---- PS4_GNM_TESS_MULTI (ps4_gnm_tess_multi.h): the three kernels over many draws' jobs, each thread doing what
+// the per-draw kernel's thread did for its job, into the job's buffers.
+struct TessJob {
+    Params p;
+    const device half* factors;
+    device uint2* counts;
+    device uint2* offsets;
+    device Result* result;
+    device float4* points;
+    device uint* indices;
+    device atomic_uint* feedback;
+    uint patch_first;
+    uint pad;
+};
+struct TessHeader {
+    uint n;
+    uint total;
+    uint pad[2];
+};
+
+// Tessellate with the job's Params (copied to the thread)
+static void TessellateJob(thread const Params& p, const device half* factors, uint patch, device float4* points,
+                          device uint* indices, uint point_base, uint index_base, thread int& num_points,
+                          thread int& num_indices) {
+    Tessellator t;
+    t.Init(int(p.partitioning), int(p.output), int(p.domain));
+    t.m_points = points;
+    t.m_indices = indices;
+    t.m_pointBase = point_base;
+    t.m_indexBase = index_base;
+    t.m_patch = patch;
+    if (p.domain == DOMAIN_TRI) {
+        const device half* f = factors + patch * 4;
+        t.TessellateTriDomain(float(f[0]), float(f[1]), float(f[2]), float(f[3]));
+    } else {
+        const device half* f = factors + patch * 6;
+        t.TessellateQuadDomain(float(f[0]), float(f[1]), float(f[2]), float(f[3]), float(f[4]), float(f[5]));
+    }
+    num_points = t.m_NumPoints;
+    num_indices = t.m_NumIndices;
+}
+
+// the last job whose first thread is at or before id (ps4gnm_tess::MultiJobOf)
+static uint JobOf(const device TessJob* jobs, uint n, uint id) {
+    uint lo = 0, hi = n;
+    while (hi - lo > 1) {
+        const uint mid = (lo + hi) / 2;
+        if (jobs[mid].patch_first <= id) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+kernel void ps4_tess_count_multi(const device TessJob* jobs [[buffer(0)]], constant TessHeader& h [[buffer(1)]],
+                                 uint id [[thread_position_in_grid]]) {
+    if (id >= h.total) return;
+    const device TessJob& j = jobs[JobOf(jobs, h.n, id)];
+    const Params p = j.p;
+    const uint patch = id - j.patch_first;
+    if (patch >= p.patch_count) return;
+    int num_points, num_indices;
+    TessellateJob(p, j.factors, patch, nullptr, nullptr, 0, 0, num_points, num_indices);
+    j.counts[patch] = uint2(uint(num_points), uint(num_indices));
+}
+
+// one threadgroup per job: ps4_tess_offsets of that job (its result does not depend on the threadgroup's width)
+kernel void ps4_tess_offsets_multi(const device TessJob* jobs [[buffer(0)]], constant TessHeader& h [[buffer(1)]],
+                                   uint tid [[thread_position_in_threadgroup]], uint tg [[threads_per_threadgroup]],
+                                   uint job [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sums[1024];
+    threadgroup atomic_uint dropped, first_dropped_index;
+    if (job >= h.n) return; // (uniform per threadgroup)
+    const device TessJob& j = jobs[job];
+    const Params p = j.p;
+    const device uint2* counts = j.counts;
+    device uint2* offsets = j.offsets;
+    const uint n = p.patch_count;
+    const uint run = (n + tg - 1) / tg;
+    const uint first = min(n, tid * run), last = min(n, first + run);
+    uint2 mine = uint2(0);
+    for (uint i = first; i < last; ++i) mine += counts[i];
+    sums[tid] = mine;
+    if (tid == 0) {
+        atomic_store_explicit(&dropped, 0u, memory_order_relaxed);
+        atomic_store_explicit(&first_dropped_index, 0xffffffffu, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = 1; d < tg; d <<= 1) {
+        const uint2 add = tid >= d ? sums[tid - d] : uint2(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sums[tid] += add;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint2 base = sums[tid] - mine;
+    uint mine_dropped = 0;
+    for (uint i = first; i < last; ++i) {
+        const uint2 c = counts[i];
+        if (base.x + c.x > p.point_capacity || base.y + c.y > p.index_capacity) {
+            offsets[i] = uint2(0xffffffffu);
+            if (!mine_dropped) atomic_fetch_min_explicit(&first_dropped_index, base.y, memory_order_relaxed);
+            mine_dropped += 1;
+        } else {
+            offsets[i] = base;
+        }
+        base += c;
+    }
+    if (mine_dropped) atomic_fetch_add_explicit(&dropped, mine_dropped, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    const uint2 total = sums[tg - 1];
+    const uint ndrop = atomic_load_explicit(&dropped, memory_order_relaxed);
+    const uint kept_indices = ndrop ? atomic_load_explicit(&first_dropped_index, memory_order_relaxed) : total.y;
+    device Result* result = j.result;
+    result->draw[0] = kept_indices;
+    result->draw[1] = 1;
+    result->draw[2] = 0;
+    result->draw[3] = 0;
+    result->draw[4] = p.base_instance;
+    result->dropped = ndrop;
+    result->needed_points = total.x;
+    result->needed_indices = total.y;
+    atomic_fetch_max_explicit(&j.feedback[0], total.x, memory_order_relaxed);
+    atomic_fetch_max_explicit(&j.feedback[1], total.y, memory_order_relaxed);
+}
+
+kernel void ps4_tess_emit_multi(const device TessJob* jobs [[buffer(0)]], constant TessHeader& h [[buffer(1)]],
+                                uint id [[thread_position_in_grid]]) {
+    if (id >= h.total) return;
+    const device TessJob& j = jobs[JobOf(jobs, h.n, id)];
+    const Params p = j.p;
+    const uint patch = id - j.patch_first;
+    if (patch >= p.patch_count) return;
+    const uint2 base = j.offsets[patch];
+    if (base.x == 0xffffffffu) return;
+    int num_points, num_indices;
+    TessellateJob(p, j.factors, patch, j.points, j.indices, base.x, base.y, num_points, num_indices);
+}
 )MSL";
 
 // ---- mesh tessellator (ps4_gnm_tessellator.h): what the object and the mesh stage share
@@ -1724,9 +1862,10 @@ bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why) {
         if (why) *why = err ? err.localizedDescription.UTF8String : "the tessellator library did not compile";
         return false;
     }
-    id<MTLComputePipelineState> pso[3];
-    const char* names[3] = {"ps4_tess_count", "ps4_tess_offsets", "ps4_tess_emit"};
-    for (int i = 0; i < 3; ++i) {
+    id<MTLComputePipelineState> pso[6];
+    const char* names[6] = {"ps4_tess_count",       "ps4_tess_offsets",       "ps4_tess_emit",
+                            "ps4_tess_count_multi", "ps4_tess_offsets_multi", "ps4_tess_emit_multi"};
+    for (int i = 0; i < 6; ++i) {
         id<MTLFunction> fn = [lib newFunctionWithName:@(names[i])];
         err = nil;
         pso[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
@@ -1738,6 +1877,9 @@ bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why) {
     out->count = pso[0];
     out->offsets = pso[1];
     out->emit = pso[2];
+    out->count_multi = pso[3];
+    out->offsets_multi = pso[4];
+    out->emit_multi = pso[5];
     out->object = [lib newFunctionWithName:@"ps4_tess_object"];
     return true;
 }

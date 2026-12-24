@@ -196,6 +196,12 @@ public:
         if (direct_) return inner_->DeferFlush();
         ring_.Reserve(kDefer, 4, 0, 0);
     }
+    void DeferTessJob(const TessJobCmd& c) override {
+        BeforeCommand();
+        if (direct_) return inner_->DeferTessJob(c);
+        memcpy(ring_.Reserve(kTessJob, 0, 0, Words(sizeof(c))), &c, sizeof(c));
+        Worked();
+    }
     void BeginCopies() override {
         shadow_.BeforeWork();
         Settle();
@@ -414,7 +420,7 @@ private:
         kMakeResident, kEvict, kFrameEnd,
         kBindBuffer, kBindBufferOffset, kBindBytes, kBindTexture, kBindSampler, kUseResource,
         kDepthPlaneToBuffer, kDepthPlaneFromBuffer, kDefer,
-        kNoteFragmentStores, kNoteVertexStores, kNotePassWrites,
+        kNoteFragmentStores, kNoteVertexStores, kNotePassWrites, kTessJob,
     };
     bool serial_[8] = {};
     struct Copy {
@@ -669,6 +675,7 @@ private:
             else if (c.a == 4) be.DeferFlush();
             else be.DeferKeep(c.a == 2);
             break;
+        case kTessJob: be.DeferTessJob(Read<TessJobCmd>(p)); break;
         case kBeginCopies: be.BeginCopies(); break;
         case kEndEncoder: be.EndEncoder(); break;
         case kLabel:

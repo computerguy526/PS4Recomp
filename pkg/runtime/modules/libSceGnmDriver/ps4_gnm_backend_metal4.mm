@@ -632,6 +632,9 @@ void Metal4Backend::NoteFrameEnd() {
         fprintf(stderr, "[gnm-batch] deferred dispatches: %llu in %llu flushes, %llu barriers saved (since start)\n",
                 (unsigned long long)defer_items_, (unsigned long long)defer_flushes_,
                 (unsigned long long)defer_barriers_saved_);
+    if (frames % 600 == 0 && tess_jobs_)
+        fprintf(stderr, "[gnm-batch] tessellator jobs: %llu in %llu tables (3 dispatches each; since start)\n",
+                (unsigned long long)tess_jobs_, (unsigned long long)tess_tables_);
     if (pass_times_.On()) {
         PassTimes::Report r;
         const double now = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
@@ -858,8 +861,18 @@ bool Metal4Backend::DeferBegin() {
 
 void Metal4Backend::DeferEnd() { Cur().defer.End(); }
 
+// PS4_GNM_TESS_MULTI: the job waits for the flush while its group records (else at once, RunTessJob)
+void Metal4Backend::DeferTessJob(const TessJobCmd& c) {
+    TargetState& x = Cur();
+    if (!Recording(x)) return RunTessJob(c);
+    BeforeCommand();
+    x.tess_jobs.Add(c.job, c.offsets_tg);
+    x.tess_phase = std::max(x.tess_phase, x.defer.Phase());
+    for (int i = 0; i < 3; ++i) x.tess_pso[i] = c.pso[i];
+}
+
 void Metal4Backend::FlushDeferred(TargetState& x) {
-    if (x.defer.Empty()) return;
+    if (x.defer.Empty() && x.tess_jobs.Empty()) return;
     if (!x.cenc) { // cannot happen: EndEncoder flushes first
         fprintf(stderr, "[gnm-draw] FATAL: Metal4Backend: deferred dispatches without a compute encoder\n");
         abort();
@@ -892,11 +905,34 @@ void Metal4Backend::FlushDeferred(TargetState& x) {
             m->EncoderBarrier(x);
         }
     } w{this, x, x.table[(int)GnmStage::Compute]};
+    size_t jobs = 0;
+    if (!x.tess_jobs.Empty()) { // the batch's tessellator jobs: count | offsets | emit, after every HS of the batch
+        const uint32_t ph = x.tess_phase;
+        id<MTLComputePipelineState> pso[3];
+        for (int i = 0; i < 3; ++i) pso[i] = (__bridge id<MTLComputePipelineState>)x.tess_pso[i];
+        jobs = x.tess_jobs.Size();
+        for (const ps4gnm_tess::MultiList::Table& t : x.tess_jobs.Tables(ps4gnm_tess::kMultiTableJobs)) {
+            const uint64_t a = BytesAddress(t.bytes.data(), t.bytes.size());
+            ps4gnm_batch::Slots s = x.mirror;
+            s.SetBuf(0, a + sizeof(ps4gnm_tess::MultiHeader));
+            s.SetBuf(1, a);
+            const uint64_t grid[3] = {t.threads, 1, 1}, w64[3] = {64, 1, 1};
+            const uint64_t groups_n[3] = {t.jobs, 1, 1}, wtg[3] = {t.offsets_tg, 1, 1};
+            if (t.threads) x.defer.Append(ph + 1, pso[0], ps4gnm_batch::Kind::Threads, grid, w64, s);
+            x.defer.Append(ph + 2, pso[1], ps4gnm_batch::Kind::Groups, groups_n, wtg, s);
+            if (t.threads) x.defer.Append(ph + 3, pso[2], ps4gnm_batch::Kind::Threads, grid, w64, s);
+            tess_tables_++;
+        }
+        tess_jobs_ += jobs;
+        x.tess_jobs.Clear();
+        x.tess_phase = 0;
+    }
     const size_t items = x.defer.Items(), groups = x.defer.Groups();
     static int told = 0;
     if (told < 8 && getenv("PS4_GNM_TESS_BATCH")) {
         told++;
-        fprintf(stderr, "[gnm-batch] flush: %zu dispatches in %zu groups (target %d)\n", items, groups, (int)cur_);
+        fprintf(stderr, "[gnm-batch] flush: %zu dispatches in %zu groups (target %d)%s\n", items, groups, (int)cur_,
+                jobs ? (", " + std::to_string(jobs) + " tessellator jobs").c_str() : "");
     }
     const uint32_t barriers = x.defer.Replay(x.mirror, x.cpso, w);
     defer_flushes_++;

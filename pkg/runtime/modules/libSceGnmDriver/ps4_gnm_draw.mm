@@ -18128,6 +18128,133 @@ struct TessBatchVerify {
 };
 TessBatchVerify g_tess_verify; // encoder thread
 
+// PS4_GNM_TESS_MULTI=1 (with PS4_GNM_TESS_BATCH=1 + PS4_GNM_TESS_BATCH_KERNELS=1, Metal 4): a draw instance's compute
+// tessellator kernels go to the backend as a job (GnmBackend::DeferTessJob, ps4_gnm_tess_multi.h); the batch's jobs
+// run as one count, one offsets and one emit dispatch at the flush instead of three dispatches per draw instance
+// (~660 a frame in Spider-Man). Same outputs byte for byte (tests/gnm_metal_test/tess_multi.mm, on synthetic patches
+// and on frames captured with PS4_GNM_TESS_DUMP). Default off.
+bool TessMulti() {
+    static const bool on = [] {
+        const char* e = getenv("PS4_GNM_TESS_MULTI");
+        return e && !strcmp(e, "1");
+    }();
+    return on;
+}
+uint64_t g_tess_multi_jobs = 0; // encoder thread: draw instances whose kernels went as jobs
+
+// PS4_GNM_TESS_DUMP=<file>: one frame's compute tessellator inputs and outputs, for tess_multi.mm --replay (real
+// inputs for the PS4_GNM_TESS_MULTI byte compare). The first frame with compute tessellations at least
+// PS4_GNM_TESS_DUMP_AT_S (default 75) s after the first present: per draw instance its Params, its pipeline's
+// feedback (an id), the HS's factors, and what the kernels wrote (counts, offsets, result), copied on the GPU after
+// the kernels ran; written once that frame's work completed. Diagnostics (default off; copies in that frame only).
+struct TessDump {
+    static constexpr size_t kBytes = 64ull << 20;
+    struct Rec {
+        ps4gnm_tess::MultiParams p;
+        uint32_t feedback_id, factor_bytes;
+        size_t at; // factors, counts (patch * 8), offsets (patch * 8), result (32) in the heap
+    };
+    const char* path = nullptr;
+    id<MTLBuffer> heap = nil;
+    size_t used = 0;
+    bool sampling = false, waiting = false, done = false;
+    uint64_t wait_seq = 0;
+    double t0 = 0;
+    std::vector<Rec> recs;
+    std::vector<const void*> feedbacks;
+    TessDump() {
+        path = getenv("PS4_GNM_TESS_DUMP");
+        if (path && !*path) path = nullptr;
+    }
+    static size_t Bytes(uint32_t factor_bytes, uint32_t patches) {
+        return ((size_t)factor_bytes + 255) / 256 * 256 + (((size_t)patches * 8 + 255) / 256 * 256) * 2 + 256;
+    }
+    // the draw instance's kernels were recorded (and their group closed): copy what the dump keeps
+    void Note(const ps4gnm_tess::MultiParams& p, id<MTLBuffer> feedback, id<MTLBuffer> tf, size_t tf_off,
+              uint32_t factor_bytes, id<MTLBuffer> counts, size_t counts_off, id<MTLBuffer> offsets, size_t offsets_off,
+              id<MTLBuffer> result, size_t result_off) {
+        if (!sampling) return;
+        const size_t n = Bytes(factor_bytes, p.patch_count);
+        if (used + n > kBytes) return;
+        Rec r{p, 0, factor_bytes, used};
+        const void* fb = (__bridge const void*)feedback;
+        r.feedback_id = (uint32_t)(std::find(feedbacks.begin(), feedbacks.end(), fb) - feedbacks.begin());
+        if (r.feedback_id == feedbacks.size()) feedbacks.push_back(fb);
+        size_t at = used;
+        const size_t pb = ((size_t)p.patch_count * 8 + 255) / 256 * 256;
+        if (factor_bytes) S.be->CopyBuffer(tf, tf_off, heap, at, factor_bytes);
+        at += ((size_t)factor_bytes + 255) / 256 * 256;
+        if (p.patch_count) S.be->CopyBuffer(counts, counts_off, heap, at, (size_t)p.patch_count * 8);
+        at += pb;
+        if (p.patch_count) S.be->CopyBuffer(offsets, offsets_off, heap, at, (size_t)p.patch_count * 8);
+        at += pb;
+        S.be->CopyBuffer(result, result_off, heap, at, sizeof(ps4gnm_tess::Result));
+        used += n;
+        recs.push_back(r);
+    }
+    void Frame() {
+        if (!path || done) return;
+        const double now = CFAbsoluteTimeGetCurrent();
+        if (t0 == 0) t0 = now;
+        if (sampling) {
+            sampling = false;
+            if (recs.empty()) return; // none this frame: the next one
+            waiting = true;
+            std::lock_guard<std::mutex> lk(S.fence_mu);
+            wait_seq = S.committed_seq + 2;
+        }
+        if (waiting && CompletedSeq() >= wait_seq) {
+            Write();
+            done = true;
+            return;
+        }
+        static const double at_s = getenv("PS4_GNM_TESS_DUMP_AT_S") ? atof(getenv("PS4_GNM_TESS_DUMP_AT_S")) : 75.0;
+        if (!waiting && now - t0 >= at_s) {
+            if (!heap) {
+                heap = [S.dev newBufferWithLength:kBytes options:MTLResourceStorageModeShared];
+                if (!heap) {
+                    done = true;
+                    return;
+                }
+                S.be->MakeResident(heap, GnmResidencyClass::Builtin);
+            }
+            used = 0;
+            recs.clear();
+            sampling = true;
+        }
+    }
+    void Write() {
+        FILE* f = fopen(path, "wb");
+        if (!f) {
+            fprintf(stderr, "[gnm-tess] dump: cannot write %s\n", path);
+            return;
+        }
+        const uint8_t* b = (const uint8_t*)heap.contents;
+        const uint32_t head[4] = {0x44535354u /* "TSSD" */, 1u, (uint32_t)recs.size(), (uint32_t)feedbacks.size()};
+        fwrite(head, sizeof(head), 1, f);
+        size_t bytes = 0;
+        for (const Rec& r : recs) {
+            const uint32_t meta[4] = {r.feedback_id, r.factor_bytes, 0, 0};
+            fwrite(&r.p, sizeof(r.p), 1, f);
+            fwrite(meta, sizeof(meta), 1, f);
+            size_t at = r.at;
+            fwrite(b + at, 1, r.factor_bytes, f);
+            at += ((size_t)r.factor_bytes + 255) / 256 * 256;
+            const size_t pb = ((size_t)r.p.patch_count * 8 + 255) / 256 * 256;
+            fwrite(b + at, 1, (size_t)r.p.patch_count * 8, f);
+            at += pb;
+            fwrite(b + at, 1, (size_t)r.p.patch_count * 8, f);
+            at += pb;
+            fwrite(b + at, 1, sizeof(ps4gnm_tess::Result), f);
+            bytes += r.factor_bytes + (size_t)r.p.patch_count * 16 + sizeof(ps4gnm_tess::Result);
+        }
+        fclose(f);
+        fprintf(stderr, "[gnm-tess] dump: %zu draw instances (%zu pipelines' feedback, %.1f KiB) -> %s\n", recs.size(),
+                feedbacks.size(), bytes / 1024.0, path);
+    }
+};
+TessDump g_tess_dump; // encoder thread
+
 // The compute encoder of a pre-pass: Main's, or (hoisted, with Upload as the target) Upload's.
 void PrePassEncoder(bool hoisted) {
     // PS4_GNM_LABELS + PS4_GNM_ENCODER_TIMES: the tessellation / GS pre-pass in encoders of its own,
@@ -18655,27 +18782,50 @@ void EncodeTessDraw(DrawRec& r) {
                 tp.point_capacity = tess_points;
                 tp.index_capacity = tess_indices;
                 tp.base_instance = instance_offset + inst_idx; // as the hardware path's DrawPatches
-                S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers); // the HS's factors
-                S.be->BindBytes(GnmStage::Compute, ps4gnm_tess::kParamsSlot, &tp, sizeof(tp));
-                S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kFactorsSlot, tf_buf, tf_inst_off);
-                S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kCountsSlot, counts, counts_off);
-                S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kOffsetsSlot, offsets, offsets_off);
-                S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kResultSlot, t.result, t.result_off);
-                S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kPointsSlot, t.points, t.points_off);
-                S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kIndicesSlot, t.indices, t.indices_off);
-                S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kFeedbackSlot, tpipe->tess_feedback, 0);
-                S.be->SetComputePipeline(tess_kernels->count);
-                S.be->DispatchThreads(MTLSizeMake(patch_count, 1, 1), MTLSizeMake(64, 1, 1));
-                S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
-                S.be->SetComputePipeline(tess_kernels->offsets);
-                const uint32_t scan = ps4gnm_tess::OffsetsThreads(
-                    patch_count, (uint32_t)tess_kernels->offsets.maxTotalThreadsPerThreadgroup);
-                S.be->DispatchThreads(MTLSizeMake(scan, 1, 1), MTLSizeMake(scan, 1, 1)); // one threadgroup
-                S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
-                S.be->SetComputePipeline(tess_kernels->emit);
-                S.be->DispatchThreads(MTLSizeMake(patch_count, 1, 1), MTLSizeMake(64, 1, 1));
-                S.n_cbarriers += 3;
-                S.cbarriers_total += 3;
+                static_assert(sizeof(ps4gnm_tess::Params) == sizeof(ps4gnm_tess::MultiParams), "the kernels' Params");
+                ps4gnm_tess::MultiParams mp;
+                memcpy(&mp, &tp, sizeof(mp));
+                if (deferred && TessMulti() && tess_kernels->count_multi) {
+                    // PS4_GNM_TESS_MULTI: the kernels as a job of the batch (after the HS of this group)
+                    GnmBackend::TessJobCmd c{};
+                    c.job.p = mp;
+                    c.job.factors = tf_buf.gpuAddress + tf_inst_off;
+                    c.job.counts = counts.gpuAddress + counts_off;
+                    c.job.offsets = offsets.gpuAddress + offsets_off;
+                    c.job.result = t.result.gpuAddress + t.result_off;
+                    c.job.points = t.points.gpuAddress + t.points_off;
+                    c.job.indices = t.indices.gpuAddress + t.indices_off;
+                    c.job.feedback = tpipe->tess_feedback.gpuAddress;
+                    c.offsets_tg = ps4gnm_tess::OffsetsThreads(
+                        patch_count, (uint32_t)tess_kernels->offsets_multi.maxTotalThreadsPerThreadgroup);
+                    c.pso[0] = (__bridge void*)tess_kernels->count_multi;
+                    c.pso[1] = (__bridge void*)tess_kernels->offsets_multi;
+                    c.pso[2] = (__bridge void*)tess_kernels->emit_multi;
+                    S.be->DeferTessJob(c);
+                    g_tess_multi_jobs++;
+                } else {
+                    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers); // the HS's factors
+                    S.be->BindBytes(GnmStage::Compute, ps4gnm_tess::kParamsSlot, &tp, sizeof(tp));
+                    S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kFactorsSlot, tf_buf, tf_inst_off);
+                    S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kCountsSlot, counts, counts_off);
+                    S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kOffsetsSlot, offsets, offsets_off);
+                    S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kResultSlot, t.result, t.result_off);
+                    S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kPointsSlot, t.points, t.points_off);
+                    S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kIndicesSlot, t.indices, t.indices_off);
+                    S.be->BindBuffer(GnmStage::Compute, ps4gnm_tess::kFeedbackSlot, tpipe->tess_feedback, 0);
+                    S.be->SetComputePipeline(tess_kernels->count);
+                    S.be->DispatchThreads(MTLSizeMake(patch_count, 1, 1), MTLSizeMake(64, 1, 1));
+                    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
+                    S.be->SetComputePipeline(tess_kernels->offsets);
+                    const uint32_t scan = ps4gnm_tess::OffsetsThreads(
+                        patch_count, (uint32_t)tess_kernels->offsets.maxTotalThreadsPerThreadgroup);
+                    S.be->DispatchThreads(MTLSizeMake(scan, 1, 1), MTLSizeMake(scan, 1, 1)); // one threadgroup
+                    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
+                    S.be->SetComputePipeline(tess_kernels->emit);
+                    S.be->DispatchThreads(MTLSizeMake(patch_count, 1, 1), MTLSizeMake(64, 1, 1));
+                    S.n_cbarriers += 3;
+                    S.cbarriers_total += 3;
+                }
                 g_cstate.Reset(S.be->EncoderSerial()); // the kernels' bindings replaced the tracked ones
                 tess_out.push_back(t);
                 if (deferred) { // PS4_GNM_TESS_BATCH_KERNELS: HS | count | offsets | emit of every draw, phase by phase
@@ -18684,6 +18834,10 @@ void EncodeTessDraw(DrawRec& r) {
                     if (hs_writes_guest) S.be->DeferFlush();
                     g_tess_batched_kernels++;
                 }
+                if (g_tess_dump.sampling) // PS4_GNM_TESS_DUMP (after the kernels: the copies flush the group)
+                    g_tess_dump.Note(mp, tpipe->tess_feedback, tf_buf, tf_inst_off,
+                                     patch_count * (tpipe->domain == GCN_TESS_DOMAIN_QUADS ? 12u : 8u), counts, counts_off,
+                                     offsets, offsets_off, t.result, t.result_off);
             }
         }
         if (timed != ~0u) g_tess_timer.End(timed, TessTimer::kPrePass);
@@ -23273,6 +23427,7 @@ template <class Describe> void PresentStats(Describe&& describe) {
     S.be->NoteFrameEnd(); // the allocator trim's frame (Metal 4)
     g_tess_timer.Frame();
     g_tess_verify.Frame();
+    g_tess_dump.Frame();
     static double last_t = CFAbsoluteTimeGetCurrent();
     // PS4_GNM_FPS_EVERY=<n> (debug, a divisor of 300): a short fps line every n presents, for runs
     // too slow or too short for the 300-present perf line. t: seconds since the first present.
@@ -23568,6 +23723,9 @@ template <class Describe> void PresentStats(Describe&& describe) {
         if (TessBatchKernels())
             fprintf(stderr, "[gnm-tess] compute tessellator kernels batched with the HS for %llu draws this session\n",
                     (unsigned long long)g_tess_batched_kernels);
+        if (TessMulti())
+            fprintf(stderr, "[gnm-tess] compute tessellator kernels as batch jobs (PS4_GNM_TESS_MULTI) for %llu draw instances this session\n",
+                    (unsigned long long)g_tess_multi_jobs);
         if (TessAutoOn())
             fprintf(stderr, "[gnm-tess] auto: %s; %llu compute-tessellator pipelines taken from the warm-up\n",
                     MeshTessOff() ? "compute tessellator (switched)" : "mesh tessellator",
