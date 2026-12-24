@@ -121,6 +121,7 @@
 #include "ps4_gnm_backend_replay.h"
 #include "ps4_gnm_tessellator.h"
 #include "ps4_gnm_unjitter.h"
+#include "ps4_gnm_scene_size.h"
 #include "ps4_gnm_decal_bias.h"
 #include "ps4_gnm_upload_arena.h"
 #include "ps4_gnm_idle_release.h"
@@ -129,6 +130,16 @@
 #include "ps4_metal_screen.h"
 #include "ps4_hitch.h"
 #include "ps4_frame_timeline.h"
+
+// PS4_GNM_SCENE_SIZE=1: the scene's render size per present, tallied in the perf block (ps4_gnm_scene_size.h)
+static bool SceneSizeOn() {
+    static const bool on = [] {
+        const char* v = getenv("PS4_GNM_SCENE_SIZE");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+static ps4gnm_scene::Tally g_scene_size;
 
 extern "C" uint64_t ps4_gnm_take_cp_ns(void);
 extern "C" void ps4_gnm_print_sync_stats(void);
@@ -11334,6 +11345,7 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
     OcclPassBegun();
     g_rstate.Reset(S.be->EncoderSerial());
     S.n_passes++;
+    if (SceneSizeOn() && key.depth) g_scene_size.Offer((uint32_t)key.depth.width, (uint32_t)key.depth.height);
     S.passes_total++;
     if (key.depth && !clr.depth) S.n_depth_loads++;
     CensusPass(pd, key);
@@ -23422,6 +23434,7 @@ FlipWaitCounters& FlipWaits() {
 
 template <class Describe> void PresentStats(Describe&& describe) {
     static uint64_t presents = 0;
+    if (SceneSizeOn()) g_scene_size.Present();
     ps4gnm_compile::NoteFrame(SkippedFor(SkipReason::PendingCompile));
     g_pso_wait.frame.fetch_add(1, std::memory_order_relaxed);
     S.be->NoteFrameEnd(); // the allocator trim's frame (Metal 4)
@@ -23545,6 +23558,11 @@ template <class Describe> void PresentStats(Describe&& describe) {
                 (unsigned long long)(pend_now - pend0));
         fw_s0 = fw_s, fw_t0 = fw_t, fw_w0 = fw_w, skip0 = skip_now, pend0 = pend_now;
         S.be->PrintEncoderTimes(300);
+        if (SceneSizeOn()) {
+            char line[512];
+            g_scene_size.Report(line, sizeof line, 300);
+            fprintf(stderr, "%s\n", line);
+        }
         fprintf(stderr, "[gnm-draw] indirect fallbacks: %s in 300 presents\n", TakeIndirectFallbacks().c_str());
         if (g_fast_fit_on)
             fprintf(stderr, "[gnm-draw] fast fit, so far: %llu lookups answered at once, %llu looked up in full, %llu checked, %llu differ\n",
