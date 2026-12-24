@@ -574,15 +574,24 @@ func Execute(args []string) (err error) {
 	em.Workers = cfg.Jobs
 	em.Funcs = funcs
 	em.HLE = hle
-	if cfg.GatedPatchFile != "" {
-		gf, err := os.Open(cfg.GatedPatchFile)
+	var gatedSrc io.ReadCloser
+	gatedName := cfg.GatedPatchFile
+	if gatedName != "" {
+		gf, err := os.Open(gatedName)
 		if err != nil {
 			return fmt.Errorf("gated patches: %w", err)
 		}
-		sites, err := emitter.ParseGatedPatches(gf)
-		gf.Close()
+		gatedSrc = gf
+	} else if id := titleIDOf(cfg.AppDir); id != "" {
+		if f := emitter.BuiltinGatedPatches(id); f != nil {
+			gatedSrc, gatedName = f, id+".gated (shipped)"
+		}
+	}
+	if gatedSrc != nil {
+		sites, err := emitter.ParseGatedPatches(gatedSrc)
+		gatedSrc.Close()
 		if err != nil {
-			return fmt.Errorf("gated patches %s: %w", cfg.GatedPatchFile, err)
+			return fmt.Errorf("gated patches %s: %w", gatedName, err)
 		}
 		em.SetGatedPatches(sites)
 		logf("             Gated patches: %s\n", em.GatedSummary())

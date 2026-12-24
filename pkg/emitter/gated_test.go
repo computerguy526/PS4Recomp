@@ -8,17 +8,23 @@ import (
 	"ps4-recomp/pkg/elfloader"
 )
 
-const gatedFile = `# synthetic sites
-w   0x100  4981c700ffffff 4981c780fdffff  # add r15, -0x100 -> -0x280
-w   0x200  4981c470ffffff 4981c498feffff
-odd 0x300  b810000000     b820000000
-`
+// synthetic sites: instructions written by the test itself
+var (
+	gw1  = []byte{0x49, 0x81, 0xc7, 0x00, 0xff, 0xff, 0xff} // add r15, -0x100
+	gw2  = []byte{0x49, 0x81, 0xc4, 0x70, 0xff, 0xff, 0xff}
+	godd = []byte{0xb8, 0x10, 0x00, 0x00, 0x00}
+)
+
+var gatedFile = "# synthetic sites\n" +
+	"w   0x100 7 " + GatedHash(gw1) + " 3:80fdffff # -0x100 -> -0x280\n" +
+	"w   0x200 7 " + GatedHash(gw2) + " 3:98feffff\n" +
+	"odd 0x300 5 " + GatedHash(godd) + " 1:20000000\n"
 
 func gatedImage() *elfloader.LoadedELF {
 	img := make([]byte, 0x400)
-	copy(img[0x100:], []byte{0x49, 0x81, 0xc7, 0x00, 0xff, 0xff, 0xff})
-	copy(img[0x200:], []byte{0x49, 0x81, 0xc4, 0x70, 0xff, 0xff, 0xff})
-	copy(img[0x300:], []byte{0xb8, 0x10, 0x00, 0x00, 0x00})
+	copy(img[0x100:], gw1)
+	copy(img[0x200:], gw2)
+	copy(img[0x300:], godd)
 	return &elfloader.LoadedELF{MemoryImage: img}
 }
 
@@ -27,16 +33,20 @@ func TestParseGatedPatches(t *testing.T) {
 	if err != nil || len(s) != 3 {
 		t.Fatalf("got %d sites, %v", len(s), err)
 	}
-	if s[0].Name != "w" || s[0].Addr != 0x100 || len(s[0].Orig) != 7 || s[2].Addr != 0x300 {
+	if s[0].Name != "w" || s[0].Addr != 0x100 || s[0].Len != 7 || s[0].Off != 3 || len(s[0].New) != 4 || s[2].Addr != 0x300 {
 		t.Fatalf("bad parse: %+v", s[0])
 	}
+	h := GatedHash(gw1)
 	for _, bad := range []string{
-		"w 0x100 4981c700ffffff",                                   // three fields
-		"W 0x100 b810000000 b820000000",                            // upper case name
-		"w zz b810000000 b820000000",                               // address
-		"w 0x100 b810000000 b8200000",                              // lengths differ
-		"w 0x100 b8100000g0 b820000000",                            // hex
-		"w 0x1 b810000000 b820000000\nv 0x1 b810000000 b820000000", // same address twice
+		"w 0x100 7 " + h,                                 // four fields
+		"W 0x100 7 " + h + " 3:80fdffff",                 // upper case name
+		"w zz 7 " + h + " 3:80fdffff",                    // address
+		"w 0x100 16 " + h + " 3:80fdffff",                // length
+		"w 0x100 7 abcd 3:80fdffff",                      // hash
+		"w 0x100 7 " + h + " 4:80fdffff",                 // past the end
+		"w 0x100 7 " + h + " 0:80",                       // over the first byte
+		"w 0x100 7 " + h + " 3:8g",                       // hex
+		"w 0x1 7 " + h + " 3:80\nv 0x1 7 " + h + " 3:80", // same address twice
 	} {
 		if _, err := ParseGatedPatches(strings.NewReader(bad)); err == nil {
 			t.Errorf("accepted %q", bad)
@@ -55,7 +65,7 @@ func TestSetGatedPatchesAllOrNothing(t *testing.T) {
 		t.Fatalf("summary %q", got)
 	}
 
-	// another version of the game: one of w's sites differs -> all of w is left out, odd stays
+	// another version of the game: one of w's hashes does not match -> all of w is left out, odd stays
 	img := gatedImage()
 	img.MemoryImage[0x203] = 0x71
 	sites, _ = ParseGatedPatches(strings.NewReader(gatedFile))
@@ -67,12 +77,36 @@ func TestSetGatedPatchesAllOrNothing(t *testing.T) {
 	if len(e.Warnings) != 1 || !strings.Contains(e.Warnings[0], "gated patch w left out: 0x200 does not hold") {
 		t.Fatalf("warnings %v", e.Warnings)
 	}
+	if err := e.checkGatedUsed(); err == nil || strings.Contains(err.Error(), "w 0x") {
+		t.Fatalf("a patch left out must not be asked for: %v", err)
+	}
 
-	// a site past the image and a pair of different shapes
-	sites, _ = ParseGatedPatches(strings.NewReader("a 0x3fe 4981c700ffffff 4981c780fdffff\nb 0x100 4981c700ffffff 4981c400ffffff\n"))
+	// a site past the image
+	sites, _ = ParseGatedPatches(strings.NewReader("a 0x3fe 7 " + GatedHash(gw1) + " 3:80fdffff\n"))
 	e = &AsmEmitter{elf: gatedImage()}
 	e.SetGatedPatches(sites)
-	if len(e.gated) != 0 || len(e.Warnings) != 2 || !strings.Contains(e.Warnings[1], "argument 0 differs") {
+	if len(e.gated) != 0 || len(e.Warnings) != 1 || !strings.Contains(e.Warnings[0], "outside") {
+		t.Fatalf("kept %v, warnings %v", e.gated, e.Warnings)
+	}
+}
+
+// The shipped site files parse, and a game whose bytes differ builds without them.
+func TestBuiltinGatedPatches(t *testing.T) {
+	if BuiltinGatedPatches("CUSA00000") != nil || BuiltinGatedPatches("../x") != nil {
+		t.Fatal("a title without sites has a file")
+	}
+	f := BuiltinGatedPatches("CUSA02299")
+	if f == nil {
+		t.Fatal("no shipped sites")
+	}
+	defer f.Close()
+	sites, err := ParseGatedPatches(f)
+	if err != nil || len(sites) != 6 {
+		t.Fatalf("%d sites, %v", len(sites), err)
+	}
+	e := &AsmEmitter{elf: &elfloader.LoadedELF{MemoryImage: make([]byte, 0x2000000)}}
+	e.SetGatedPatches(sites)
+	if len(e.gated) != 0 || len(e.Warnings) != 1 || e.checkGatedUsed() != nil {
 		t.Fatalf("kept %v, warnings %v", e.gated, e.Warnings)
 	}
 }

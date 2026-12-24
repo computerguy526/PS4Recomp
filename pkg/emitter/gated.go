@@ -3,9 +3,12 @@ package emitter
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"embed"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"io/fs"
 	"regexp"
 	"sort"
 	"strconv"
@@ -24,25 +27,54 @@ import (
 // (core/recomp_gates.h). Without it the original code runs, so one build serves a profile that
 // wants the patch and every other start that does not.
 //
-// The file is local data (the sites are a game's addresses and bytes), one site per line:
+// A site file holds no game bytes: per site the address, the length of the instruction there, a
+// hash of its original bytes and the new value of its immediate, one site per line:
 //
-//	# name  address    original bytes   replacement bytes
-//	drs     0x123456   4981c700ffffff   4981c780fdffff
+//	# name  address    length  sha256 of the original (first 16 hex)  offset:new bytes
+//	drs     0x123456   7       0123456789abcdef                       3:80fdffff
 //
-// A patch is all or nothing: when one of its sites does not hold the original bytes, or the pair
+// The replacement instruction is the player's own original with those bytes written over at that
+// offset. A patch is all or nothing: when the hash of one of its sites does not match, or the pair
 // cannot be gated, the whole patch is left out of the build (a warning says why), so another
 // version of the game builds untouched.
+//
+// Site files that ship with the recompiler are in gated/<TITLE_ID>.gated (BuiltinGatedPatches).
 
 // GatedSite is one line of a gated-patch file.
 type GatedSite struct {
 	Name string
 	Addr uint64
-	Orig []byte
-	Repl []byte
+	Len  int    // length of the original instruction
+	Hash string // GatedHash of its bytes
+	Off  int    // where New goes in the instruction
+	New  []byte // the new immediate
 
 	repl x86asm.Inst
 	used atomic.Int32 // times lifted (once per function that contains the address)
 }
+
+//go:embed gated
+var builtinGated embed.FS
+
+// BuiltinGatedPatches opens the site file that ships for a title, or returns nil when there is none.
+func BuiltinGatedPatches(titleID string) fs.File {
+	if !gateTitleRE.MatchString(titleID) {
+		return nil
+	}
+	f, err := builtinGated.Open("gated/" + titleID + ".gated")
+	if err != nil {
+		return nil
+	}
+	return f
+}
+
+// GatedHash names the original bytes of a site.
+func GatedHash(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:8])
+}
+
+var gateTitleRE = regexp.MustCompile(`^[A-Z]{4}[0-9]{5}$`)
 
 var gateNameRE = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
 
@@ -56,8 +88,8 @@ func ParseGatedPatches(r io.Reader) ([]*GatedSite, error) {
 		if len(f) == 0 {
 			continue
 		}
-		if len(f) != 4 {
-			return nil, fmt.Errorf("line %d: want <name> <address> <original hex> <replacement hex>", n)
+		if len(f) != 5 {
+			return nil, fmt.Errorf("line %d: want <name> <address> <length> <hash> <offset>:<new hex>", n)
 		}
 		if !gateNameRE.MatchString(f[0]) {
 			return nil, fmt.Errorf("line %d: name %q: use 1-32 of a-z 0-9 _", n, f[0])
@@ -66,17 +98,25 @@ func ParseGatedPatches(r io.Reader) ([]*GatedSite, error) {
 		if err != nil {
 			return nil, fmt.Errorf("line %d: address %q: %v", n, f[1], err)
 		}
-		orig, err1 := hex.DecodeString(f[2])
-		repl, err2 := hex.DecodeString(f[3])
-		if err1 != nil || err2 != nil || len(orig) == 0 || len(orig) != len(repl) {
-			return nil, fmt.Errorf("line %d: original and replacement must be hex of the same length", n)
+		length, err := strconv.Atoi(f[2])
+		if err != nil || length < 1 || length > 15 {
+			return nil, fmt.Errorf("line %d: length %q: an instruction has 1-15 bytes", n, f[2])
+		}
+		if h, err := hex.DecodeString(f[3]); err != nil || len(h) != 8 {
+			return nil, fmt.Errorf("line %d: hash %q: want 16 hex digits", n, f[3])
+		}
+		off, val, ok := strings.Cut(f[4], ":")
+		at, err1 := strconv.Atoi(off)
+		repl, err2 := hex.DecodeString(val)
+		if !ok || err1 != nil || err2 != nil || at < 1 || len(repl) == 0 || at+len(repl) > length {
+			return nil, fmt.Errorf("line %d: new value %q: want <offset>:<hex> inside the instruction, past its first byte", n, f[4])
 		}
 		for _, s := range out {
 			if s.Addr == addr {
 				return nil, fmt.Errorf("line %d: address 0x%x listed twice", n, addr)
 			}
 		}
-		out = append(out, &GatedSite{Name: f[0], Addr: addr, Orig: orig, Repl: repl})
+		out = append(out, &GatedSite{Name: f[0], Addr: addr, Len: length, Hash: strings.ToLower(f[3]), Off: at, New: repl})
 	}
 	return out, sc.Err()
 }
@@ -93,14 +133,20 @@ func (e *AsmEmitter) SetGatedPatches(sites []*GatedSite) {
 		if _, done := bad[s.Name]; done {
 			continue
 		}
-		end := s.Addr + uint64(len(s.Orig))
-		if end > uint64(len(img)) || !bytes.Equal(img[s.Addr:end], s.Orig) {
-			bad[s.Name] = fmt.Sprintf("0x%x does not hold %x", s.Addr, s.Orig)
+		if s.Addr > uint64(len(img)) || uint64(s.Len) > uint64(len(img))-s.Addr {
+			bad[s.Name] = fmt.Sprintf("0x%x is outside the game's image", s.Addr)
 			continue
 		}
-		o, err1 := disasm.Decode(s.Orig)
-		r, err2 := disasm.Decode(s.Repl)
-		if err1 != nil || err2 != nil || o.Len != len(s.Orig) {
+		orig := img[s.Addr : s.Addr+uint64(s.Len)]
+		if GatedHash(orig) != s.Hash {
+			bad[s.Name] = fmt.Sprintf("0x%x does not hold the expected instruction (another version of the game?)", s.Addr)
+			continue
+		}
+		repl := append([]byte(nil), orig...)
+		copy(repl[s.Off:], s.New)
+		o, err1 := disasm.Decode(orig)
+		r, err2 := disasm.Decode(repl)
+		if err1 != nil || err2 != nil || o.Len != s.Len {
 			bad[s.Name] = fmt.Sprintf("0x%x: the bytes are not one instruction each", s.Addr)
 			continue
 		}
