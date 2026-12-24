@@ -1544,6 +1544,22 @@ void ps4_metal_screen_next_frame(uint64_t seq, uint64_t pace_word) {
     }
     g_pace.next.word = (uint32_t)pace_word;
     g_pace.next.steps = ps4_step_counter_next(&g_pace.counter, (uint32_t)pace_word, spec->lag);
+    // PS4_FRAME_TIMELINE: the title's 1/60 s steps per wall second every 5 s (game speed 1.00 = real time)
+    if (ps4_tl_enabled()) {
+        static uint64_t last_ns;
+        static uint32_t last_word;
+        const uint64_t now = g_pace.next.render_ns;
+        if (!last_ns) {
+            last_ns = now;
+            last_word = (uint32_t)pace_word;
+        } else if (now - last_ns >= 5000000000ull) {
+            const double s = (now - last_ns) / 1e9;
+            const uint32_t d = (uint32_t)pace_word - last_word;
+            fprintf(stderr, "[metal-screen] title steps: %u in %.2f s, game speed %.2f\n", d, s, d / (60.0 * s));
+            last_ns = now;
+            last_word = (uint32_t)pace_word;
+        }
+    }
 }
 
 // PS4_PRESENT_EVEN=0|1|2 (ps4_present_queue.h); with PS4_AB_FRAMES the arm of the frame decides

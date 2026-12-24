@@ -18,6 +18,7 @@
 #include "ps4_sync_objects.h"
 #include "ps4_threading.h"
 #include "ps4_kernel_time.h"
+#include "ps4_mutex_poll.h"
 #include <errno.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
@@ -177,6 +178,7 @@ typedef struct MStat {
   char name[32];
   _Atomic uint64_t locks, trylocks, contended, spun, sleeps, futile, cond_waits;
   _Atomic uint64_t wait, wake, wakes, lookup, shim, lk, lk_cont;
+  _Atomic uint64_t poll_sleeps; // PS4_MUTEX_POLL_US sleeps
   _Atomic uint32_t hist[MSTAT_BUCKETS];
 } __attribute__((aligned(128))) MStat;
 static MStat g_mstat[MSTAT_SLOTS];
@@ -188,6 +190,10 @@ static double g_mticks_per_us;
 // PS4_MUTEX_EXTRA_US (legacy mode): busy-wait this long (lock free meanwhile)
 // after every wake-up of a contended lock, to measure what wake latency costs.
 static uint64_t g_mutex_extra_ticks;
+// PS4_MUTEX_POLL_US (ps4_mutex_poll.h): sleep of an armed quick relock (0 = off), and its settings.
+static long g_mpoll_ns;
+static ps4_mpoll_cfg g_mpoll_cfg;
+static _Thread_local ps4_mpoll_state tl_mpoll;
 
 __attribute__((constructor)) static void sync_global_init(void) {
   mach_timebase_info_data_t tb;
@@ -202,6 +208,20 @@ __attribute__((constructor)) static void sync_global_init(void) {
   g_mutex_spin_ticks = spin_us > 0 ? (uint64_t)(spin_us * g_mticks_per_us) : 0;
   e = getenv("PS4_MUTEX_EXTRA_US");
   if (g_mutex_legacy && e && atoi(e) > 0) g_mutex_extra_ticks = (uint64_t)(atoi(e) * g_mticks_per_us);
+  const char *pe = getenv("PS4_MUTEX_POLL_US");
+  const long poll_us = pe ? atol(pe) : 0;
+  if (poll_us > 0 && !g_mutex_legacy) {
+    g_mpoll_ns = (poll_us > 100000 ? 100000 : poll_us) * 1000;
+    pe = getenv("PS4_MUTEX_POLL_STREAK");
+    const long streak = pe ? atol(pe) : 32;
+    g_mpoll_cfg.streak_min = streak >= 1 ? (uint32_t)streak : 1;
+    pe = getenv("PS4_MUTEX_POLL_GAP_US");
+    const long gap_us = pe && atol(pe) > 0 ? atol(pe) : 4;
+    g_mpoll_cfg.gap = (uint64_t)(gap_us * g_mticks_per_us);
+    fprintf(stderr, "[ps4-mutex] poll throttle (PS4_MUTEX_POLL_US): a thread relocking a contended mutex within %ld us "
+                    "of releasing it, %u times in a row, sleeps %ld us before each further relock\n",
+            gap_us, g_mpoll_cfg.streak_min, g_mpoll_ns / 1000);
+  }
   if (g_mutex_legacy)
     fprintf(stderr, "[ps4-mutex] legacy mutexes (PS4_MUTEX_LEGACY), %d us added to contended wake-ups\n",
             e && atoi(e) > 0 ? atoi(e) : 0);
@@ -541,7 +561,7 @@ static inline void gm_release(GuestMutex *m) {
 static int gm_lock(GuestMutex *m, uint64_t me, const struct timespec *abs, MStat *s, uint64_t t0) {
   // Only this thread makes m owned by it or not, so the check needs no lock, and a timed
   // relock waits without holding m->lk.
-  const uint64_t o = GM_OWNER(m);
+  uint64_t o = GM_OWNER(m);
   if (o == me) return gm_relock(m, abs);
   if (g_mutex_legacy) {
     gm_lk_lock(m, s);
@@ -549,10 +569,17 @@ static int gm_lock(GuestMutex *m, uint64_t me, const struct timespec *abs, MStat
     pthread_mutex_unlock(&m->lk);
     return r;
   }
+  if (g_mpoll_ns && ps4_mpoll_on_lock(&tl_mpoll, &g_mpoll_cfg, (uint64_t)(uintptr_t)m, mach_absolute_time())) {
+    const struct timespec nap = {0, g_mpoll_ns};
+    nanosleep(&nap, NULL);
+    MSTAT_ADD(s, poll_sleeps, 1);
+    o = GM_OWNER(m);
+  }
   if (__builtin_expect(o == 0, 1) && gm_cas(m, me, memory_order_acquire)) {
     gm_acquired(m, t0);
     return 0;
   }
+  if (g_mpoll_ns) ps4_mpoll_on_contended(&tl_mpoll, &g_mpoll_cfg, (uint64_t)(uintptr_t)m);
   MSTAT_ADD(s, contended, 1);
   const uint64_t ts = mach_absolute_time();
   if (g_mutex_spin_ticks && m->protocol == 0 && gm_spin(m, me, ts + g_mutex_spin_ticks)) {
@@ -600,6 +627,7 @@ static int gm_unlock(GuestMutex *m, uint64_t me, MStat *s, uint64_t t0) {
   if (--m->count == 0) {
     gm_released(m, t0);
     gm_release(m);
+    if (g_mpoll_ns) ps4_mpoll_on_unlock(&tl_mpoll, (uint64_t)(uintptr_t)m, mach_absolute_time());
   }
   return 0;
 }
@@ -839,7 +867,7 @@ void ps4_sync_print_stats(int frames) {
   if (!g_mticks_per_us || frames <= 0) return;
   const double tpu = g_mticks_per_us, fr = frames;
   uint64_t locks = 0, trylocks = 0, cont = 0, spun = 0, sleeps = 0, futile = 0, cwaits = 0;
-  uint64_t wait = 0, wake = 0, wakes = 0, lookup = 0, shim = 0, lk = 0, lk_cont = 0;
+  uint64_t wait = 0, wake = 0, wakes = 0, lookup = 0, shim = 0, lk = 0, lk_cont = 0, poll_sleeps = 0;
   uint64_t hist[MSTAT_BUCKETS] = {0};
   struct {
     const char *name;
@@ -866,6 +894,7 @@ void ps4_sync_print_stats(int frames) {
     shim += atomic_exchange(&s->shim, 0);
     lk += atomic_exchange(&s->lk, 0);
     lk_cont += atomic_exchange(&s->lk_cont, 0);
+    poll_sleeps += atomic_exchange(&s->poll_sleeps, 0);
     for (int b = 0; b < MSTAT_BUCKETS; b++) hist[b] += atomic_exchange(&s->hist[b], 0);
     for (int k = 0; k < 6; k++) {
       if (w <= top[k].wait) continue;
@@ -888,9 +917,13 @@ void ps4_sync_print_stats(int frames) {
     }
   }
   char detail[160] = "";
+  int dn = 0;
   if (g_mstat_detail)
-    snprintf(detail, sizeof detail, "; shims %.2f ms (lookup %.2f ms)", shim / tpu / 1000.0 / fr,
-             lookup / tpu / 1000.0 / fr);
+    dn = snprintf(detail, sizeof detail, "; shims %.2f ms (lookup %.2f ms)", shim / tpu / 1000.0 / fr,
+                  lookup / tpu / 1000.0 / fr);
+  if (g_mpoll_ns && dn >= 0 && dn < (int)sizeof detail)
+    snprintf(detail + dn, sizeof detail - dn, "; poll sleeps %.0f (%.2f ms)", poll_sleeps / fr,
+             poll_sleeps * (g_mpoll_ns / 1e6) / fr);
   fprintf(stderr, "[ps4-mutex] per frame: %.0f locks, %.0f contended (%.0f spun, %.0f sleeps, %.0f futile wakes), "
                   "%.0f trylocks, %.0f cond waits; contended wait total %.2f ms, avg %.1f us p50 %d p95 %d p99 %d%s us; "
                   "wake avg %.1f us; host-lock contention %.2f ms in %.0f%s\n",
@@ -1195,6 +1228,7 @@ static int gm_cond_wait(GuestMutex *m, CondNode *cn, uint64_t me, const struct t
   }
   m->count = 0;
   gm_released(m, mstat_now());
+  tl_mpoll.m = 0; // a wait is not a poll
   if (g_mutex_legacy) {
     GM_SET_OWNER(m, 0);
     pthread_cond_signal(&m->cv);
