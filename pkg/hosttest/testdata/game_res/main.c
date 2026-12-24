@@ -17,7 +17,7 @@ static int g_fail;
         }                                                                                          \
     } while (0)
 
-enum { CODE = 0x100, WISH = 0x600, SCREEN_PTR = 0x610, SCREEN = 0x700, STACK = 0x800, RET = CODE + 5, OTHER_RET = CODE + 0x45 };
+enum { CODE = 0x100, WISH = 0x600, SCREEN_PTR = 0x610, SCREEN = 0x700, STACK = 0x800, SIZES = 0x900, RET = CODE + 5, OTHER_RET = CODE + 0x45 };
 
 static uint8_t g_mem[0x1000];
 static uint64_t g_mapped = sizeof(g_mem);
@@ -32,7 +32,7 @@ static bool mem_read(void *arg, uint64_t addr, void *out, size_t n) {
 
 static void mem_write32(void *arg, uint64_t addr, uint32_t v) {
     (void)arg;
-    CHECK(addr == WISH, "a write to %#llx", (unsigned long long)addr);
+    CHECK(addr == WISH || addr == SIZES || addr == SIZES + 4, "a write to %#llx", (unsigned long long)addr);
     memcpy(g_mem + addr, &v, 4);
     g_writes++;
 }
@@ -46,7 +46,9 @@ static void put32(uint64_t a, uint32_t v) { memcpy(g_mem + a, &v, 4); }
 static void put64(uint64_t a, uint64_t v) { memcpy(g_mem + a, &v, 8); }
 static uint32_t wish(void) { uint32_t v; memcpy(&v, g_mem + WISH, 4); return v; }
 
-static void setup(const char *ab) {
+static uint32_t get32(uint64_t a) { uint32_t v; memcpy(&v, g_mem + a, 4); return v; }
+
+static void setup_res(const char *res, const char *ab) {
     memset(g_mem, 0, sizeof(g_mem));
     for (int i = 0; i < 0x200; i++) g_mem[CODE + i] = (uint8_t)(i * 37 + 11);
     g_site = (ps4_game_res_site){.name = "test", .pro_ret = RET, .wish = WISH, .screen_ptr = SCREEN_PTR, .mode_off = 0x3c};
@@ -54,11 +56,15 @@ static void setup(const char *ab) {
         const uint32_t len = 20 + 10 * (uint32_t)i;
         g_site.check[i] = (ps4_game_fps_check){CODE + 0x60 * (uint64_t)i, len, ps4_game_fps_fnv(g_mem + CODE + 0x60 * i, len)};
     }
+    g_site.sizes = SIZES;
+    put32(SIZES, 1600), put32(SIZES + 4, 900), put32(SIZES + 8, 1920), put32(SIZES + 12, 1080);
     put64(SCREEN_PTR, SCREEN);
     put32(SCREEN + 0x3c, PS4_RES_1080);
     g_writes = 0;
-    CHECK(ps4_game_res_init(&g_res, "900", ab), "900 is on");
+    CHECK(ps4_game_res_init(&g_res, res, ab), "%s is on", res);
 }
+
+static void setup(const char *ab) { setup_res("900", ab); }
 
 // The guest calls sceKernelIsNeoMode and the call returns to `ret`.
 static bool asks(uint64_t ret) {
@@ -85,9 +91,11 @@ static void case_settings(void) {
     CHECK(!ps4_game_res_init(&g, "", NULL), "empty is off");
     CHECK(!ps4_game_res_init(&g, "0", NULL), "0 is off");
     CHECK(!ps4_game_res_init(&g, "1080", "10"), "1080 is off");
-    CHECK(!ps4_game_res_init(&g, "720", NULL), "720 is refused");
+    CHECK(ps4_game_res_init(&g, "720", NULL) && g.height == 720, "720");
+    CHECK(!ps4_game_res_init(&g, "540", NULL), "540 is refused");
+    CHECK(!ps4_game_res_init(&g, "720p", NULL), "720p is refused");
     CHECK(!ps4_game_res_init(&g, "900p", NULL), "900p is refused");
-    CHECK(ps4_game_res_init(&g, "900", NULL) && !g.ab_s, "900");
+    CHECK(ps4_game_res_init(&g, "900", NULL) && !g.ab_s && g.height == 900, "900");
     CHECK(ps4_game_res_init(&g, "900", "15") && g.ab_s == 15, "900, 15 s");
 }
 
@@ -153,6 +161,48 @@ static void case_sets_900(void) {
     CHECK(wish() == PS4_RES_900 && g_writes == 2, "900p again");
 }
 
+// 900: the size table is never touched.
+static void case_900_sizes(void) {
+    setup(NULL);
+    asks(OTHER_RET);
+    asks(RET);
+    for (int i = 0; i < 10; i++) flip(33.3);
+    CHECK(get32(SIZES) == 1600 && get32(SIZES + 4) == 900 && !g_res.sized, "900 changed the size table");
+}
+
+// 720: the table holds 1280x720 from the first question on (the engine reads it after one), the
+// 1080p entry stays, and the mode itself is asked for as with 900.
+static void case_sets_720(void) {
+    setup_res("720", NULL);
+    CHECK(!asks(OTHER_RET), "another call is told Pro");
+    CHECK(get32(SIZES) == 1280 && get32(SIZES + 4) == 720 && g_res.sized, "after the first question: %ux%u",
+          get32(SIZES), get32(SIZES + 4));
+    CHECK(get32(SIZES + 8) == 1920 && get32(SIZES + 12) == 1080, "the 1080p entry changed");
+    CHECK(asks(RET), "the call");
+    for (int i = 0; i < 50; i++) flip(33.3);
+    CHECK(wish() == PS4_RES_900 && g_writes == 3, "wish %u after %d writes, want 1 after 3", wish(), g_writes);
+    put32(SCREEN + 0x3c, PS4_RES_900);
+    flip(33.3);
+    CHECK(g_res.mode == PS4_RES_900, "mode seen");
+}
+
+// 720 with a table that holds anything else: refused, nothing written, no Pro answer.
+static void case_sizes_differ(void) {
+    for (int k = 0; k < 4; k++) {
+        setup_res("720", NULL);
+        put32(SIZES + 4 * (uint64_t)k, get32(SIZES + 4 * (uint64_t)k) + 1);
+        CHECK(!asks(RET), "entry %d: told Pro", k);
+        CHECK(g_res.state == PS4_GAME_RES_REFUSED && !g_writes && !g_res.sized, "entry %d: not refused or written", k);
+        refused("the size table differs");
+    }
+    setup_res("720", NULL);
+    g_site.sizes = sizeof(g_mem) - 8;
+    CHECK(!asks(RET) && !g_writes, "a size table that is not mapped");
+    setup_res("720", NULL);
+    g_site.sizes = 0;
+    CHECK(!asks(RET) && !g_writes, "no size table");
+}
+
 // A wish of the title itself, or of its command line, is left alone.
 static void case_own_wish(void) {
     for (uint32_t v = PS4_RES_900; v <= PS4_RES_1080; v++) {
@@ -214,7 +264,8 @@ static void case_sites(void) {
                   "site %zu check %d", k, i);
         CHECK(s->pro_ret > s->check[0].addr && s->pro_ret < s->check[0].addr + s->check[0].len,
               "site %zu: the call is inside the first checked place", k);
-        CHECK(s->wish && !(s->wish & 3) && s->screen_ptr && !(s->mode_off & 3), "site %zu: variables", k);
+        CHECK(s->wish && !(s->wish & 3) && s->screen_ptr && !(s->mode_off & 3) && s->sizes && !(s->sizes & 3),
+              "site %zu: variables", k);
         CHECK(!ps4_game_res_site_matches(s, &kMem), "site %zu matches empty memory", k);
     }
 }
@@ -227,6 +278,7 @@ static const struct {
     {"every-byte", case_every_byte}, {"unmapped", case_unmapped},   {"no-targets", case_no_targets},
     {"sets-900", case_sets_900},     {"own-wish", case_own_wish},   {"bad-value", case_bad_value},
     {"in-turn", case_in_turn},       {"mode-unknown", case_mode_unknown}, {"sites", case_sites},
+    {"900-sizes", case_900_sizes},   {"sets-720", case_sets_720},   {"sizes-differ", case_sizes_differ},
 };
 
 int main(int argc, char **argv) {

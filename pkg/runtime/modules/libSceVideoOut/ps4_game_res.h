@@ -7,7 +7,11 @@
 // It makes the smaller versions of its targets only when sceKernelIsNeoMode says "Pro". That one call,
 // known by the address it returns to, is answered with yes; every other call gets the true answer, so
 // memory budget, output size, options and menus stay those of a base PS4.
-// PS4_GAME_RES_AB=<seconds>: debug, 900p and 1080p in turn.
+// PS4_GAME_RES=720 (for base Macs, e.g. the 8 GB profile): the same mode, but before the engine reads
+// the sizes of its sets, the 1600x900 entry of its size table (read once, when the renderer is made)
+// is changed to 1280x720; the engine makes that set at 1280x720 and stretches it to the 1080p
+// display in its last draw, with the HUD drawn at 1080p as before.
+// PS4_GAME_RES_AB=<seconds>: debug, the smaller size and 1080p in turn.
 //
 // Guards: nothing is answered or written unless the code at the places this relies on is, byte for
 // byte, the code it was found in (hashes below); nothing is written unless the smaller targets were
@@ -28,6 +32,7 @@ typedef struct ps4_game_res_site {
     uint64_t wish;       // u32: the mode that is wanted (the values below)
     uint64_t screen_ptr; // pointer to the object with the mode the engine is in, for the log
     uint32_t mode_off;
+    uint64_t sizes;      // u32 x4: the smaller set's width, height, then 1920, 1080 (read once at renderer start)
 } ps4_game_res_site;
 
 enum { PS4_RES_NO_WISH = 0, PS4_RES_900 = 1, PS4_RES_4K = 2, PS4_RES_1080 = 3 };
@@ -44,6 +49,7 @@ static const ps4_game_res_site kPs4GameResSites[] = {
         .wish = 0x2ea93a0,
         .screen_ptr = 0x2ed3670,
         .mode_off = 0x3c,
+        .sizes = 0xf9f300, // read only by the vmovups at 0x95d8d (checked above), after a sceKernelIsNeoMode
     },
 };
 
@@ -55,6 +61,8 @@ typedef enum ps4_game_res_state {
 
 typedef struct ps4_game_res {
     unsigned ab_s;
+    uint32_t height;  // of the smaller set: 900 or 720
+    bool sized;       // 720: the size table holds 1280x720
     ps4_game_res_state state;
     const ps4_game_res_site *site;
     const char *why;  // of a refusal
@@ -65,14 +73,15 @@ typedef struct ps4_game_res {
     uint64_t start_ns;
 } ps4_game_res;
 
-// Reads the settings. Returns false for "off" (unset, 0 or 1080); anything but 900 is off with a message.
+// Reads the settings. Returns false for "off" (unset, 0 or 1080); anything but 900 or 720 is off with a message.
 static inline bool ps4_game_res_init(ps4_game_res *g, const char *res, const char *ab) {
     memset(g, 0, sizeof(*g));
     if (!res || !*res || !strcmp(res, "0") || !strcmp(res, "1080")) return false;
-    if (strcmp(res, "900")) {
-        fprintf(stderr, "[game-res] unknown PS4_GAME_RES=%s (900; 0 or 1080 = the title's own); ignored\n", res);
+    if (strcmp(res, "900") && strcmp(res, "720")) {
+        fprintf(stderr, "[game-res] unknown PS4_GAME_RES=%s (900 or 720; 0 or 1080 = the title's own); ignored\n", res);
         return false;
     }
+    g->height = res[0] == '7' ? 720 : 900;
     g->ab_s = ab ? (unsigned)strtoul(ab, NULL, 10) : 0;
     return true;
 }
@@ -103,8 +112,22 @@ static inline bool ps4_game_res_known(ps4_game_res *g, const ps4_game_fps_mem *m
             ps4_game_res_refuse(g, "this executable is not one it was made for (the code differs)");
             return false;
         }
+        if (g->height == 720) {
+            static const uint32_t kOwn[4] = {1600, 900, 1920, 1080};
+            uint32_t sz[4];
+            if (!g->site->sizes || !m->read(m->arg, g->site->sizes, sz, sizeof(sz)) || memcmp(sz, kOwn, sizeof(sz))) {
+                ps4_game_res_refuse(g, "the size table does not hold 1600x900 and 1920x1080");
+                return false;
+            }
+            m->write32(m->arg, g->site->sizes, 1280);
+            m->write32(m->arg, g->site->sizes + 4, 720);
+            g->sized = true;
+            fprintf(stderr, "[game-res] the smaller set is 1280x720 (size table at %#llx)\n",
+                    (unsigned long long)g->site->sizes);
+        }
         g->state = PS4_GAME_RES_KNOWN;
-        fprintf(stderr, "[game-res] %s: the code is as expected%s\n", g->site->name, g->ab_s ? "; 900p and 1080p in turn" : "");
+        fprintf(stderr, "[game-res] %s: the code is as expected%s\n", g->site->name,
+                g->ab_s ? (g->sized ? "; 720p and 1080p in turn" : "; 900p and 1080p in turn") : "");
     }
     return g->state == PS4_GAME_RES_KNOWN;
 }
@@ -116,7 +139,7 @@ static inline bool ps4_game_res_pro_call(ps4_game_res *g, const ps4_game_fps_mem
     if (!ps4_game_res_known(g, m, sites, n_sites) || !m->read(m->arg, rsp, &ret, sizeof(ret)) ||
         ret != g->site->pro_ret)
         return false;
-    if (!g->targets) fprintf(stderr, "[game-res] the title makes its 1600x900 targets\n");
+    if (!g->targets) fprintf(stderr, "[game-res] the title makes its %s targets\n", g->sized ? "1280x720" : "1600x900");
     return g->targets = true;
 }
 
@@ -125,7 +148,7 @@ static inline void ps4_game_res_flip(ps4_game_res *g, const ps4_game_fps_mem *m,
                                      size_t n_sites, uint64_t now_ns) {
     if (!ps4_game_res_known(g, m, sites, n_sites)) return;
     if (!g->targets) { // the engine would stay at 1080p without a word
-        ps4_game_res_refuse(g, "the title has not made its 1600x900 targets");
+        ps4_game_res_refuse(g, "the title has not made its smaller targets");
         return;
     }
     const ps4_game_res_site *s = g->site;
@@ -146,7 +169,7 @@ static inline void ps4_game_res_flip(ps4_game_res *g, const ps4_game_fps_mem *m,
         m->write32(m->arg, s->wish, want);
         g->wrote = want;
         g->writes++;
-        if (g->writes == 1 || g->ab_s) fprintf(stderr, "[game-res] t=%.1f s: %s asked for\n", t, arm900 ? "900p" : "1080p");
+        if (g->writes == 1 || g->ab_s) fprintf(stderr, "[game-res] t=%.1f s: %s asked for\n", t, arm900 ? (g->sized ? "720p" : "900p") : "1080p");
     }
     uint64_t obj = 0;
     uint32_t mode = 0;
@@ -154,7 +177,7 @@ static inline void ps4_game_res_flip(ps4_game_res *g, const ps4_game_fps_mem *m,
         m->read(m->arg, obj + s->mode_off, &mode, sizeof(mode)) && mode != g->mode) {
         g->mode = mode;
         fprintf(stderr, "[game-res] t=%.1f s: the title draws at %s\n", t,
-                mode == PS4_RES_900 ? "900p" : mode == PS4_RES_1080 ? "1080p" : "another size");
+                mode == PS4_RES_900 ? (g->sized ? "720p" : "900p") : mode == PS4_RES_1080 ? "1080p" : "another size");
     }
 }
 
