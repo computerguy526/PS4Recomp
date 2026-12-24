@@ -3,6 +3,10 @@
 // No GPU: the arena is given no device and only its refusal path is run.
 #include "ps4_gnm_membudget.h"
 #include "ps4_gnm_upload_arena.h"
+#include "ps4_gnm_nocopy_index.h"
+
+#include <random>
+#include <sys/mman.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -239,6 +243,144 @@ static void test_exit_hold(void) {
     CHECK(!ps4_gnm_exit_hold_due(1, NULL, 1));
 }
 
+// PS4_GNM_NOCOPY_DEDUP (ps4_gnm_nocopy_index.h): binds served by a covering window, else a merged window over the
+// union with the live ones it overlaps (released), else the wanted span. The live windows stay disjoint, so the
+// summed length (what Metal counts) equals the bytes covered; every bound range lies inside the window it got.
+static void test_nocopy_dedup(void) {
+    using namespace ps4gnm;
+    CHECK(!NocopyDedupWord(nullptr) && !NocopyDedupWord("0") && NocopyDedupWord("1"));
+    CHECK(NocopyDedupMaxBytes(nullptr) == 1024 * MiB && NocopyDedupMaxBytes("8") == 64 * MiB &&
+          NocopyDedupMaxBytes("4096") == 2048 * MiB && NocopyDedupMaxBytes("256") == 256 * MiB);
+    const auto yes = [](uint64_t, uint64_t) { return true; };
+    std::vector<std::pair<uint64_t, uint64_t>> over;
+    uint64_t nb = 0, ne = 0, sum, dist;
+    {   // the shapes GuestBuffer makes: a 16 MiB sub-window, then its 64 MiB page window, then a 2 MiB-aligned span across
+        NocopyIndex ix;
+        ix.Add(80 * MiB, 96 * MiB);
+        CHECK(PlanNocopy(ix, 84 * MiB, 4096, 80 * MiB, 96 * MiB, GiB, yes, &nb, &ne, &over) == NocopyPlan::kCover &&
+              nb == 80 * MiB && ne == 96 * MiB);
+        // the page window crosses the sub-window: merged, the sub-window replaced
+        CHECK(PlanNocopy(ix, 64 * MiB, 64 * MiB, 64 * MiB, 128 * MiB, GiB, yes, &nb, &ne, &over) == NocopyPlan::kMerge);
+        CHECK(nb == 64 * MiB && ne == 128 * MiB && over.size() == 1 && over[0].first == 80 * MiB);
+        ix.Remove(80 * MiB, 96 * MiB);
+        ix.Add(64 * MiB, 128 * MiB);
+        // a range beside a live window: the wanted span is cut back, nothing merged
+        CHECK(PlanNocopy(ix, 130 * MiB, MiB, 112 * MiB, 144 * MiB, GiB, yes, &nb, &ne, &over) == NocopyPlan::kPlain);
+        CHECK(nb == 128 * MiB && ne == 144 * MiB && over.empty());
+        // a span across the window end merges; too long or with holes: the cut span overlaps (counted)
+        CHECK(PlanNocopy(ix, 126 * MiB, 4 * MiB, 126 * MiB, 130 * MiB, GiB, yes, &nb, &ne, &over) == NocopyPlan::kMerge);
+        CHECK(nb == 64 * MiB && ne == 130 * MiB);
+        CHECK(PlanNocopy(ix, 126 * MiB, 4 * MiB, 126 * MiB, 130 * MiB, 64 * MiB, yes, &nb, &ne, &over) ==
+                  NocopyPlan::kSteal &&
+              over.size() == 1 && nb == 126 * MiB && ne == 130 * MiB);
+        CHECK(PlanNocopy(ix, 126 * MiB, 4 * MiB, 126 * MiB, 130 * MiB, GiB, [](uint64_t, uint64_t) { return false; },
+                         &nb, &ne, &over) == NocopyPlan::kOverlap &&
+              over.empty());
+        // touching windows are not merged; a range across two live windows merges both, a third beside it is cut off
+        CHECK(PlanNocopy(ix, 128 * MiB, MiB, 128 * MiB, 192 * MiB, GiB, yes, &nb, &ne, &over) == NocopyPlan::kPlain);
+        ix.Add(130 * MiB, 192 * MiB);
+        ix.Add(200 * MiB, 210 * MiB);
+        ix.Add(212 * MiB, 220 * MiB);
+        CHECK(PlanNocopy(ix, 191 * MiB, 10 * MiB, 190 * MiB, 216 * MiB, GiB, yes, &nb, &ne, &over) == NocopyPlan::kMerge);
+        CHECK(nb == 130 * MiB && ne == 212 * MiB && over.size() == 2); // the cut span keeps its own part
+        // the shortest covering window serves
+        ix.Add(64 * MiB, 72 * MiB);
+        CHECK(ix.Cover(65 * MiB, 66 * MiB, &nb, &ne) && nb == 64 * MiB && ne == 72 * MiB);
+        ix.Measure(&sum, &dist);
+        CHECK(sum == 64 * MiB + 62 * MiB + 10 * MiB + 8 * MiB + 8 * MiB && dist == 64 * MiB + 62 * MiB + 10 * MiB + 8 * MiB);
+    }
+    // synthetic SotC-like stream: random sub-windows, cross spans, page windows and idle releases. Without the plan
+    // every wanted span is its own buffer (overlapping); with it the counted bytes equal the union except for the
+    // windows made across a hole (kOverlap), each overlapping by at most its own length.
+    std::mt19937_64 rng(1224);
+    NocopyIndex ix, plain;
+    uint64_t merges = 0, covers = 0, cuts = 0, steals = 0, overlaps = 0, overlap_bytes = 0, worst_plain_ratio_x100 = 0;
+    const uint64_t W = 64 * MiB, SUB = 16 * MiB, X = 2 * MiB, PAGE = 16384;
+    for (int i = 0; i < 20000; ++i) {
+        const uint64_t a = (W + rng() % (40 * W)) & ~(PAGE - 1);
+        uint64_t size, base, end;
+        switch (rng() % 4) {
+        case 0: size = 4096 + rng() % MiB; break;              // small: a sub-window
+        case 1: size = MiB + rng() % (31 * MiB); break;         // up to 32 MiB: 2 MiB-aligned span
+        case 2: size = W - (a & (W - 1)); break;                // to the page end: the page window
+        default: size = 33 * MiB + rng() % (100 * MiB); break; // whole windows
+        }
+        if ((a & ~(SUB - 1)) == ((a + size - 1) & ~(SUB - 1))) base = a & ~(SUB - 1), end = base + SUB;
+        else if (size <= 32 * MiB) base = a & ~(X - 1), end = (a + size + X - 1) & ~(X - 1);
+        else base = a & ~(W - 1), end = (a + size + W - 1) & ~(W - 1);
+        // a hole at 20 W: no window longer than W across it
+        const auto fits = [&](uint64_t lo, uint64_t hi) { return !(lo <= 20 * W && hi >= 20 * W && hi - lo > W); };
+        uint64_t pb, pe;
+        if (!plain.Cover(base, end, &pb, &pe) || pb != base || pe != end) plain.Add(base, end);
+        const NocopyPlan pl = PlanNocopy(ix, a, size, base, end, GiB, fits, &nb, &ne, &over);
+        CHECK(nb <= a && a + size <= ne && ((nb | ne) & (PAGE - 1)) == 0);
+        if (pl == NocopyPlan::kCover) {
+            covers++;
+        } else {
+            CHECK(base <= nb && ne <= end || pl == NocopyPlan::kMerge);
+            if (pl == NocopyPlan::kMerge) merges++;
+            else if (pl == NocopyPlan::kSteal) steals++;
+            else if (pl == NocopyPlan::kOverlap) overlaps++, overlap_bytes += ne - nb;
+            else cuts += nb != base || ne != end;
+            for (auto [b, e] : over) ix.Remove(b, e);
+            ix.Add(nb, ne);
+            CHECK(ne - nb <= GiB || pl != NocopyPlan::kMerge);
+        }
+        if (rng() % 50 == 0 && !ix.spans.empty()) { // idle release of a random live window
+            auto it = ix.spans.begin();
+            std::advance(it, rng() % ix.spans.size());
+            ix.Remove(it->first, it->second);
+        }
+        if (!overlaps) {
+            ix.Measure(&sum, &dist);
+            CHECK(sum == dist);
+        }
+        uint64_t ps, pd;
+        plain.Measure(&ps, &pd);
+        if (pd) worst_plain_ratio_x100 = std::max(worst_plain_ratio_x100, ps * 100 / pd);
+    }
+    ix.Measure(&sum, &dist);
+    CHECK(sum - dist <= overlap_bytes);
+    CHECK(covers > merges && merges > 0 && cuts > 0 && steals > 0);
+    CHECK(worst_plain_ratio_x100 > 150); // the stream without the plan does overcount
+    printf("nocopy dedup stream: covers %llu cuts %llu merges %llu steals %llu overlaps %llu; live %zu windows, %llu MiB over %llu "
+           "MiB; without: up to %.2fx\n",
+           (unsigned long long)covers, (unsigned long long)cuts, (unsigned long long)merges, (unsigned long long)steals,
+           (unsigned long long)overlaps,
+           ix.spans.size(), (unsigned long long)(sum >> 20), (unsigned long long)(dist >> 20),
+           worst_plain_ratio_x100 / 100.0);
+
+    // On the device: two overlapping no-copy buffers are each counted in full; one buffer over their union once.
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return;
+        const size_t len = 96 * MiB;
+        void* mem = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK(mem != MAP_FAILED);
+        memset(mem, 1, len);
+        const uint64_t d0 = dev.currentAllocatedSize;
+        id<MTLBuffer> a = [dev newBufferWithBytesNoCopy:mem length:64 * MiB options:MTLResourceStorageModeShared
+                                            deallocator:nil];
+        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(uint8_t*)mem + 32 * MiB length:64 * MiB
+                                                options:MTLResourceStorageModeShared deallocator:nil];
+        const uint64_t d_overlap = dev.currentAllocatedSize - d0;
+        CHECK(a && b);
+        a = nil;
+        b = nil;
+        const uint64_t d1 = dev.currentAllocatedSize;
+        id<MTLBuffer> u = [dev newBufferWithBytesNoCopy:mem length:len options:MTLResourceStorageModeShared
+                                            deallocator:nil];
+        const uint64_t d_union = dev.currentAllocatedSize - d1;
+        CHECK(u);
+        printf("nocopy on the device: two overlapping 64 MiB buffers count %llu MiB; one over their 96 MiB union %llu MiB\n",
+               (unsigned long long)(d_overlap >> 20), (unsigned long long)(d_union >> 20));
+        CHECK(d_overlap >= 120 * MiB); // 128 MiB counted for 96 MiB of memory
+        CHECK(d_union <= 100 * MiB);
+        u = nil;
+        munmap(mem, len);
+    }
+}
+
 int main(void) {
     test_words();
     test_error_kind();
@@ -248,6 +390,7 @@ int main(void) {
     test_probe();
     test_arena_cap();
     test_exit_hold();
+    test_nocopy_dedup();
     if (fails) return fprintf(stderr, "oomguard_unit: %d failures\n", fails), 1;
     puts("oomguard_unit: ok");
     return 0;

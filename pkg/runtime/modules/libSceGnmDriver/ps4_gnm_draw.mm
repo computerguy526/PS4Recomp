@@ -78,6 +78,7 @@
 #include "ps4_gnm_compute_hazard.h"
 #include "ps4_gnm_flat_hazard.h"
 #include "ps4_gnm_guest_window.h"
+#include "ps4_gnm_nocopy_index.h"
 #include <malloc/malloc.h>
 #include "ps4_gnm_membudget.h"
 #include "ps4_gnm_mipskip.h"
@@ -1923,6 +1924,15 @@ std::mutex g_remap_mutex;
 std::vector<std::pair<uint64_t, uint64_t>> g_remapped;
 std::atomic<bool> g_remap_pending{false};
 
+// PS4_GNM_NOCOPY_DEDUP=1 (ps4_gnm_nocopy_index.h): the live windows by base, kept with S.guest_bufs
+// (emplace in GuestBuffer, erase in ReleaseWindow), so no new window overlaps a live one. Encoder thread.
+const bool g_nocopy_dedup = ps4gnm::NocopyDedupWord(getenv("PS4_GNM_NOCOPY_DEDUP"));
+const uint64_t g_nocopy_dedup_max = ps4gnm::NocopyDedupMaxBytes(getenv("PS4_GNM_NOCOPY_DEDUP_MAX_MB"));
+ps4gnm::NocopyIndex g_nocopy;
+struct NocopyDedupStats {
+    uint64_t covers = 0, merges = 0, merged = 0, merged_bytes = 0, fallbacks = 0, cuts = 0, steals = 0;
+} g_nocopy_stats;
+
 // The windows looked up last: most draws hit the same few.
 struct GuestBufMru {
     uint64_t base = 0;
@@ -2456,6 +2466,11 @@ std::unordered_map<uint64_t, GuestWin>::iterator ReleaseWindow(std::unordered_ma
     S.be->Evict(it->second.buf, OpenSeqMax()); // the open command buffer may still use it
     AliasWindowReleased(it->second, it->first);
     if (g_mem.on) g_mem.pending.push_back({it->first, (uint64_t)it->second.buf.length, OpenSeqMax()});
+    if (g_nocopy_dedup) {
+        uint64_t b, e;
+        KeySpan(it->first, &b, &e);
+        g_nocopy.Remove(b, e);
+    }
     return S.guest_bufs.erase(it);
 }
 
@@ -3027,10 +3042,12 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
     } else {
         for (int i = 0; i < 4; ++i) {
             const GuestBufMru& m = g_guest_buf_mru[i];
-            if (m.win && m.base == base64 && m.end == end64) {
+            // (PS4_GNM_NOCOPY_DEDUP: or a live window around it)
+            if (m.win && ((m.base == base64 && m.end == end64) ||
+                          (g_nocopy_dedup && addr >= m.base && addr <= m.end && size <= m.end - addr))) {
                 m.win->last_use = g_mem.tick;
                 *out = m.win->buf;
-                *offset = addr - base64;
+                *offset = addr - m.base;
                 NoteWindowUse(*m.win, addr, size, access);
                 return true;
             }
@@ -3070,6 +3087,22 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
     }
     uint64_t key = PackGuestWinKey(base, end);
     if (it == S.guest_bufs.end()) it = S.guest_bufs.find(key);
+    // PS4_GNM_NOCOPY_DEDUP: a live window covering the range serves it (an offset into it)
+    if (g_nocopy_dedup && it == S.guest_bufs.end()) {
+        uint64_t cb, ce;
+        if (g_nocopy.Cover(addr, addr + size, &cb, &ce)) {
+            auto cit = S.guest_bufs.find(PackGuestWinKey(cb, ce));
+            if (cit != S.guest_bufs.end()) {
+                it = cit;
+                base = cb;
+                end = ce;
+                key = it->first;
+                g_nocopy_stats.covers++;
+            }
+        }
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> nocopy_over; // live windows the new one replaces (DEDUP)
+    bool merge_tried = false;
     // A shared window with holes is refused; the range's own pages may all be mapped (a guest that
     // maps 64 KiB pieces into reserved address space): then the tightest window over them is tried
     // once (ps4_gnm_guest_tight_range). allow_copy false (GuestPageWindow) asks for this window only.
@@ -3109,6 +3142,57 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
             }
             return RefusedGuestBuffer(addr, size, base, end, adm, access, out, offset, allow_copy);
         }
+        // PS4_GNM_NOCOPY_DEDUP (ps4gnm::PlanNocopy): this span cut back off the live windows beside the range;
+        // merged with the live windows the range crosses, which it replaces; when that union is too long or has
+        // holes, the cut span (too long: it replaces them; holes: an overlap, counted)
+        if (g_nocopy_dedup && !merge_tried) {
+            merge_tried = true;
+            uint64_t nb, ne;
+            enum ps4_gpumem_admit uadm = adm;
+            const ps4gnm::NocopyPlan plan = ps4gnm::PlanNocopy(
+                g_nocopy, addr, size, base, end, g_nocopy_dedup_max,
+                [&](uint64_t lo, uint64_t hi) {
+                    uadm = ps4_gpumem_admit_nocopy(&g_mem.policy, hi - lo, 0);
+                    if (uadm == PS4_GPUMEM_REFUSE_TOO_LARGE) return false;
+                    uadm = ps4_gpumem_admit_nocopy(&g_mem.policy, hi - lo,
+                                                   ps4_gpumem_range_has_holes(ctx->mem_base + lo, hi - lo));
+                    return uadm == PS4_GPUMEM_ADMIT || uadm == PS4_GPUMEM_ADMIT_LARGE;
+                },
+                &nb, &ne, &nocopy_over);
+            if (plan == ps4gnm::NocopyPlan::kCover) {
+                auto cit = S.guest_bufs.find(PackGuestWinKey(nb, ne));
+                if (cit != S.guest_bufs.end()) {
+                    it = cit;
+                    base = nb;
+                    end = ne;
+                    key = it->first;
+                    g_nocopy_stats.covers++;
+                    continue; // (ends the loop)
+                }
+            } else if (plan == ps4gnm::NocopyPlan::kMerge) {
+                base = nb;
+                end = ne;
+                key = PackGuestWinKey(base, end);
+                adm = uadm;
+                g_nocopy_stats.merges++;
+            } else if (nb != base || ne != end || plan != ps4gnm::NocopyPlan::kPlain) {
+                if (plan == ps4gnm::NocopyPlan::kSteal) {
+                    g_nocopy_stats.steals++;
+                } else if (plan == ps4gnm::NocopyPlan::kOverlap) {
+                    g_nocopy_stats.fallbacks++;
+                    RLog("nocopy-dedup-fallback", "[gnm-mem] nocopy dedup: guest 0x%llx+0x%llx (for 0x%llx+0x%llx) "
+                         "crosses live windows whose union is too long or has holes: an overlapping window",
+                         (unsigned long long)nb, (unsigned long long)(ne - nb), (unsigned long long)addr,
+                         (unsigned long long)size);
+                } else {
+                    g_nocopy_stats.cuts++;
+                }
+                base = nb; // a part of the admitted span: no holes
+                end = ne;
+                key = PackGuestWinKey(base, end);
+                adm = ps4_gpumem_admit_nocopy(&g_mem.policy, end - base, 0);
+            }
+        }
         if (adm == PS4_GPUMEM_ADMIT_LARGE) {
             g_mem.large.fetch_add(1, std::memory_order_relaxed);
             RLog("guestbuf-large", "[gnm-mem] no-copy buffer over guest 0x%llx+0x%llx is larger than 1 GiB: it pins "
@@ -3132,6 +3216,30 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
             uint64_t first, nw;
             KeySlotRange(key, kAcctWindow, &first, &nw);
             ps4_gpumem_windows_add(&g_mem.wins, first, nw, end - base);
+        }
+        if (g_nocopy_dedup) {
+            // the windows merged into this one go (they live on while command buffers in flight use them)
+            for (const auto& [ob, oe] : nocopy_over) {
+                auto oit = S.guest_bufs.find(PackGuestWinKey(ob, oe));
+                if (oit == S.guest_bufs.end() || oit == it) continue;
+                g_nocopy_stats.merged++;
+                g_nocopy_stats.merged_bytes += oe - ob;
+                ReleaseWindow(oit);
+            }
+            g_nocopy.Add(base, end);
+            {
+                uint64_t sum, distinct;
+                g_nocopy.Measure(&sum, &distinct);
+                RLog("nocopy-dedup", "[gnm-mem] nocopy dedup: window 0x%llx+0x%llx replaces %zu live ones; live %zu "
+                     "windows, %llu MiB over %llu MiB; covers %llu cuts %llu merges %llu (%llu windows, %llu MiB) steals %llu overlaps %llu",
+                     (unsigned long long)base, (unsigned long long)(end - base), nocopy_over.size(),
+                     g_nocopy.spans.size(), (unsigned long long)(sum >> 20), (unsigned long long)(distinct >> 20),
+                     (unsigned long long)g_nocopy_stats.covers, (unsigned long long)g_nocopy_stats.cuts,
+                     (unsigned long long)g_nocopy_stats.merges,
+                     (unsigned long long)g_nocopy_stats.merged, (unsigned long long)(g_nocopy_stats.merged_bytes >> 20),
+                     (unsigned long long)g_nocopy_stats.steals,
+                     (unsigned long long)g_nocopy_stats.fallbacks);
+            }
         }
     }
     it->second.last_use = g_mem.tick;
@@ -8030,10 +8138,12 @@ bool GuestPageWindow(uint32_t p, __strong id<MTLBuffer>* mb, uint64_t* entry, Gu
     uint64_t off = 0;
     // only the no-copy window itself: no read-only copy of a page with holes (it would be made,
     // 64 MiB of it, only to be dropped)
-    if (!GuestBuffer(first, std::min<uint64_t>(end, S.ctx->mem_size) - first, access, mb, &off, false) || off != 0)
+    // (PS4_GNM_NOCOPY_DEDUP: the page may sit inside a larger window, at an offset)
+    if (!GuestBuffer(first, std::min<uint64_t>(end, S.ctx->mem_size) - first, access, mb, &off, false) ||
+        (off != 0 && !g_nocopy_dedup))
         return false;
-    if ((const uint8_t*)(*mb).contents != (const uint8_t*)S.ctx->mem_base + first) return false;
-    *entry = (*mb).gpuAddress - (first - start);
+    if ((const uint8_t*)(*mb).contents + off != (const uint8_t*)S.ctx->mem_base + first) return false;
+    *entry = (*mb).gpuAddress + off - (first - start);
     return true;
 }
 
