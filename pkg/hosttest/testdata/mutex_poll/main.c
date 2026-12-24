@@ -2,7 +2,8 @@
 //
 // Host test of PS4_MUTEX_POLL_US (ps4_mutex_poll.h), driven by mutex_poll_test.go: one case per run,
 // named by argv[1]; prints PASS or FAIL lines, exits non-zero on failure. Times are made-up ticks,
-// except in "threads", where four real threads poll one pthread mutex the way an idle job worker does.
+// except in "park" and "threads" (four real threads poll one pthread mutex the way idle job workers do
+// while a producer posts a job every 300 us).
 #include "ps4_mutex_poll.h"
 
 #include <pthread.h>
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static int g_fail;
 
@@ -97,12 +99,48 @@ static void case_first_lock(void) {
     CHECK(!ps4_mpoll_on_lock(&s, &kCfg, M, 4000) && s.streak == 0, "earlier time");
 }
 
-// ---- four real threads polling one pthread mutex, with and without the throttle
+static void case_should_wake(void) {
+    ps4_mpoll_state s = {0};
+    CHECK(!ps4_mpoll_should_wake(&s, 0), "nobody parked: no wake");
+    CHECK(ps4_mpoll_should_wake(&s, 2), "a thread that does not poll wakes the parked ones");
+    s.armed = true;
+    CHECK(!ps4_mpoll_should_wake(&s, 2), "a polling thread's release wakes nobody");
+}
+
+static ps4_mpoll_hub g_hub = PS4_MPOLL_HUB_INIT;
+
+static void *park_timeout(void *arg) {
+    (void)arg;
+    const bool woke = ps4_mpoll_park(&g_hub, 2000000); // 2 ms
+    return (void *)(uintptr_t)woke;
+}
+
+static void case_park(void) {
+    // nobody wakes: the park ends by the time
+    pthread_t t;
+    pthread_create(&t, NULL, park_timeout, NULL);
+    void *r;
+    pthread_join(t, &r);
+    CHECK(!r, "an unannounced park times out");
+    CHECK(atomic_load(&g_hub.parked) == 0, "parked count back to 0");
+    // a wake ends a long park early
+    ps4_mpoll_hub *h = &g_hub;
+    pthread_create(&t, NULL, park_timeout, NULL);
+    while (atomic_load(&h->parked) == 0) {}
+    ps4_mpoll_wake(h);
+    pthread_join(t, &r);
+    CHECK(r, "a wake ends the park");
+}
+
+// ---- four real threads polling one pthread mutex for jobs a producer posts, with and without the throttle
 static pthread_mutex_t g_q = PTHREAD_MUTEX_INITIALIZER;
+static ps4_mpoll_hub g_qhub = PS4_MPOLL_HUB_INIT;
 static atomic_bool g_stop;
 static atomic_bool g_throttle;
-static atomic_ulong g_locks, g_sleeps;
-static volatile int g_jobs;
+static atomic_ulong g_locks, g_parks, g_lat_ns, g_taken;
+enum { MAXJ = 4096 };
+static uint64_t g_post_t[MAXJ];
+static int g_posted, g_next; // under g_q
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -110,34 +148,76 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static void spin_ns(uint64_t ns) {
+    const uint64_t t = now_ns();
+    while (now_ns() - t < ns) {}
+}
+
+static const ps4_mpoll_cfg kThreadCfg = {.gap = 4000 /* 4 us in ns */, .streak_min = 32};
+
+// lock / unlock with the throttle as ps4_sync.c does it
+static void q_lock(ps4_mpoll_state *s, bool throttle, unsigned long *parks) {
+    if (throttle) {
+        bool park = ps4_mpoll_on_lock(s, &kThreadCfg, M, now_ns());
+        if (!park && atomic_load(&g_qhub.parked)) {
+            ps4_mpoll_on_contended(s, &kThreadCfg, M);
+            park = s->armed;
+        }
+        if (park) {
+            ps4_mpoll_park(&g_qhub, 500000); // at most 500 us
+            (*parks)++;
+        }
+    }
+    if (pthread_mutex_trylock(&g_q) != 0) {
+        if (throttle) ps4_mpoll_on_contended(s, &kThreadCfg, M);
+        pthread_mutex_lock(&g_q);
+    }
+}
+
+static void q_unlock(ps4_mpoll_state *s, bool throttle) {
+    pthread_mutex_unlock(&g_q);
+    if (!throttle) return;
+    if (ps4_mpoll_should_wake(s, atomic_load(&g_qhub.parked))) ps4_mpoll_wake(&g_qhub);
+    ps4_mpoll_on_unlock(s, M, now_ns());
+}
+
 static void *poller(void *arg) {
     (void)arg;
     ps4_mpoll_state s = {0};
-    const ps4_mpoll_cfg cfg = {.gap = 20000 /* 20 us in ns */, .streak_min = 32};
-    unsigned long locks = 0, sleeps = 0;
+    unsigned long locks = 0, parks = 0, lat = 0, taken = 0;
+    const bool throttle = atomic_load(&g_throttle);
     while (!atomic_load(&g_stop)) {
-        const bool throttle = atomic_load(&g_throttle);
-        if (throttle && ps4_mpoll_on_lock(&s, &cfg, M, now_ns())) {
-            const struct timespec nap = {0, 50000};
-            nanosleep(&nap, NULL);
-            sleeps++;
-        }
-        if (pthread_mutex_trylock(&g_q) != 0) {
-            if (throttle) ps4_mpoll_on_contended(&s, &cfg, M);
-            pthread_mutex_lock(&g_q);
-        }
-        int got = 0;
-        if (g_jobs > 0) { g_jobs--; got = 1; }
-        pthread_mutex_unlock(&g_q);
-        if (throttle) ps4_mpoll_on_unlock(&s, M, now_ns());
+        q_lock(&s, throttle, &parks);
+        int got = -1;
+        if (g_next < g_posted) got = g_next++;
+        q_unlock(&s, throttle);
         locks++;
-        if (got) { // a job: 200 us of work
-            const uint64_t t = now_ns();
-            while (now_ns() - t < 200000) {}
+        if (got >= 0) { // a job: 50 us of work
+            lat += now_ns() - g_post_t[got];
+            taken++;
+            spin_ns(50000);
         }
     }
     atomic_fetch_add(&g_locks, locks);
-    atomic_fetch_add(&g_sleeps, sleeps);
+    atomic_fetch_add(&g_parks, parks);
+    atomic_fetch_add(&g_lat_ns, lat);
+    atomic_fetch_add(&g_taken, taken);
+    return NULL;
+}
+
+static void *producer(void *arg) {
+    (void)arg;
+    ps4_mpoll_state s = {0};
+    unsigned long parks = 0;
+    const bool throttle = atomic_load(&g_throttle);
+    for (int i = 0; i < 1000; i++) { // one job every 300 us
+        spin_ns(150000);
+        usleep(150);
+        q_lock(&s, throttle, &parks);
+        g_post_t[g_posted] = now_ns();
+        g_posted++;
+        q_unlock(&s, throttle);
+    }
     return NULL;
 }
 
@@ -147,41 +227,38 @@ static double cpu_s(void) {
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-// Runs the pollers for ms with 100 jobs posted at the start; returns the process CPU seconds and
-// sets *left to the jobs not taken.
-static double run_pollers(bool throttle, int ms, int *left, unsigned long *locks, unsigned long *sleeps) {
+typedef struct { double cpu, lat_us; unsigned long locks, parks, taken; } RunResult;
+
+static RunResult run_pollers(bool throttle) {
     atomic_store(&g_stop, false);
     atomic_store(&g_throttle, throttle);
     atomic_store(&g_locks, 0);
-    atomic_store(&g_sleeps, 0);
-    pthread_mutex_lock(&g_q);
-    g_jobs = 100;
-    pthread_mutex_unlock(&g_q);
+    atomic_store(&g_parks, 0);
+    atomic_store(&g_lat_ns, 0);
+    atomic_store(&g_taken, 0);
+    g_posted = g_next = 0;
     const double c0 = cpu_s();
-    pthread_t t[4];
+    pthread_t t[4], p;
     for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, poller, NULL);
-    const struct timespec d = {ms / 1000, (long)(ms % 1000) * 1000000L};
-    nanosleep(&d, NULL);
+    pthread_create(&p, NULL, producer, NULL);
+    pthread_join(p, NULL);
+    usleep(5000);
     atomic_store(&g_stop, true);
     for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
-    *left = g_jobs;
-    *locks = atomic_load(&g_locks);
-    *sleeps = atomic_load(&g_sleeps);
-    return cpu_s() - c0;
+    RunResult r = {cpu_s() - c0, 0, atomic_load(&g_locks), atomic_load(&g_parks), atomic_load(&g_taken)};
+    r.lat_us = r.taken ? atomic_load(&g_lat_ns) / 1000.0 / r.taken : 0;
+    return r;
 }
 
 static void case_threads(void) {
-    int left_off, left_on;
-    unsigned long locks_off, locks_on, sleeps_off, sleeps_on;
-    const double off = run_pollers(false, 300, &left_off, &locks_off, &sleeps_off);
-    const double on = run_pollers(true, 300, &left_on, &locks_on, &sleeps_on);
-    printf("threads: off %.3f s CPU, %lu locks; on %.3f s CPU, %lu locks, %lu sleeps; jobs left %d / %d\n", off,
-           locks_off, on, locks_on, sleeps_on, left_off, left_on);
-    CHECK(left_off == 0 && left_on == 0, "all jobs taken (off %d, on %d)", left_off, left_on);
-    CHECK(sleeps_off == 0, "no sleeps with the throttle off");
-    CHECK(sleeps_on > 0, "the throttle slept");
-    CHECK(on < off * 0.5, "the throttle at least halves the pollers' CPU (off %.3f on %.3f)", off, on);
-    CHECK(locks_on * 10 < locks_off, "and cuts the lock rate by 10x or more");
+    const RunResult off = run_pollers(false), on = run_pollers(true);
+    printf("threads: off %.3f s CPU, %lu locks, pickup %.1f us; on %.3f s CPU, %lu locks, %lu parks, pickup %.1f us; "
+           "taken %lu / %lu\n", off.cpu, off.locks, off.lat_us, on.cpu, on.locks, on.parks, on.lat_us, off.taken, on.taken);
+    CHECK(off.taken == 1000 && on.taken == 1000, "all jobs taken (off %lu, on %lu)", off.taken, on.taken);
+    CHECK(on.parks > 0, "the throttle parked");
+    CHECK(on.locks * 10 < off.locks, "the throttle cuts the lock rate by 10x or more");
+    CHECK(on.cpu < off.cpu * 0.6, "the throttle cuts the pollers' CPU (off %.3f on %.3f)", off.cpu, on.cpu);
+    CHECK(on.lat_us < 150.0, "a posted job is picked up within 150 us on average (%.1f us; the park is 500 us)", on.lat_us);
 }
 
 int main(int argc, char **argv) {
@@ -191,6 +268,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "gap-disarms")) case_gap_disarms();
     else if (!strcmp(c, "other-mutex")) case_other_mutex();
     else if (!strcmp(c, "first-lock")) case_first_lock();
+    else if (!strcmp(c, "should-wake")) case_should_wake();
+    else if (!strcmp(c, "park")) case_park();
     else if (!strcmp(c, "threads")) case_threads();
     else { printf("FAIL unknown case %s\n", c); return 2; }
     if (g_fail) return 1;

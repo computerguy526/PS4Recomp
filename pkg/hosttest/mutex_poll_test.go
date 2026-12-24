@@ -9,5 +9,5 @@ import "testing"
 // single thread relocking its own mutex is never slowed, and four real polling threads with and without it.
 func TestMutexPoll(t *testing.T) {
 	bin := buildHostCFlags(t, "mutex_poll", []string{"-I../runtime/kernel/sync"})
-	runHostCases(t, bin, []string{"poll-arms", "uncontended-never", "gap-disarms", "other-mutex", "first-lock", "threads"})
+	runHostCases(t, bin, []string{"poll-arms", "uncontended-never", "gap-disarms", "other-mutex", "first-lock", "should-wake", "park", "threads"})
 }
