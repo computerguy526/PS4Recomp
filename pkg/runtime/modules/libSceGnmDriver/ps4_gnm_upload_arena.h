@@ -44,6 +44,12 @@ struct UploadArena {
     // PS4_GNM_OOM_GUARD: false refuses a new buffer of `size` bytes (the Alloc fails); unset: all are made
     bool (*admit)(size_t size) = nullptr;
 
+    // PS4_GNM_ARENA_CAP: false refuses the buffer a request needs (the Alloc fails), new or kept, chunk or a
+    // large one of its own. inflight: the bytes of the arena's buffers handed out to the command buffer being
+    // recorded and those not yet back from their command buffer (Recycle), of all sizes.
+    bool (*admit_buf)(size_t size, bool big, uint64_t inflight) = nullptr;
+    std::atomic<uint64_t> inflight{0};
+
     // PS4_GNM_OOM_PROBE: every request, with its call site; unset: nothing
     void (*note)(size_t size, int line, const char* fn) = nullptr;
 
@@ -65,6 +71,7 @@ struct UploadArena {
         }
         id<MTLBuffer> b = nil;
         const bool big = size > kChunk;
+        if (admit_buf && !admit_buf(big ? size : kChunk, big, inflight.load(std::memory_order_relaxed))) return false;
         {
             std::lock_guard<std::mutex> lk(free_mu);
             if (!big && !free_list.empty()) {
@@ -86,10 +93,11 @@ struct UploadArena {
         if (!b) {
             if (admit && !admit(size)) return false;
             b = [dev newBufferWithLength:std::max(size, kChunk) options:MTLResourceStorageModeShared];
-            if (b) ++made, made_bytes += b.length;
+            if (b) ++made, made_bytes += b.length, b.label = big ? @"gnm upload arena (large)" : @"gnm upload arena";
             if (b && on_new) on_new(b);
         }
         if (!b) return false;
+        inflight.fetch_add(b.length, std::memory_order_relaxed);
         uint8_t* const p = (uint8_t*)b.contents;
         // a large one goes before the chunk being filled, which goes on being filled
         cur.insert(big && !cur.empty() ? cur.end() - 1 : cur.end(), Chunk{b, size, b.length, p});
@@ -108,6 +116,7 @@ struct UploadArena {
     }
     // The end of a command buffer that had this chunk. False: not kept.
     bool Recycle(id<MTLBuffer> b) { // free_mu held
+        inflight.fetch_sub(b.length, std::memory_order_relaxed);
         const size_t n = keep.load(std::memory_order_relaxed);
         if (b.length > kChunk) {
             size_t held = b.length;

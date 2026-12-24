@@ -156,6 +156,89 @@ static void test_probe(void) {
     CHECK(s_size == 5 * MiB && s_line == here);
 }
 
+// PS4_GNM_ARENA_CAP (ps4/sotc-runaway): the bounds, then the arena's in-flight count and its hook
+static void test_arena_cap(void) {
+    ps4_arena_cap c;
+    ps4_arena_cap_init(&c, NULL, NULL, NULL);
+    CHECK(!c.on);
+    ps4_arena_cap_init(&c, "0", "64", "64");
+    CHECK(!c.on);
+    ps4_arena_cap_init(&c, "1", NULL, "junk");
+    CHECK(c.on && c.frame_bytes == 256 * MiB && c.inflight_bytes == 1024 * MiB);
+    ps4_arena_cap_init(&c, "1", "0", "100");
+    CHECK(c.frame_bytes == 0 && c.inflight_bytes == 100 * MiB);
+
+    ps4_capture_window w = {};
+    ps4_arena_cap off = {};
+    CHECK(ps4_arena_admit(&off, &w, 1, S, 64 * GiB, 1, 64 * GiB, 64 * GiB, 5461 * MiB)); // off: everything
+    ps4_arena_cap_init(&c, "1", NULL, NULL);
+    const uint64_t ws = 5461 * MiB, ch = 4 * MiB;
+    // chunks: only the in-flight bound
+    CHECK(ps4_arena_admit(&c, &w, 1, S, ch, 0, 1020 * MiB, 9 * GiB, ws));
+    CHECK(!ps4_arena_admit(&c, &w, 1, S, ch, 0, 1021 * MiB, 0, ws));
+    CHECK(w.used == 0); // chunks are not counted in the frame's large bytes
+    // large: 256 MiB a frame (the SotC runaway asked several GiB per second in captures)
+    for (int i = 0; i < 4; ++i) CHECK(ps4_arena_admit(&c, &w, 1, S, 64 * MiB, 1, 0, 2 * GiB, ws));
+    CHECK(!ps4_arena_admit(&c, &w, 1, S, 5 * MiB, 1, 0, 2 * GiB, ws));
+    CHECK(ps4_arena_admit(&c, &w, 2, S, 5 * MiB, 1, 0, 2 * GiB, ws));        // a new frame
+    CHECK(ps4_arena_admit(&c, &w, 2, S + S, 200 * MiB, 1, 0, 2 * GiB, ws)); // 1 s without a frame
+    CHECK(!ps4_arena_admit(&c, &w, 3, 3 * S, 257 * MiB, 1, 0, 0, ws));      // over the frame alone
+    CHECK(!ps4_arena_admit(&c, &w, 4, 4 * S, 8 * MiB, 1, 0, ws - 4 * MiB, ws)); // past the working-set limit
+    CHECK(ps4_arena_admit(&c, &w, 4, 4 * S, 8 * MiB, 1, 0, ws - 8 * MiB, ws));
+    CHECK(ps4_arena_admit(&c, &w, 5, 5 * S, 8 * MiB, 1, 0, 64 * GiB, 0));     // limit unknown
+    CHECK(!ps4_arena_admit(&c, &w, 6, 6 * S, 8 * MiB, 1, 1020 * MiB, 0, ws)); // in flight
+
+    // the arena: no device, so a refused buffer is all that can be shown without one
+    static uint64_t s_inflight;
+    static int s_big, s_calls;
+    ps4draw::UploadArena arena;
+    arena.admit_buf = +[](size_t, bool big, uint64_t inflight) {
+        s_calls++;
+        s_big = big;
+        s_inflight = inflight;
+        return false;
+    };
+    id<MTLBuffer> b = nil;
+    size_t off_ = 0;
+    void *p = NULL;
+    CHECK(!arena.Alloc(nil, 100, 16, &b, &off_, &p) && s_calls == 1 && !s_big && s_inflight == 0);
+    CHECK(!arena.Alloc(nil, 5 * MiB, 16, &b, &off_, &p) && s_calls == 2 && s_big);
+    CHECK(arena.cur.empty() && !arena.made && arena.inflight.load() == 0);
+
+    // with a device (any Mac has one; the buffers are never used by a GPU): in flight from the hand-out to Recycle
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) return;
+    ps4draw::UploadArena a2;
+    a2.admit_buf = +[](size_t size, bool big, uint64_t inflight) {
+        static ps4_arena_cap cap = {1, 0, 12ull << 20};
+        static ps4_capture_window win = {};
+        return ps4_arena_admit(&cap, &win, 0, 0, size, big, inflight, 0, 0) != 0;
+    };
+    CHECK(a2.Alloc(dev, 100, 16, &b, &off_, &p) && a2.inflight.load() == 4 * MiB);
+    CHECK(a2.Alloc(dev, 200, 16, &b, &off_, &p) && a2.inflight.load() == 4 * MiB); // same chunk
+    CHECK(a2.Alloc(dev, 6 * MiB, 16, &b, &off_, &p) && a2.inflight.load() == 10 * MiB);
+    CHECK(!a2.Alloc(dev, 4 * MiB, 16, &b, &off_, &p)); // a new chunk would make 14 MiB > 12
+    std::vector<id<MTLBuffer>> held;
+    a2.Take(&held);
+    CHECK(held.size() == 2 && a2.inflight.load() == 10 * MiB); // committed, not completed
+    {
+        std::lock_guard<std::mutex> lk(a2.free_mu);
+        for (id<MTLBuffer> x : held) a2.Recycle(x);
+    }
+    CHECK(a2.inflight.load() == 0);
+    CHECK(a2.Alloc(dev, 3 * MiB, 16, &b, &off_, &p) && a2.inflight.load() == 4 * MiB); // a kept chunk counts again
+}
+
+// The crash exit's hold of the encoder (encq::HoldForCrashExit): only after a crash, not by a thread that owns the
+// encoder's state, not with PS4_GNM_EXIT_HOLD=0.
+static void test_exit_hold(void) {
+    CHECK(!ps4_gnm_exit_hold_due(0, NULL, 0));
+    CHECK(ps4_gnm_exit_hold_due(1, NULL, 0));
+    CHECK(ps4_gnm_exit_hold_due(1, "1", 0));
+    CHECK(!ps4_gnm_exit_hold_due(1, "0", 0));
+    CHECK(!ps4_gnm_exit_hold_due(1, NULL, 1));
+}
+
 int main(void) {
     test_words();
     test_error_kind();
@@ -163,6 +246,8 @@ int main(void) {
     test_capture_cap();
     test_refuse_and_arena();
     test_probe();
+    test_arena_cap();
+    test_exit_hold();
     if (fails) return fprintf(stderr, "oomguard_unit: %d failures\n", fails), 1;
     puts("oomguard_unit: ok");
     return 0;

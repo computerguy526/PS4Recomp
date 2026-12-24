@@ -272,6 +272,30 @@ int ps4_capture_admit(ps4_capture_window *w, const ps4_oomguard *g, uint64_t fra
 // 1 when a new device buffer of `bytes` must not be made.
 int ps4_oomguard_refuse(const ps4_oomguard *g, uint64_t charged, uint64_t bytes);
 
+// ---- upload arena cap (PS4_GNM_ARENA_CAP=1, default off) ----
+// The upload arena's buffers (4 MiB chunks, and a buffer of its own for a request over 4 MiB) are held until their
+// command buffer completes. With the cap, a buffer a request needs is admitted against: the arena's buffers in
+// flight (PS4_GNM_ARENA_INFLIGHT_MB, default 1024; chunks and large ones), and for a large one also the frame's
+// large-request bytes (PS4_GNM_ARENA_FRAME_MB, default 256) and the device's working-set limit
+// (recommendedMaxWorkingSetSize). A refused buffer fails its Alloc: the draw is skipped (SkipReason::Arena)
+// instead of device memory running away (SotC 8 GB after out-of-memory failures). "0" = that bound off.
+typedef struct ps4_arena_cap {
+    int on;
+    uint64_t frame_bytes, inflight_bytes; // 0 = no bound
+} ps4_arena_cap;
+void ps4_arena_cap_init(ps4_arena_cap *c, const char *word, const char *frame_mb, const char *inflight_mb);
+// 1 (a large one counted in the window) when the buffer may be handed out. size: the buffer's bytes (a chunk's for a
+// small request); inflight: the arena's bytes in flight; device_bytes / workset_bytes: currentAllocatedSize and
+// recommendedMaxWorkingSetSize (workset 0 = no bound). The window is ps4_capture_admit's (a new frame, or 1 s
+// without one, starts it empty).
+int ps4_arena_admit(const ps4_arena_cap *c, ps4_capture_window *w, uint64_t frame, uint64_t now_ns, uint64_t size,
+                    int big, uint64_t inflight, uint64_t device_bytes, uint64_t workset_bytes);
+
+// ---- exit after a crash (encq::HoldForCrashExit) ----
+// 1 when the exit thread must take the encoder's state before the exit handlers go on: only after a crash,
+// not when this thread owns it already (owned_depth > 0), not with word "0" (PS4_GNM_EXIT_HOLD=0).
+int ps4_gnm_exit_hold_due(int crashing, const char *word, int owned_depth);
+
 // ---- GPU out-of-memory probe (PS4_GNM_OOM_PROBE=1, default off; log only) ----
 // What a command buffer held, carried with its completion record.
 typedef struct ps4_oomprobe_cb {

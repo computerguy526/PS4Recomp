@@ -486,7 +486,32 @@ void ServiceLoop() {
     }
 }
 
+// Exit handler for the crash handler's exit(1) (registered by Start, so it runs before ReleaseBackend and
+// before this file's globals are destroyed): the exit thread takes the encoder's state and keeps it, so the
+// encoder thread and the guest memory service thread stop at their next chunk of work instead of encoding on
+// while static destruction runs (a GNM Encoder fault in ApplyDepthGuestWrites walking the destroyed
+// g_dgw_targets, then "mutex lock failed", SotC 8 GB oomg3). A thread that owns the state already (it crashed in
+// encoder work) has nothing to wait for. An encoder that does not stop within 2 s (blocked in a GPU wait) means
+// ending without the remaining exit handlers. Not for a normal exit: ReleaseBackend drains the encoder there.
+// PS4_GNM_EXIT_HOLD=0 turns it off.
+void HoldForCrashExit() {
+    const char* w = getenv("PS4_GNM_EXIT_HOLD");
+    if (!ps4_gnm_exit_hold_due(ps4_host_crashing(), w, t_depth)) return;
+    for (int i = 0; i < 400; ++i) {
+        if (state_mu.try_lock()) {
+            t_depth = 1; // kept: never unlocked
+            return;
+        }
+        usleep(5000);
+    }
+    fprintf(stderr, "[gnm-draw] exit after a crash: the encoder did not stop within 2 s; ending without the exit "
+                    "handlers\n");
+    fflush(stderr);
+    _exit(1);
+}
+
 void Start() {
+    atexit(HoldForCrashExit);
     std::thread(ServiceLoop).detach();
     if (getenv("PS4_GNM_SYNC_ENCODE")) {
         fprintf(stderr, "[gnm-draw] encoder thread disabled (PS4_GNM_SYNC_ENCODE)\n");
@@ -2015,8 +2040,36 @@ void ProbePeriodic() {
     }
     char text[1600];
     const int used = ps4_oomprobe_site_format(text, sizeof(text), sites, 10);
+    const uint64_t dev = g_probe.dev.currentAllocatedSize;
     fprintf(stderr, "[gnm-oomprobe] arena since the last line (%d sites): %s; device %llu MiB\n", used, text,
-            (unsigned long long)(g_probe.dev.currentAllocatedSize >> 20));
+            (unsigned long long)(dev >> 20));
+    // where the device memory is (ps4/sotc-runaway): the residency classes, the arena's buffers in flight, and
+    // past the working-set limit the largest resident allocations (first 6 such lines)
+    GnmResidencyProbe r{};
+    GnmBackend* be = g_hook_be.load(std::memory_order_acquire);
+    static int tops = 0;
+    const bool over = dev > g_probe.dev.recommendedMaxWorkingSetSize, top = over && tops < 6;
+    if (be && be->ProbeResidency(&r, top)) {
+        ps4_gpumem_sample w{};
+        ps4_gpumem_windows_read(&g_mem.wins, &w);
+        fprintf(stderr, "[gnm-oomprobe] device %llu MiB: resident guest %llu MiB/%llu, textures %llu MiB/%llu, built-ins "
+                        "%llu MiB/%llu; no-copy %llu MiB over %llu MiB; arena made %llu (%llu MiB), arena in flight %llu "
+                        "MiB, buffers in flight %llu (%llu MiB); outside the sets %lld MiB\n",
+                (unsigned long long)(dev >> 20), (unsigned long long)(r.bytes[0] >> 20), (unsigned long long)r.count[0],
+                (unsigned long long)(r.bytes[1] >> 20), (unsigned long long)r.count[1],
+                (unsigned long long)(r.bytes[2] >> 20), (unsigned long long)r.count[2],
+                (unsigned long long)(w.nocopy_sum >> 20), (unsigned long long)(w.nocopy_distinct >> 20),
+                (unsigned long long)S.arena.made, (unsigned long long)(S.arena.made_bytes >> 20),
+                (unsigned long long)(S.arena.inflight.load() >> 20), (unsigned long long)g_probe.in_flight.load(),
+                (unsigned long long)(g_probe.in_flight_bytes.load() >> 20),
+                (long long)(((int64_t)dev - (int64_t)(r.bytes[0] + r.bytes[1] + r.bytes[2])) >> 20));
+        if (top) {
+            ++tops;
+            for (int i = 0; i < GnmResidencyProbe::kTop && r.top_bytes[i]; ++i)
+                fprintf(stderr, "[gnm-oomprobe]   resident #%d %llu MiB %s\n", i + 1,
+                        (unsigned long long)(r.top_bytes[i] >> 20), r.top_label[i]);
+        }
+    }
     ProbeSummary();
 }
 
@@ -2099,6 +2152,31 @@ bool OomAdmitBuffer(uint64_t size) {
     return false;
 }
 
+// PS4_GNM_ARENA_CAP=1 (ps4_gnm_membudget.h): the bounds on upload-arena requests over 4 MiB. Encoder state but
+// the counters (atomics: the exit summary reads them).
+struct ArenaCap {
+    ps4_arena_cap cap{};
+    ps4_capture_window win{};
+    uint64_t workset = 0; // recommendedMaxWorkingSetSize
+    std::atomic<uint64_t> refused{0}, refused_bytes{0};
+};
+ArenaCap& g_arena_cap = *new ArenaCap; // never destroyed: the exit summary reads it
+
+bool ArenaAdmitBuf(size_t size, bool big, uint64_t inflight) {
+    const uint64_t dev = big && g_arena_cap.workset && S.dev ? (uint64_t)S.dev.currentAllocatedSize : 0;
+    if (ps4_arena_admit(&g_arena_cap.cap, &g_arena_cap.win, S.present_idx, clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+                        size, big, inflight, dev, g_arena_cap.workset))
+        return true;
+    const uint64_t n = g_arena_cap.refused.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_arena_cap.refused_bytes.fetch_add(size, std::memory_order_relaxed);
+    if (ps4_gpumem_oom_log_due(n))
+        fprintf(stderr, "[gnm-mem] upload arena cap: a %s%.1f MiB buffer refused (%llu so far; large this frame %.0f MiB, "
+                        "in flight %.0f MiB, device %.0f MiB)\n",
+                big ? "large " : "", size / 1048576.0, (unsigned long long)n, g_arena_cap.win.used / 1048576.0, inflight / 1048576.0,
+                dev / 1048576.0);
+    return false;
+}
+
 void StartGpuMemSampler(uint64_t mem_size) {
     // PS4_LOW_MEMORY=1|auto: defaults for 8 GB Macs; the explicit words below still win (ps4_gnm_membudget.h)
     ps4_lowmem_preset low{};
@@ -2152,6 +2230,21 @@ void StartGpuMemSampler(uint64_t mem_size) {
                         "refused above %llu MiB charged\n",
                 (unsigned long long)(g_mem.oom.capture_frame_bytes >> 20),
                 (unsigned long long)(g_mem.oom.refuse_charged >> 20));
+    }
+    ps4_arena_cap_init(&g_arena_cap.cap, getenv("PS4_GNM_ARENA_CAP"), getenv("PS4_GNM_ARENA_FRAME_MB"),
+                       getenv("PS4_GNM_ARENA_INFLIGHT_MB"));
+    if (g_arena_cap.cap.on) {
+        g_arena_cap.workset = S.dev ? (uint64_t)S.dev.recommendedMaxWorkingSetSize : 0;
+        S.arena.admit_buf = ArenaAdmitBuf;
+        fprintf(stderr, "[gnm-mem] upload arena cap on (PS4_GNM_ARENA_CAP=1): arena buffers %llu MiB in flight at most; "
+                        "requests over 4 MiB %llu MiB a frame, none past the working-set limit %llu MiB (0 = no bound)\n",
+                (unsigned long long)(g_arena_cap.cap.inflight_bytes >> 20),
+                (unsigned long long)(g_arena_cap.cap.frame_bytes >> 20),
+                (unsigned long long)(g_arena_cap.workset >> 20));
+        atexit(+[] {
+            fprintf(stderr, "[gnm-mem] upload arena cap: %llu buffers refused (%.1f GiB)\n",
+                    (unsigned long long)g_arena_cap.refused.load(), g_arena_cap.refused_bytes.load() / 1073741824.0);
+        });
     }
     if (const char* e = getenv("PS4_GNM_OOM_PROBE"); e && strcmp(e, "1") == 0) {
         g_probe.on = true;

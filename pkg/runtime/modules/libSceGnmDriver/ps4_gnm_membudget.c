@@ -510,6 +510,41 @@ int ps4_oomguard_refuse(const ps4_oomguard *g, uint64_t charged, uint64_t bytes)
     return g->on && g->refuse_charged && bytes > PS4_GNM_OOM_REFUSE_BYTES && charged > g->refuse_charged;
 }
 
+static uint64_t arena_mb(const char *v, uint64_t dflt) {
+    if (v && v[0] == '0' && v[1] == 0) return 0;
+    const uint64_t mb = parse_u64(v);
+    return mb && mb <= (UINT64_MAX >> 20) ? mb << 20 : dflt << 20;
+}
+
+void ps4_arena_cap_init(ps4_arena_cap *c, const char *word, const char *frame_mb, const char *inflight_mb) {
+    memset(c, 0, sizeof(*c));
+    if (!word || strcmp(word, "1") != 0) return;
+    c->on = 1;
+    c->frame_bytes = arena_mb(frame_mb, 256);
+    c->inflight_bytes = arena_mb(inflight_mb, 1024);
+}
+
+int ps4_arena_admit(const ps4_arena_cap *c, ps4_capture_window *w, uint64_t frame, uint64_t now_ns, uint64_t size,
+                    int big, uint64_t inflight, uint64_t device_bytes, uint64_t workset_bytes) {
+    if (!c->on) return 1;
+    if (c->inflight_bytes && (size > c->inflight_bytes || inflight > c->inflight_bytes - size)) return 0;
+    if (!big) return 1;
+    if (frame != w->frame || now_ns - w->start_ns >= 1000000000ull) {
+        w->frame = frame;
+        w->start_ns = now_ns;
+        w->used = 0;
+    }
+    if (c->frame_bytes && (size > c->frame_bytes || w->used > c->frame_bytes - size)) return 0;
+    if (workset_bytes && (size > workset_bytes || device_bytes > workset_bytes - size)) return 0;
+    w->used += size;
+    return 1;
+}
+
+int ps4_gnm_exit_hold_due(int crashing, const char *word, int owned_depth) {
+    if (!crashing || owned_depth > 0) return 0;
+    return !(word && strcmp(word, "0") == 0);
+}
+
 void ps4_oomprobe_stats_init(ps4_oomprobe_stats *s) {
     memset(s, 0, sizeof(*s));
     s->min_failed_groups = UINT64_MAX;
