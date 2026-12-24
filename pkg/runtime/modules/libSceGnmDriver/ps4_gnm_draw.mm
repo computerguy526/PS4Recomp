@@ -510,6 +510,19 @@ void HoldForCrashExit() {
     _exit(1);
 }
 
+// Exit handler registered at the start of Init, before ReleaseBackend's and HoldForCrashExit's, so after a crash it
+// runs after them: the process ends there (_exit), without static destruction. Other threads than the encoder
+// (the queue wait thread that did not end, completion and sampler threads) still lock this file's and the
+// command processor's mutexes, and a destroyed one aborts ("mutex lock failed: Invalid argument", SotC 8 GB
+// srun2b after HoldForCrashExit held the encoder). Handlers registered before Init (the log's drain, audio dumps)
+// are skipped; the crash handler drained the log already. PS4_GNM_EXIT_HOLD=0 turns it off with the hold.
+void EndAfterCrashExit() {
+    if (!ps4_gnm_exit_hold_due(ps4_host_crashing(), getenv("PS4_GNM_EXIT_HOLD"), 0)) return;
+    fprintf(stderr, "[gnm-draw] exit after a crash: ending after the renderer's exit handlers (no static destruction)\n");
+    fflush(NULL);
+    _exit(1);
+}
+
 void Start() {
     atexit(HoldForCrashExit);
     std::thread(ServiceLoop).detach();
@@ -14813,6 +14826,7 @@ void ReleaseBackend();
 bool Init(GuestContext* ctx) {
     if (S.init_tried) return S.enabled.load(std::memory_order_acquire);
     S.init_tried = true;
+    atexit(encq::EndAfterCrashExit);
     g_gpu_opt.Init(getenv("PS4_GNM_GPU_OPT"), getenv("PS4_GNM_GPU_AB"));
     const char* e = getenv("PS4_GNM_METAL_DRAW");
     if (e && strcmp(e, "0") == 0) {
