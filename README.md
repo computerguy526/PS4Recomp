@@ -406,9 +406,10 @@ These are single runs, not averages.
 
 `PS4_8GB=1 ./scripts/play.sh <TITLE_ID> build` adds `profiles/8gb/<TITLE_ID>.env` (`CUSA08034` and `CUSA02299`) to the
 title profile: a smaller GPU budget and texture cache, slightly softer large textures, evicted textures kept as purgeable
-memory, MetalFX output at the game's resolution instead of 4K, and for `CUSA08034` the game's 1600x900 mode. Off by default;
-on a Mac with 8 GB or less `scripts/play.sh` prints a hint. It was measured on a 24 GB Mac with a memory-limited simulator
-(about 4.5 GB left for the game), not on a real 8 GB Mac; see CHANGELOG.md (mac-1.1.3) for the numbers.
+memory, MetalFX output at the game's resolution instead of 4K; for `CUSA08034` the game's smaller render set made at
+1280x720, a 30 fps cap and the memory words of mac-1.1.4; for `CUSA02299` the compute tessellator once the mesh tessellator
+runs out of memory. Off by default; on a Mac with 8 GB or less `scripts/play.sh` prints a hint. Measured on a 24 GB Mac with
+a memory-limited simulator (mac-1.1.3) and on an 8 GB M2 (mac-1.1.4); see CHANGELOG.md for the numbers.
 
 ### Second title: CUSA02299
 

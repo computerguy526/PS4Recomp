@@ -4,28 +4,49 @@ Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nig
 
 ## mac-1.1.4 (2026-12-24)
 
-- **Shipped shader lists extended.** `CUSA02299`: 57 shaders and 128 pipelines that later runs met are added, so the
-  preparation before play covers them. `CUSA08034`: the shader and pipeline of the 8 GB mode's 1600x900 path are added
-  (mac-1.1.3 compiled them during the first play session). A changed list makes an existing cache prepare the new
-  entries once.
-- **New opt-in words for 8 GB Macs. All are off by default and no profile sets them**, including the 8 GB mode
-  profiles. To try one, put it in front of the launch command. Measured on an 8 GB M2 with `PS4_8GB=1`, one or two runs
-  per setting:
-  - `CUSA08034`: `PS4_GNM_NOCOPY_DEDUP=1 PS4_GNM_ARENA_CAP=1`. Without them the GPU runs out of memory after Continue
-    on this Mac and the game does not get through. With them: no failed command buffers in two runs of about 5.5 minutes
-    past Continue, at about 14.5 fps.
-  - `CUSA08034`: `PS4_MUTEX_POLL_US=200` makes the game's idle job threads wait for a release instead of spinning.
-    With the two words above: process CPU 461 % to 141 %, 13.6 to 14.7 frames a second, game speed 1.00.
-  - `CUSA02299`: `PS4_GNM_TESS=auto PS4_GNM_TESS_BATCH_KERNELS=1 PS4_GNM_TESS_FIT=1`. On this Mac the mesh-shader
-    tessellator fails out of memory and drops the Times Square fire and smoke; `auto` switches to the compute
-    tessellator at the first failure. Failed command buffers 4,515 to 2 and the effects are drawn; median frame interval
-    51-53 ms (53 ms before), 95th percentile 71-77 ms (67 ms before).
-- **Diagnostics, off by default:** `PS4_GNM_OOM_PROBE=1` logs what a command buffer that failed out of memory held;
-  `PS4_GNM_OOM_GUARD=1` reacts to such failures.
-- **Exit after a crash** now ends after the renderer's exit handlers, without running static destructors
-  (`PS4_GNM_EXIT_HOLD=0` turns off the wait for the encoder).
-- **Known limit:** `CUSA02299`: in the empty-cache check for this release, the preparation compiled nothing while playing,
-  but the next session compiled 2 render pipelines during play (1 draw skipped).
+- **`CUSA08034`: 30 fps cap in the default profile** (`PS4_FLIP_RATE_MIN=1`).
+- **8 GB mode (`PS4_8GB=1`, still off by default) gets profile settings for both titles.** Measured on an 8 GB M2,
+  one or two runs per setting:
+  - `CUSA08034`: `PS4_GNM_NOCOPY_DEDUP=1 PS4_GNM_ARENA_CAP=1 PS4_MUTEX_POLL_US=200`, the 30 fps cap and the new
+    `PS4_GAME_RES=720` (below). Without the first two the GPU ran out of memory after Continue on this Mac; with them,
+    0 failed command buffers in two runs of about 5.5 minutes past Continue. `PS4_MUTEX_POLL_US=200` makes the game's
+    idle job threads wait for a release instead of spinning (process CPU 461 % to 141 %, game speed 1.00).
+  - `CUSA08034`: **1280x720 render** (`PS4_GAME_RES=720`): the game's own 900p set is made at 1280x720 (checked: the
+    code and its size table must match exactly, else nothing is written). HUD and UI stay at 1080p; the game's last draw
+    scales the scene. In the shrine: 15.1-15.4 to 17.5-17.7 fps, GPU 55 to 46 ms a frame (one run each).
+  - `CUSA02299`: `PS4_GNM_TESS=auto PS4_GNM_TESS_BATCH_KERNELS=1 PS4_GNM_TESS_FIT=1`. The mesh-shader tessellator runs
+    out of memory on this Mac and dropped the Times Square fire and smoke; `auto` switches to the compute tessellator at
+    the first such failure (that one or two command buffers fail is expected), and the effects are drawn.
+  - **Out-of-memory fix for low-memory mode:** idle times now follow an activity clock, so a long frame (a scene load,
+    a live compile) no longer makes every no-copy window look idle at once (`PS4_GNM_IDLE_STALL_MS`, 250 ms in
+    low-memory mode, 0 = old behaviour elsewhere). This is what made `CUSA08034` fail out of memory in 8 GB mode.
+- **`PS4_GNM_TESS_MULTI`** (compute tessellator only): the count / offsets / emit kernels of a batch run as 3 dispatches
+  instead of 3 per draw. Outputs byte-identical (unit test + one real frame). 8 GB M2: encoder CPU 5 to 8 ms a frame
+  lower; frame rate unchanged where the GPU is the limit.
+  On in the title profile (it acts only when the compute tessellator runs, so in 8 GB mode after the switch):
+  three 8 GB M2 runs of this build ran 528,000-579,000 tessellated draws through it each, with no GPU fault.
+- **Fixes:**
+  - GPU page faults on 8 GB Macs: a Metal 4 argument-table slot could keep the id of a texture that had been freed;
+    each slot now keeps its texture alive until the slot is rebound.
+  - A recorded tessellation pipeline is now used by every draw that needs it; before, a second draw built its own
+    copy during a frame (the stutter the release check saw in 8 GB mode).
+  - A render target's alias copy now gets one view per texture swizzle (it reused the first one's).
+- **Shipped shader lists extended.** `CUSA02299`: shaders and pipelines met by later runs on the laptop and the 8 GB
+  M2 (now 2,216 shaders, 4,275 pipelines). `CUSA08034`: the shader and pipeline of the 8 GB mode's smaller path. A
+  changed list makes an existing cache prepare the new entries once.
+- **New words, off by default:** `PS4_GAME_RES=720` (above); gated patches (`ps4-recomp build --gated-patches`,
+  `PS4_GUEST_PATCH=<name>`): an instruction replacement chosen at start, listed as guest address + hash of the original
+  instruction + new value (no game bytes); `PS4_GNM_SCENE_SIZE=1`, `PS4_GNM_TESS_DUMP`, `PS4_GNM_TESS_CHECK=1`,
+  `PS4_GNM_OOM_PROBE=1`, `PS4_GNM_OOM_GUARD=1`, `PS4_GNM_EVICT_LOG=1` (diagnostics).
+- **Exit after a crash** now ends after the renderer's exit handlers, without running static destructors.
+- **Release checks** (empty cache, player path, this build): both titles, default and 8 GB mode: the
+  preparation before play reaches 100 %, and the play session after it has 0 live compiles, 0 skipped draws, 0
+  pipelines made in a frame and 0 failed command buffers. On the 8 GB M2 (three `CUSA02299` runs in 8 GB mode): 0 GPU
+  faults; the only failed command buffers were the one or two expected at `auto`'s switch to the compute tessellator.
+- **Known limits:** `CUSA02299` 8 GB mode: a 1280x720 dynamic-resolution floor exists (`PS4_GUEST_PATCH=drs720`) but is
+  **not** turned on: with it, some reds render blue.
+  `CUSA02299` 8 GB mode on an 8 GB M2: routes that go further than our test route can still meet a few shaders that
+  are not in the shipped list yet (the first-start run of this check compiled 4 while playing and skipped 2 draws meanwhile; they are cached after that).
 - No game content is included.
 
 ## mac-1.1.3 (2026-12-22)
