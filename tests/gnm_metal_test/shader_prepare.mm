@@ -196,6 +196,23 @@ void TestPipelines(const char* dir) {
     Check(keep.compute.count(compute_hash) == 1 && keep.compute[compute_hash] != nil, "the compute object is kept");
     Check(keep.Size() == 2, "only the two archived pipelines have objects");
     Check(keep.compute[compute_hash].maxTotalThreadsPerThreadgroup <= 64, "the compute object has the key's threads per group");
+    // the threads hint (PS4_GNM_CS_THREADS on M1/M2, ps4_gnm_cs_threads.h): the archive of the unhinted pipeline does not
+    // count; the preparation builds the hinted one under its own hash, then it is there
+    namespace ct = ps4gnm_cs_threads;
+    Check(ct::Configure("1024", "all", true, false, "test"), "hint on");
+    const uint64_t hinted = st::ComputeArchiveHash(cs[0], cs[1], 1024);
+    Check(!ar::Contains(hinted), "the hinted pipeline is not in the archive yet");
+    pr::Prebuilt keep2;
+    std::vector<uint64_t> built2;
+    p = pr::RunPipelines(dev, {states[1]}, 2, nullptr, &built2, nullptr, nullptr, &keep2);
+    Check(p.stored == 1 && p.present == 0 && built2.size() == 1 && built2[0] == hinted && ar::Contains(hinted),
+          "hinted pipeline built and archived under its hash");
+    Check(keep2.compute.count(hinted) == 1 && keep2.compute[hinted].maxTotalThreadsPerThreadgroup > 64,
+          "the hinted object fits more threads than the workgroup");
+    p = pr::RunPipelines(dev, {states[1]}, 2, nullptr, &built);
+    Check(p.present == 1 && p.stored == 0, "hinted: there already");
+    Check(!ct::Configure(nullptr, nullptr, true, false, "test"), "hint off");
+    Check(ar::Contains(compute_hash), "the unhinted pipeline stays archived");
 }
 
 // ---- A session's libraries that did not reach the store ----

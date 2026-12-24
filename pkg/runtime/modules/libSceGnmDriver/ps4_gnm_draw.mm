@@ -4715,7 +4715,7 @@ void OpenGuestRecord(const std::string& title_dir) {
     std::unordered_set<uint64_t> pipes;
     ps4gnm_prepare::ReadFile(title_dir + "/msl/pipelines.rec", &rec);
     for (const std::string& r : ps4gnm_pipeline_state::Records(rec.data(), rec.size())) {
-        pipes.insert(ps4gnm_pipeline_state::StableHash(r.data(), r.size()));
+        pipes.insert(ps4gnm_pipeline_state::ArchiveHash(r.data(), r.size()));
         uint64_t k[2];
         if (r.size() < sizeof(k)) continue;
         memcpy(k, r.data(), sizeof(k));
@@ -4728,7 +4728,7 @@ void OpenGuestRecord(const std::string& title_dir) {
     for (const auto& [abi, m] : c.texts)
         for (const ps4gnm_guest::Pipeline& p : c.pipelines)
             if (const std::string s = ps4gnm_guest::PipelineState(p, m); !s.empty())
-                pipes.insert(ps4gnm_pipeline_state::StableHash(s.data(), s.size()));
+                pipes.insert(ps4gnm_pipeline_state::ArchiveHash(s.data(), s.size()));
     fprintf(stderr, "[gnm-guest] record: %zu shaders, %zu pipelines, %zu programs (%zu damaged bytes)\n", c.shaders.size(),
             c.pipelines.size(), c.code.size(), c.damaged_bytes);
     ps4gnm_lib_store::SetProtected(std::move(h1));
@@ -5315,7 +5315,7 @@ void PreparePipelines() {
     if (!refused.empty()) {
         const std::unordered_set<uint64_t> no(refused.begin(), refused.end());
         for (size_t i = 0; i < ids.size(); ++i) // not tried again at every start
-            if (no.count(ps4gnm_pipeline_state::StableHash(states[i].data(), states[i].size()))) g_guest.SetFailed(ids[i], true);
+            if (no.count(ps4gnm_pipeline_state::ArchiveHash(states[i].data(), states[i].size()))) g_guest.SetFailed(ids[i], true);
     }
     for (uint64_t k : built)
         if (S.known_psos.insert(k).second)
@@ -15232,6 +15232,11 @@ bool Init(GuestContext* ctx) {
         // builds everything inline.
         S.async_compile = getenv("PS4_GNM_SYNC_COMPILE") == nullptr;
         if (!S.dev) return false;
+        // threads-per-threadgroup hint of guest compute pipelines on M1/M2 (ps4_gnm_cs_threads.h), before the
+        // preparation and the record name any pipeline's archive hash
+        ps4gnm_cs_threads::Configure(getenv("PS4_GNM_CS_THREADS"), getenv("PS4_GNM_CS_THREADS_GPU"),
+                                     [S.dev supportsFamily:MTLGPUFamilyApple7], [S.dev supportsFamily:MTLGPUFamilyApple9],
+                                     S.dev.name.UTF8String);
         // Compute kernels compile in the background and their dispatches wait for them on the
         // encoder thread (ps4_gnm_kernel_compile.h); PS4_GNM_SYNC_KERNELS=1 (or
         // PS4_GNM_SYNC_COMPILE=1) compiles them on the CP thread as before.
@@ -22210,7 +22215,7 @@ namespace {
 id<MTLComputePipelineState> PrebuiltCompute(uint64_t msl_hash, uint64_t wg) {
     if (S.prebuilt.compute.empty()) return nil;
     const uint64_t ck[2] = {msl_hash, wg};
-    auto it = S.prebuilt.compute.find(Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull));
+    auto it = S.prebuilt.compute.find(ps4gnm_pipeline_state::ArchiveHash(ck, sizeof(ck)));
     return it == S.prebuilt.compute.end() ? nil : it->second;
 }
 
@@ -22243,10 +22248,11 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
         }
         MTLComputePipelineDescriptor* cpd = [MTLComputePipelineDescriptor new];
         cpd.computeFunction = fn;
-        if (wg > 0 && wg <= 1024) cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)wg;
+        // the workgroup, or more on M1/M2 (PS4_GNM_CS_THREADS, ps4_gnm_cs_threads.h)
+        if (wg > 0 && wg <= 1024) cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)ps4gnm_cs_threads::Threads(msl_hash, wg);
         cpd.label = [NSString stringWithFormat:@"cs %016llx", (unsigned long long)msl_hash];
         const uint64_t ck[2] = {msl_hash, wg};
-        const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
+        const uint64_t cstable = ps4gnm_pipeline_state::ArchiveHash(ck, sizeof(ck));
         ps4gnm_pso_archive::Attach(cpd);
         if (!ps4gnm_pso_archive::Contains(cstable)) g_compile.live_compute++;
         ps4gnm_compile::Begin();
@@ -23158,13 +23164,22 @@ void DispatchEncode(DispatchRec*& rp) {
             }
             MTLComputePipelineDescriptor* cpd = [MTLComputePipelineDescriptor new];
             cpd.computeFunction = PipelineFn(cs);
-            if (wg > 0 && wg <= 1024) cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)wg;
+            // (or more on M1/M2: PS4_GNM_CS_THREADS, ps4_gnm_cs_threads.h; the dispatch still uses the workgroup)
+            const uint64_t cs_threads = ps4gnm_cs_threads::Threads(cs->msl_hash, wg);
+            if (wg > 0 && wg <= 1024) cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)cs_threads;
+            if (cs_threads != wg) {
+                char key[64];
+                snprintf(key, sizeof(key), "cs-threads-%016llx", (unsigned long long)cs->msl_hash);
+                RLog(key, "CS 0x%llx (msl %016llx): pipeline built for %llu threads per group (workgroup %llu)",
+                     (unsigned long long)addr, (unsigned long long)cs->msl_hash, (unsigned long long)cs_threads,
+                     (unsigned long long)wg);
+            }
             // Names the kernel by its MSL hash (<hash>.metal in the MSL cache) in Instruments' Shader
             // Timeline and GPU captures, which otherwise show every guest shader as "main0".
             // Binary archive lookups ignore pipeline labels.
             cpd.label = [NSString stringWithFormat:@"cs %016llx", (unsigned long long)cs->msl_hash];
             const uint64_t ck[2] = {cs->msl_hash, wg};
-            const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
+            const uint64_t cstable = ps4gnm_pipeline_state::ArchiveHash(ck, sizeof(ck));
             ps4gnm_pso_archive::Attach(cpd);
             const bool cpso_archived = ps4gnm_pso_archive::Contains(cstable);
             if (!cpso_archived) g_compile.live_compute++;

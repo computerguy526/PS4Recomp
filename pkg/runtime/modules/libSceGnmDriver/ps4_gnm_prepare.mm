@@ -306,7 +306,8 @@ bool MakeObject(id<MTLDevice> dev, const std::string& key, uint64_t hash, Functi
             if (!fn) return false;
             MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
             d.computeFunction = fn;
-            if (k[1] > 0 && k[1] <= 1024) d.maxTotalThreadsPerThreadgroup = (NSUInteger)k[1];
+            // as play builds it (the threads hint on M1/M2: ps4_gnm_cs_threads.h)
+            if (k[1] > 0 && k[1] <= 1024) d.maxTotalThreadsPerThreadgroup = (NSUInteger)ps4gnm_cs_threads::Threads(k[0], k[1]);
             if (from) d.binaryArchives = @[ from ];
             else ar::Attach(d);
             id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:d
@@ -348,7 +349,7 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     namespace st = ps4gnm_pipeline_state;
     Progress pr;
     std::vector<std::pair<const std::string*, uint64_t>> todo, all;
-    for (const std::string& s : states) all.push_back({&s, st::StableHash(s.data(), s.size())});
+    for (const std::string& s : states) all.push_back({&s, st::ArchiveHash(s.data(), s.size())});
     // Pipelines that only a closed archive file holds (PS4_GNM_PSO_BULK=2, PS4_LOW_MEMORY) are there already: their
     // objects (keep) come from their file, opened once per file and closed again; without keep nothing is to do.
     // Before this they were compiled again and archived a second time (SotC: 49 s instead of 9 s at every start).
@@ -454,7 +455,8 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
                         id<MTLFunction> fn = fns.Get(k[0], ls::kKernel);
                         missing = !fn;
                         if (fn) d.computeFunction = fn;
-                        if (k[1] > 0 && k[1] <= 1024) d.maxTotalThreadsPerThreadgroup = (NSUInteger)k[1];
+                        if (k[1] > 0 && k[1] <= 1024)
+                            d.maxTotalThreadsPerThreadgroup = (NSUInteger)ps4gnm_cs_threads::Threads(k[0], k[1]);
                         // built here first: the archive adds on one thread, from Metal's cache then
                         id<MTLComputePipelineState> cp = missing ? nil : [dev newComputePipelineStateWithDescriptor:d
                                                                                                            options:MTLPipelineOptionNone

@@ -17,6 +17,7 @@
 #include "ps4_gnm_library_store.h"
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_pipeline_state.h"
+#include "ps4_gnm_cs_threads.h"
 #include "ps4_gnm_prepare.h"
 
 int main(int argc, char** argv) {
@@ -41,6 +42,10 @@ int main(int argc, char** argv) {
         if (!pipelines.empty() && !ps4gnm_prepare::ReadFile(pipelines, &rec)) return perror(pipelines.c_str()), 1;
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return fprintf(stderr, "no Metal device\n"), 1;
+        // compute pipelines as the game builds them on this GPU (threads hint on M1/M2, ps4_gnm_cs_threads.h)
+        ps4gnm_cs_threads::Configure(getenv("PS4_GNM_CS_THREADS"), getenv("PS4_GNM_CS_THREADS_GPU"),
+                                     [dev supportsFamily:MTLGPUFamilyApple7], [dev supportsFamily:MTLGPUFamilyApple9],
+                                     dev.name.UTF8String);
         if (!ps4gnm_lib_store::Open(dev, dir, ps4gnm::ShaderCompileOptions(), (uint64_t)budget << 20)) return 1;
         const double t0 = CFAbsoluteTimeGetCurrent();
         auto line = [&](const char* what, const ps4gnm_prepare::Progress& p) {

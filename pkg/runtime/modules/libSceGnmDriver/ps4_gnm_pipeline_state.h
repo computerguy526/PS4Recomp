@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "ps4_gnm_cs_threads.h"
 #include "ps4_gnm_vertex_layout.h"
 
 namespace ps4gnm_pipeline_state {
@@ -51,6 +52,33 @@ inline uint64_t StableHash(const void* key, size_t n) {
         h *= 1099511628211ull;
     }
     return h;
+}
+
+// The archive hash of a compute pipeline of {MSL hash, workgroup} built for `threads` threads per threadgroup
+// (ps4_gnm_cs_threads.h): the key's StableHash when threads == workgroup (archives of earlier builds hold
+// those), else over {MSL hash, workgroup, threads}: an archive of the unhinted pipeline does not count as having it.
+inline uint64_t ComputeArchiveHash(uint64_t msl_hash, uint64_t wg, uint64_t threads) {
+    if (threads == wg) {
+        const uint64_t k[2] = {msl_hash, wg};
+        return StableHash(k, sizeof(k));
+    }
+    const uint64_t k[3] = {msl_hash, wg, threads};
+    uint64_t h = 0x5ca1ab1e5ca1ab1eull;
+    const uint8_t* p = (const uint8_t*)k;
+    for (size_t i = 0; i < sizeof(k); ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+// The hash under which the pipeline archive holds the pipeline of a key as this process builds it: StableHash for
+// render keys, ComputeArchiveHash with the configured threads hint for compute keys.
+inline uint64_t ArchiveHash(const void* key, size_t n) {
+    if (n != kComputeKeyBytes) return StableHash(key, n);
+    uint64_t k[2];
+    memcpy(k, key, sizeof(k));
+    return ComputeArchiveHash(k[0], k[1], ps4gnm_cs_threads::Threads(k[0], k[1]));
 }
 
 // False if the bytes are not a render pipeline's key.
