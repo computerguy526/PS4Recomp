@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PS4Recomp - the Metal 4 renderer backend (ps4_gnm_backend_metal4.h).
+#include <execinfo.h>
 #include "ps4_gnm_backend_metal4.h"
 
 #include <stdio.h>
@@ -873,6 +874,22 @@ void Metal4Backend::DeferTessJob(const TessJobCmd& c) {
 
 void Metal4Backend::FlushDeferred(TargetState& x) {
     if (x.defer.Empty() && x.tess_jobs.Empty()) return;
+    if (x.defer.Recording()) { // PS4_GNM_TESS_CHECK: a flush inside a draw's group (an encoder ended in its middle)
+        static const bool check = [] {
+            const char* e = getenv("PS4_GNM_TESS_CHECK");
+            return e && strcmp(e, "0") != 0;
+        }();
+        static std::atomic<uint64_t> n{0};
+        const uint64_t k = n.fetch_add(1) + 1;
+        if (check && (k <= 4 || (k & (k - 1)) == 0)) {
+            fprintf(stderr, "[gnm-batch] TESS CHECK flush while a group records (%llu so far), target %d\n",
+                    (unsigned long long)k, (int)cur_);
+            if (k <= 4) {
+                void* bt[24];
+                backtrace_symbols_fd(bt, backtrace(bt, 24), 2);
+            }
+        }
+    }
     if (!x.cenc) { // cannot happen: EndEncoder flushes first
         fprintf(stderr, "[gnm-draw] FATAL: Metal4Backend: deferred dispatches without a compute encoder\n");
         abort();

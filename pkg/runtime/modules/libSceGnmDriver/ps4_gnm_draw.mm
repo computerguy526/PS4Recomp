@@ -103,6 +103,7 @@
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_pipeline_state.h"
 #include "ps4_gnm_prepare.h"
+#include "ps4_gnm_tess_check.h"
 #include "ps4_gnm_tess_pipe.h"
 #include "ps4_gnm_prepare_threads.h"
 #include "ps4_gnm_prepare_total.h"
@@ -813,7 +814,7 @@ struct WorkLog {
     static constexpr size_t kAll = ~size_t(0); // Print(): every record kept
     static size_t Capacity() {
         static const size_t cap = getenv("PS4_GNM_ENCODER_STATUS") || getenv("PS4_GNM_HANG_REPORT_MS") ||
-                                          getenv("PS4_GNM_COMMIT_EACH") ? 512 : 64;
+                                          getenv("PS4_GNM_COMMIT_EACH") || getenv("PS4_GNM_TESS_CHECK") ? 512 : 64;
         return cap;
     }
     std::vector<WorkRec> rec = std::vector<WorkRec>(Capacity());
@@ -3758,6 +3759,32 @@ void RunFences() {
 void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets);
 
 // What the completion of one seq needs (the former addCompletedHandler block's captures).
+// PS4_GNM_TESS_CHECK=1 (diagnostics): every compute tessellation's outputs are checked on the CPU when its command
+// buffer completes, before its upload memory is reused (TessCheckDone): the indexed indirect draw's arguments
+// against the capacities, every index against the points written, every point's patch against the patch count.
+// PS4_GNM_TESS_CHECK set (any value): tessellation work is named in the command buffer work log
+bool TessLogOn() {
+    static const bool on = [] {
+        const char* e = getenv("PS4_GNM_TESS_CHECK");
+        return e && strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+bool TessCheckOn() {
+    static const bool on = [] {
+        const char* e = getenv("PS4_GNM_TESS_CHECK");
+        return e && strcmp(e, "1") == 0; // 2: the backend's flush log only
+    }();
+    return on;
+}
+struct TessCheckRec {
+    id<MTLBuffer> points = nil, indices = nil, result = nil;
+    size_t points_off = 0, indices_off = 0, result_off = 0;
+    uint32_t point_cap = 0, index_cap = 0, patch_count = 0;
+    const char* name = "";
+};
+std::vector<TessCheckRec> g_tess_check_cur; // encoder thread: of the main command buffer being recorded
+
 struct CommitDone {
     uint64_t seq = 0, cmd_index = 0;
     int tgt = kTgtMain;
@@ -3776,6 +3803,7 @@ struct CommitDone {
     ps4_oomprobe_cb probe{}; // PS4_GNM_OOM_PROBE
     bool probed = false;
     uint32_t mesh_draws = 0; // PS4_GNM_TESS=auto: mesh draws it holds
+    std::vector<TessCheckRec> tess_checks; // PS4_GNM_TESS_CHECK
 };
 bool TessAutoOn();
 uint32_t TessAutoTakeMeshDraws();
@@ -3800,6 +3828,37 @@ void ProbeTake(CommitDone* done) {
 }
 
 void NoteSeqCompleted();
+
+// PS4_GNM_TESS_CHECK: the compute tessellations of a completed command buffer (Metal completion thread)
+void TessCheckDone(const std::vector<TessCheckRec>& recs, uint64_t cmd_index, bool failed) {
+    static std::atomic<uint64_t> checked{0}, bad{0};
+    uint64_t nbad = 0;
+    for (const TessCheckRec& r : recs) {
+        const auto* res = reinterpret_cast<const ps4gnm_tess::Result*>((const uint8_t*)r.result.contents + r.result_off);
+        const uint32_t* idx = reinterpret_cast<const uint32_t*>((const uint8_t*)r.indices.contents + r.indices_off);
+        const float* pts = reinterpret_cast<const float*>((const uint8_t*)r.points.contents + r.points_off);
+        char why[256] = "";
+        static_assert(sizeof(ps4gnm_tess::Result) == sizeof(ps4gnm_tess_check::Result), "Result");
+        ps4gnm_tess_check::Result rr;
+        memcpy(&rr, res, sizeof(rr));
+        ps4gnm_tess_check::Check(rr, idx, pts, r.point_cap, r.index_cap, r.patch_count, why, sizeof(why));
+        if (why[0]) {
+            ++nbad;
+            RLog("tess-check", "TESS CHECK gnm-%llu%s %s: %s (draw %u/%u/%u/%u/%u dropped %u needed %u/%u, caps %u/%u, %u patches)",
+                 (unsigned long long)cmd_index, failed ? " (failed)" : "", r.name, why, res->draw[0], res->draw[1], res->draw[2],
+                 res->draw[3], res->draw[4], res->dropped, res->needed_points, res->needed_indices, r.point_cap, r.index_cap,
+                 r.patch_count);
+        }
+    }
+    const uint64_t c = checked.fetch_add(recs.size()) + recs.size();
+    const uint64_t b = bad.fetch_add(nbad) + nbad;
+    static std::atomic<uint64_t> next{1000};
+    if (c >= next.load()) {
+        next.store(c * 2);
+        fprintf(stderr, "[gnm-tess] check: %llu compute tessellations checked, %llu bad\n", (unsigned long long)c,
+                (unsigned long long)b);
+    }
+}
 
 void CommitDoneFn(void* p, const GnmCompletion& c) {
     const CompletionScope gate;
@@ -3893,6 +3952,7 @@ void CommitDoneFn(void* p, const GnmCompletion& c) {
         if (d->tickets) GmCommandBufferFailed(*d->tickets);
     }
     GmNotify();
+    if (!d->tess_checks.empty()) TessCheckDone(d->tess_checks, d->cmd_index, c.failed);
     std::lock_guard<std::mutex> lk(d->arena->free_mu);
     for (auto& b : d->chunks)
         if (!d->arena->Recycle(b) && d->arena->on_retired) d->arena->on_retired(b, d->seq); // its seq has completed
@@ -4081,6 +4141,7 @@ void Commit() {
     S.arena.Take(&done->chunks);
     ProbeTake(done);
     done->mesh_draws = TessAutoTakeMeshDraws();
+    done->tess_checks.swap(g_tess_check_cur);
     done->log = std::move(S.cmd_log);
     S.cmd_log.reset();
     uint64_t seq, gen;
@@ -17668,6 +17729,7 @@ struct PendingTessDraw {
     uint64_t indirect_addr = 0;
     const char* name = "";
     bool hazards_resolved = false;
+    uint64_t arena_taken = 0; // S.arena.taken before the draw's upload memory was allocated
     // compute tessellation (TessPipelineState::compute_tess): per instance, the tessellator's
     // domain points and indices and the indexed indirect draw arguments (Result::draw)
     struct TessOut {
@@ -17939,6 +18001,9 @@ void FlushPendingTess() {
             continue;
         }
 
+        if (S.arena.taken != p.arena_taken)
+            RLog("tess-taken-flush", "%s: TESS CHECK a commit took the tessellated draw's upload memory before its draw (%s)",
+                 p.name, p.tpipe->compute_tess ? "compute" : p.tpipe->mesh_tess ? "mesh" : "hardware");
         OcclBeforeDraw(p.regs[0xA001]);
         if (timed == ~0u) timed = g_tess_timer.Begin();
         for (uint32_t inst_idx = 0; inst_idx < p.inst; ++inst_idx) {
@@ -18005,7 +18070,10 @@ void FlushPendingTess() {
         if (cap::g_pass) cap::Encoded(p.indirect_addr);
         {
             WorkRec wr;
-            wr.what = p.name;
+            wr.what = !TessLogOn() ? p.name
+                      : p.tpipe->compute_tess ? "tess draw (compute) DS/PS"
+                      : p.tpipe->mesh_tess    ? "tess draw (mesh) DS/PS"
+                                              : "tess draw DS/PS";
             wr.a = p.vs_addr;
             wr.b = p.ps_addr;
             wr.n = p.count;
@@ -18502,6 +18570,7 @@ void EncodeTessDraw(DrawRec& r) {
     key.height = any_rt ? 0 : rt_h;
 
     const uint32_t index_mode = args.indexed ? (args.index_type == 1 ? 2u : 1u) : 0u;
+    const uint64_t arena_taken = S.arena.taken; // the draw's upload memory below belongs to this command buffer
     id<MTLBuffer> ib = nil;
     uint64_t ib_off = 0;
     if (args.indexed) {
@@ -18869,6 +18938,9 @@ void EncodeTessDraw(DrawRec& r) {
                 }
                 g_cstate.Reset(S.be->EncoderSerial()); // the kernels' bindings replaced the tracked ones
                 tess_out.push_back(t);
+                if (TessCheckOn())
+                    g_tess_check_cur.push_back(TessCheckRec{t.points, t.indices, t.result, t.points_off, t.indices_off,
+                                                            t.result_off, tess_points, tess_indices, patch_count, args.name});
                 if (deferred) { // PS4_GNM_TESS_BATCH_KERNELS: HS | count | offsets | emit of every draw, phase by phase
                     S.be->DeferEnd();
                     defer_guard.open = false;
@@ -18882,6 +18954,17 @@ void EncodeTessDraw(DrawRec& r) {
             }
         }
         if (timed != ~0u) g_tess_timer.End(timed, TessTimer::kPrePass);
+        if (TessLogOn()) {
+            WorkRec wr;
+            wr.what = tess_kernels ? (can_hoist ? "tess pre-pass + compute tessellator (hoisted: upload cb) LS/HS"
+                                                : "tess pre-pass + compute tessellator LS/HS")
+                                   : (can_hoist ? "tess pre-pass (hoisted: upload cb) LS/HS" : "tess pre-pass LS/HS");
+            wr.a = ls->code_addr;
+            wr.b = hs->code_addr;
+            wr.n = patch_count;
+            wr.inst = inst;
+            LogWork(wr);
+        }
     }
 
     // ---- Step 2: Queue DS + PS Render Pass for Batched Execution (FlushPendingTess)
@@ -18924,6 +19007,10 @@ void EncodeTessDraw(DrawRec& r) {
     p.indirect_addr = args.indirect_addr;
     p.name = args.name;
     p.hazards_resolved = true;
+    p.arena_taken = arena_taken;
+    if (S.arena.taken != arena_taken)
+        RLog("tess-taken", "%s: TESS CHECK a commit took the tessellated draw's upload memory during its pre-pass (%s)",
+             args.name, tpipe->compute_tess ? "compute" : tpipe->mesh_tess ? "mesh" : "hardware");
     p.tess_out = std::move(tess_out);
     g_pending_tess.push_back(std::move(p));
     if (can_hoist) FlushPendingTess();
