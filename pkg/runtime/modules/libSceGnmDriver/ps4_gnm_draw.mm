@@ -1470,7 +1470,7 @@ struct CompileStats {
     // tessellation pipelines the warm-up made (sets of them: LS + HS + render/mesh each), and draws that found theirs
     std::atomic<uint64_t> prebuilt_other{0}, prebuilt_other_hits{0};
     // draws that left a warm-up tessellation pipeline because their stages' set translation was not at hand
-    // (ps4gnm_tess_pipe::TakeBound): they made their own
+    // (ps4gnm_tess_pipe::CopyBound): they made their own
     std::atomic<uint64_t> prebuilt_other_unbound{0};
     // tessellation functions (LS/HS/DS, mesh) compiled in the background in play (PS4_GNM_TESS_ASYNC): not in
     // the library store, so their draws waited or took the compute tessellator; 0 after a complete preparation
@@ -1484,8 +1484,14 @@ struct CompileStats {
 CompileStats g_compile;
 // The warm-up runs the renderer's own tessellation pipeline code (PrebuildTessPipelines): what it creates is not made in a frame.
 std::atomic<bool> g_prebuilding{false};
-inline void CountInFrameOther() {
-    if (!g_prebuilding.load(std::memory_order_relaxed)) g_compile.inframe_other++; // (a tessellation, geometry or mesh pipeline made in the frame: the release gate counts it)
+// kind and the guest ids of its shaders: which pipeline a frame had to make (the first 60 named).
+inline void CountInFrameOther(const char* kind, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+    if (g_prebuilding.load(std::memory_order_relaxed)) return;
+    static std::atomic<int> lines{0};
+    g_compile.inframe_other++; // (a tessellation, geometry or mesh pipeline made in the frame: the release gate counts it)
+    if (lines.fetch_add(1) < 60)
+        fprintf(stderr, "[gnm-inframe] %s %016llx %016llx %016llx\n", kind, (unsigned long long)a, (unsigned long long)b,
+                (unsigned long long)c);
 }
 
 // The preparation's tessellation set translations (ps4_gnm_tess_ready.h), for play's sets.
@@ -12522,7 +12528,7 @@ const TessPipelineState* MakeMeshTessPipeline(const std::string& key, TessShader
         d.rasterizationEnabled = !rs.raster.rasterizer_discard;
         NSError* err = nil;
         ps4gnm_compile::Scope in_frame;
-    CountInFrameOther();
+    CountInFrameOther("tess:mesh_pso");
         id<MTLRenderPipelineState> pso = [S.dev newRenderPipelineStateWithMeshDescriptor:d
                                                                                  options:MTLPipelineOptionNone
                                                                               reflection:nil
@@ -12736,7 +12742,7 @@ const TessPipelineState* TakePrebuiltTess(const Shader* ls, const Shader* hs, co
     const ps4gnm_guest::Pipeline p =
         TessPipeRecord(ls, hs, ds, ps, index_mode, rs, color_fmt, write_mask, depth_fmt, samples, alpha_to_cov);
     if (!p.id) return nullptr;
-    // the draw's own stages get the set's bindings first (ps4gnm_tess_pipe::TakeBound): the translation the
+    // the draw's own stages get the set's bindings first (ps4gnm_tess_pipe::CopyBound): the translation the
     // preparation kept for them (same inputs in full), finished onto them as GetTessPipelinesImpl does
     const auto bind = [&] {
         GcnTessMslJob* probe = gcn_tess_msl_prepare(ls->sh, hs->sh, ds->sh, &S.msl);
@@ -12758,8 +12764,31 @@ const TessPipelineState* TakePrebuiltTess(const Shader* ls, const Shader* hs, co
         RefreshShaderBindings(const_cast<Shader*>(ds));
         return true;
     };
-    TessPipelineState* got = ps4gnm_tess_pipe::TakeBound(table, p.id, ps ? ps->msl_hash : 0, bind);
-    if (!got) return nullptr;
+    // every draw key of the record gets its own copy, with a feedback buffer of its own
+    const auto own = [](const TessPipelineState& made) {
+        TessPipelineState c = made;
+        if (made.tess_feedback) {
+            c.tess_feedback = [S.dev newBufferWithLength:sizeof(ps4gnm_tess::Feedback) options:MTLResourceStorageModeShared];
+            if (c.tess_feedback) {
+                memset(c.tess_feedback.contents, 0, sizeof(ps4gnm_tess::Feedback));
+                S.be->MakeResident(c.tess_feedback, GnmResidencyClass::Builtin);
+            } else {
+                c.ds_ps_pso = nil; // (no buffer: the draw makes its own)
+            }
+        }
+        return c;
+    };
+    static TessPipelineState copy; // (the caller copies it into its map at once; encoder thread only)
+    if (!ps4gnm_tess_pipe::CopyBound(table, p.id, ps ? ps->msl_hash : 0, bind, own, &copy) || !copy.ds_ps_pso) {
+        static std::atomic<int> missed{0};
+        if (missed.fetch_add(1) < 60)
+            fprintf(stderr, "[gnm-inframe] tess miss rec %016llx: %s\n", (unsigned long long)p.id.a,
+                    !table.Has(p.id) ? "not made before play"
+                    : table.Find(p.id, ps ? ps->msl_hash : 0) ? "no bindings"
+                                                              : "another pixel shader text");
+        return nullptr;
+    }
+    TessPipelineState* got = &copy;
     NoteGuestPipeline(ps4gnm_guest::TessSet(ls->guest, hs->guest, ds->guest, (uint8_t)(index_mode < 3 ? index_mode : 0)));
     NoteGuestPipeline(p);
     g_compile.prebuilt_other_hits++;
@@ -12953,7 +12982,7 @@ const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs
     ps4gnm_compile::Scope in_frame;
     MTLComputePipelineDescriptor* ls_desc = [[MTLComputePipelineDescriptor alloc] init];
     ls_desc.computeFunction = ls_fn;
-    CountInFrameOther();
+    CountInFrameOther("tess:ls_pso", ls->guest.a, vs->guest.a, ps ? ps->guest.a : 0);
     id<MTLComputePipelineState> ls_pso =
         [S.dev newComputePipelineStateWithDescriptor:ls_desc
                                              options:MTLPipelineOptionNone
@@ -12981,7 +13010,7 @@ const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs
     err = nil;
     MTLComputePipelineDescriptor* hs_desc = [[MTLComputePipelineDescriptor alloc] init];
     hs_desc.computeFunction = tsh.hs_fn;
-    CountInFrameOther();
+    CountInFrameOther("tess:hs_pso", ls->guest.a, vs->guest.a, ps ? ps->guest.a : 0);
     id<MTLComputePipelineState> hs_pso = [S.dev newComputePipelineStateWithDescriptor:hs_desc
                                                                                options:MTLPipelineOptionNone
                                                                             reflection:nil
@@ -13059,7 +13088,7 @@ const TessPipelineState* GetTessPipelinesImpl(Shader* ls, Shader* hs, Shader* vs
     }
 
     err = nil;
-    CountInFrameOther();
+    CountInFrameOther("tess:ds_ps_pso", ls->guest.a, vs->guest.a, ps ? ps->guest.a : 0);
     id<MTLRenderPipelineState> ds_ps_pso = [S.dev newRenderPipelineStateWithDescriptor:d error:&err];
     if (!ds_ps_pso && ps && ReplaceStoredFns(nullptr, ps)) {
         d.fragmentFunction = PipelineFn(ps);
@@ -13444,7 +13473,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     ps4gnm_compile::Scope in_frame;
     MTLComputePipelineDescriptor* es_desc = [[MTLComputePipelineDescriptor alloc] init];
     es_desc.computeFunction = es_fn;
-    CountInFrameOther();
+    CountInFrameOther("gs:es_pso", es->guest.a, gs->guest.a, ps ? ps->guest.a : 0);
     id<MTLComputePipelineState> es_pso =
         [S.dev newComputePipelineStateWithDescriptor:es_desc
                                              options:MTLPipelineOptionNone
@@ -13458,7 +13487,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     }
 
     err = nil;
-    CountInFrameOther();
+    CountInFrameOther("gs:gs_pso", es->guest.a, gs->guest.a, ps ? ps->guest.a : 0);
     id<MTLComputePipelineState> gs_pso = [S.dev newComputePipelineStateWithFunction:gsh.gs.fn error:&err];
     if (!gs_pso) {
         RLog("pso-fail", "GS compute pipeline failed: %s",
@@ -13498,7 +13527,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     d.rasterizationEnabled = !rs.raster.rasterizer_discard;
 
     err = nil;
-    CountInFrameOther();
+    CountInFrameOther("gs:vs_ps_pso", es->guest.a, gs->guest.a, ps ? ps->guest.a : 0);
     id<MTLRenderPipelineState> vs_ps_pso = [S.dev newRenderPipelineStateWithDescriptor:d error:&err];
     if (!vs_ps_pso && ps && ReplaceStoredFns(nullptr, ps)) {
         d.fragmentFunction = PipelineFn(ps);

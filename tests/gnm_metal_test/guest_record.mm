@@ -459,35 +459,39 @@ void TestTessPipeTable() {
     // the table
     tp::Table<int> t;
     const pg::Id a{1, 2}, b{1, 3};
-    Check(t.Empty() && !t.Take(a, 0), "an empty table has nothing");
+    Check(t.Empty() && !t.Find(a, 0), "an empty table has nothing");
     Check(t.Put(a, 7, 0x55) && !t.Put(a, 8, 0x55) && t.Put(b, 9, 0) && t.Size() == 2 && t.Has(a) && t.Has(b), "put once per record");
-    Check(t.Take(a, 0x56) == nullptr, "a draw with another pixel shader text takes nothing");
-    int* x = t.Take(a, 0x55);
-    Check(x && *x == 7, "the pipeline of the record");
-    Check(t.Take(a, 0x55) == nullptr, "handed out once");
-    int* y = t.Take(b, 0);
-    Check(y && *y == 9 && t.Take(pg::Id{9, 9}, 0) == nullptr, "no pixel shader is hash 0; an unknown record has none");
-    // a warm-up pipeline is taken only after the draw's own stages got the set's bindings (TakeBound)
+    Check(t.Find(a, 0x56) == nullptr, "a draw with another pixel shader text finds nothing");
+    Check(t.Find(a, 0x55) && *t.Find(a, 0x55) == 7, "the pipeline of the record");
+    Check(t.Find(b, 0) && *t.Find(b, 0) == 9 && !t.Find(pg::Id{9, 9}, 0), "no pixel shader is hash 0; an unknown record has none");
+    // a warm-up pipeline is copied only after the draw's own stages got the set's bindings (CopyBound)
     {
         tp::Table<int> w;
-        const pg::Id c{4, 4}, d{4, 5};
+        const pg::Id c{4, 4};
         w.Put(c, 11, 0x77);
-        w.Put(d, 12, 0x77);
-        int binds = 0;
+        int order = 0, bound_at = 0, copied_at = 0, out = 0;
+        const auto mark = [&] { bound_at = ++order; return true; };
+        const auto copy = [&](int v) { copied_at = ++order; return v; };
+        Check(tp::CopyBound(w, c, 0x77, mark, copy, &out) && out == 11 && bound_at == 1 && copied_at == 2,
+              "the bind runs before the pipeline is handed out");
+    }
+    // a further draw key of a record (the same programs at another address, so other shader uids) gets a copy of what
+    // was made, with per-pipeline state of its own: no pipeline is made in a frame
+    {
+        tp::Table<int> w;
+        const pg::Id c{6, 6};
+        w.Put(c, 21, 0x77);
+        int binds = 0, fresh = 0;
         const auto ok = [&] { ++binds; return true; };
         const auto no = [&] { ++binds; return false; };
-        Check(w.Available(c, 0x77) && !w.Available(c, 0x78) && !w.Available(pg::Id{8, 8}, 0x77), "available: as Take would hand out");
-        Check(tp::TakeBound(w, pg::Id{8, 8}, 0x77, ok) == nullptr && binds == 0, "no warm-up pipeline: the stages are not bound here");
-        Check(tp::TakeBound(w, c, 0x78, ok) == nullptr && binds == 0, "another pixel shader text: not bound, not taken");
-        Check(tp::TakeBound(w, c, 0x77, no) == nullptr && binds == 1 && w.Available(c, 0x77),
-              "stages without the set's bindings: the pipeline is not taken and stays");
-        int* got = tp::TakeBound(w, c, 0x77, ok);
-        Check(got && *got == 11 && binds == 2 && !w.Available(c, 0x77), "bound first, then taken");
-        int order = 0, bound_at = 0;
-        const auto mark = [&] { bound_at = ++order; return true; };
-        int* got2 = tp::TakeBound(w, d, 0x77, mark);
-        Check(got2 && *got2 == 12 && bound_at == 1 && !w.Available(d, 0x77), "the bind runs before the pipeline is handed out");
-        Check(tp::TakeBound(w, c, 0x77, ok) == nullptr && binds == 2, "taken once: no second bind for a taken pipeline");
+        const auto own = [&](int v) { ++fresh; return v + fresh * 100; };
+        int one = 0, two = 0, three = 0;
+        Check(tp::CopyBound(w, c, 0x77, ok, own, &one) && one == 121 && tp::CopyBound(w, c, 0x77, ok, own, &two) && two == 221,
+              "every draw key of a record gets its own copy of what was made");
+        Check(!tp::CopyBound(w, c, 0x78, ok, own, &three) && !tp::CopyBound(w, pg::Id{8, 8}, 0x77, ok, own, &three) && binds == 2,
+              "another pixel shader text or an unknown record: nothing, and no bind");
+        Check(!tp::CopyBound(w, c, 0x77, no, own, &three) && binds == 3 && fresh == 2 && three == 0,
+              "stages without the set's bindings: no copy");
     }
     // the record a draw asks for is the one the warm-up read: same ids and state, one id
     const pg::Id ls{1, 2}, hs{3, 4}, ds{5, 6}, px{7, 8};
