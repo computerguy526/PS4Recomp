@@ -63,6 +63,7 @@ var gatedExecCases = []struct {
 	{"add to zero", "4881c000010000", "4881c010000000", map[x86asm.Reg]uint64{x86asm.RAX: 0xffffffffffffff00}, 0},
 	{"cmp sets flags", "4981fc10000000", "4981fcd0020000", map[x86asm.Reg]uint64{x86asm.R12: 0x200}, 0x20000000},
 	{"and (logical carry)", "4881e3ff000000", "4881e30f000000", map[x86asm.Reg]uint64{x86asm.RBX: 0x1234}, 0x20000000},
+	{"movabs imm64", "48b80000000000ffffff", "48b80000000080fdffff", map[x86asm.Reg]uint64{x86asm.RAX: 1}, 0},
 	{"mov imm", "b810000000", "b8d0020000", map[x86asm.Reg]uint64{x86asm.RAX: 0xdeadbeefcafef00d}, 0x90000000},
 }
 
