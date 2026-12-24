@@ -685,6 +685,14 @@ static inline bool recomp_dispatch_set(uint64_t addr, recomp_fn_t fn) {
   return true;
 }
 
+// "<TITLE_ID> APP_VER <version>" of the running game, for crash reports; set once at start
+// (recomp_init_runtime), empty when unknown. Weak: every translation unit may carry it.
+__attribute__((weak)) char g_ps4_game_ident[96];
+
+static inline const char *recomp_game_ident(void) {
+  return g_ps4_game_ident[0] ? g_ps4_game_ident : "unknown title and version";
+}
+
 static inline void recomp_dump_guest_context(GuestContext *ctx) {
   if (!ctx) return;
   fprintf(stderr,
@@ -733,12 +741,13 @@ static inline void recomp_dispatch(GuestContext *ctx, uint64_t target) {
   }
   if (caller_rip != 0 && caller_rip != target) {
     fprintf(stderr,
-            "\nFATAL: Unresolved indirect jump/call to 0x%llx (from RIP=0x%llx, return addr=0x%llx)\n",
-            (unsigned long long)target, (unsigned long long)caller_rip, (unsigned long long)ret_addr);
+            "\nFATAL: Unresolved indirect jump/call to 0x%llx (from RIP=0x%llx, return addr=0x%llx) [game %s]\n",
+            (unsigned long long)target, (unsigned long long)caller_rip, (unsigned long long)ret_addr,
+            recomp_game_ident());
   } else {
     fprintf(stderr,
-            "\nFATAL: Unresolved indirect jump/call to 0x%llx (return addr=0x%llx)\n",
-            (unsigned long long)target, (unsigned long long)ret_addr);
+            "\nFATAL: Unresolved indirect jump/call to 0x%llx (return addr=0x%llx) [game %s]\n",
+            (unsigned long long)target, (unsigned long long)ret_addr, recomp_game_ident());
   }
   recomp_dump_guest_context(ctx);
   fflush(stderr);

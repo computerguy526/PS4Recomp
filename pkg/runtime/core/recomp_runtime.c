@@ -41,6 +41,11 @@ void recomp_set_current_ctx(GuestContext *ctx) {
 
 static _Atomic int g_crashing = 0;
 
+// ps4_game_key_current.c reads it from param.sfo; this weak one serves programs without it.
+__attribute__((weak)) void ps4_current_game_ident(char *out, size_t out_size) {
+  if (out_size) out[0] = '\0';
+}
+
 int ps4_host_crashing(void) { return g_crashing; }
 
 // The host thread the crash handler runs on, and what brought the signal. A fault is delivered to
@@ -113,6 +118,7 @@ static void crash_report_host_registers(const void *ucontext) {
 static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
   g_crashing = 1; // before exit(1): the exit handlers it runs skip their waits
   ps4_log_drain_sync(1.0); // pending output first, so the FATAL report below is not lost
+  fprintf(stderr, "\nCrash report, game %s\n", recomp_game_ident());
   if (g_current_ctx) {
     fprintf(stderr,
             "\nFATAL: Signal %d at host address %p (mem_base=%p)\n"
@@ -383,6 +389,8 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
 
   g_current_ctx = ctx;
   recomp_install_crash_handler();
+  ps4_current_game_ident(g_ps4_game_ident, sizeof(g_ps4_game_ident));
+  if (g_ps4_game_ident[0]) printf("[ps4-recomp] Game: %s\n", g_ps4_game_ident);
   ps4_quit_on_term(ps4_host_quit_user);
 
   // Dynamic memory size calculation without hardcoded limits

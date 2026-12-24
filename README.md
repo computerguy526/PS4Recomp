@@ -417,6 +417,11 @@ The fork also plays `CUSA02299` (base 1.00 with update 1.18). What it needed (te
 reflection arrays, GPU timer labels, cache fixes) is described in
 [docs/open-world-title-lessons.md](docs/open-world-title-lessons.md); `profiles/CUSA02299.env` holds its settings.
 
+**Game versions.** Each title is tested with one version, recorded in `profiles/<TITLE_ID>.tested`: `CUSA02299` base 1.00
++ update 1.18 (`APP_VER` 01.18), `CUSA08034` 1.00 without update. Other versions may crash (typically "Unresolved
+indirect jump/call"). `build-game.sh` and `play.sh` read `APP_VER` from `sce_sys/param.sfo` and warn about another one;
+they do not block. Include the game line of the crash log in a report.
+
 You need your own extracted base game folder and your own extracted update folder (see "Getting your game folder";
 the same rules apply). `scripts/build-game.sh` lays the update over the base (APFS clones, no extra disk) and
 translates the result:

@@ -1,0 +1,3 @@
+# The game version this title is tested with (scripts/check-version.sh warns about others).
+APP_VER=01.00
+BUILD=base 1.00, no update

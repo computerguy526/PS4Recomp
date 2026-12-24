@@ -4,6 +4,8 @@ Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nig
 
 ## mac-1.1.5 (draft)
 
+- **Game version warning.** `play.sh` and `build-game.sh` warn when the game is not the tested version (`APP_VER`
+  from `param.sfo`), and crash reports name the title id and `APP_VER`. Rebuild (`scripts/build.sh`, then the game).
 - **Fixes:**
   - Fixes "Insufficient Memory" mesh tessellation failures on M1/M2 that could fall back to compute or reset the GPU.
     The mesh tessellator's object stage now writes its per-patch scratch ahead of the mesh threadgroup entries in the

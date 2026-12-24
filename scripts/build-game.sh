@@ -17,4 +17,6 @@ ARGS=()
 [ "$PATCH" = "-" ] || ARGS=(-patch "$PATCH")
 rm -rf "$WORK/app0"
 "$ROOT/bin/ps4-merge-app0" ${ARGS[@]+"${ARGS[@]}"} "$BASE" "$WORK/app0"
+go build -o "$ROOT/bin/ps4-appver" "$ROOT/cmd/ps4-appver"
+"$ROOT/scripts/check-version.sh" "$WORK/app0"
 exec "$ROOT/bin/ps4-recomp" build "$WORK/app0" -o "$WORK/build" "$@"

@@ -105,6 +105,7 @@ cp 3rdparty/minimp3/minimp3.h "$STAGING_DIR/minimp3/"
 echo "=== [ps4-recomp] 4/5: Compiling standalone binary ==="
 mkdir -p bin
 go build -ldflags="$GO_LDFLAGS" -o bin/ps4-recomp ./cmd/ps4-recomp
+go build -ldflags="$GO_LDFLAGS" -o bin/ps4-appver ./cmd/ps4-appver
 
 echo "=== [ps4-recomp] 5/5: Cleaning temporary staging area ==="
 # Clean staged files, preserving .gitkeep

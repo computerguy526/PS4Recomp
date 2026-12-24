@@ -131,6 +131,8 @@ GAME="${PS4_APP_DIR:-}"
 if [ -z "$GAME" ] && [ -f "$BUILD/main.c" ]; then
     GAME="$(sed -n 's/.*ps4_vfs_init("\([^"]*\)".*/\1/p' "$BUILD/main.c" | head -1)"
 fi
+# warns, never blocks, when the game is not the version the title is tested with
+[ -z "$GAME" ] || "$ROOT/scripts/check-version.sh" "$GAME" "$TITLE" || true
 # What the pack was made with (the tool, the title's settings, its rules): a pack made by another one is made again, so
 # that an update of the fork reaches the shaders prepared before play. The pipelines of the new list are added to the
 # ones the game recorded (the game skips a pipeline listed twice).
