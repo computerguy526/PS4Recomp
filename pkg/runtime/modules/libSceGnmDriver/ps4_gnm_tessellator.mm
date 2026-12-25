@@ -1842,14 +1842,31 @@ static float4 MeshPoint(thread MeshState& s, threadgroup const MeshShared& sh, u
 }
 )MSL";
 
-const char* KernelSource() {
-    static const std::string src = std::string("#include <metal_stdlib>\nusing namespace metal;\nnamespace ps4tess {\n") +
-                                   kCore + kMeshShared + "} // namespace ps4tess\nusing namespace ps4tess;\n" + kKernels +
-                                   kObject;
-    return src.c_str();
+// kMeshShared with the payload's layout (MeshConfig::payload_front: scratch[] before entries[]); the back
+// layout is the text as it always was (its mesh functions' library store keys unchanged).
+const std::string& MeshShared(bool payload_front) {
+    static const std::string back = kMeshShared;
+    static const std::string front = [] {
+        std::string s = kMeshShared;
+        const std::string a = "    uint entries[kMaxMeshGroups];\n    uint scratch[32];\n";
+        const std::string b = "    uint scratch[32];\n    uint entries[kMaxMeshGroups];\n";
+        const size_t at = s.find(a);
+        if (at != std::string::npos) s.replace(at, a.size(), b);
+        return s;
+    }();
+    return payload_front ? front : back;
 }
 
-bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why) {
+const char* KernelSource(bool payload_front) {
+    auto make = [](bool f) {
+        return std::string("#include <metal_stdlib>\nusing namespace metal;\nnamespace ps4tess {\n") + kCore + MeshShared(f) +
+               "} // namespace ps4tess\nusing namespace ps4tess;\n" + kKernels + kObject;
+    };
+    static const std::string back = make(false), front = make(true);
+    return payload_front ? front.c_str() : back.c_str();
+}
+
+bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why, bool payload_front) {
     MTLCompileOptions* opts = [MTLCompileOptions new];
     // as the renderer's other libraries (ps4_gnm_draw.mm CompileOptions)
 #pragma clang diagnostic push
@@ -1857,7 +1874,7 @@ bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why) {
     opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
     NSError* err = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:@(KernelSource()) options:opts error:&err];
+    id<MTLLibrary> lib = [device newLibraryWithSource:@(KernelSource(payload_front)) options:opts error:&err];
     if (!lib) {
         if (why) *why = err ? err.localizedDescription.UTF8String : "the tessellator library did not compile";
         return false;
@@ -1992,7 +2009,7 @@ bool MakeMeshSource(const std::string& ds_pull, const MeshConfig& cfg, std::stri
     src += defs;
     src += "namespace ps4tess {\n";
     src += kCore;
-    src += kMeshShared;
+    src += MeshShared(cfg.payload_front);
     src += kMeshStage;
     src += "} // namespace ps4tess\n\n";
     std::string margs = "metal::mesh<main0_out, void, PS4TESS_MAX_V, PS4TESS_MAX_P, metal::topology::triangle> spvTessMesh, "

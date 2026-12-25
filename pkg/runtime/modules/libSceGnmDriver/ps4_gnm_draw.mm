@@ -12271,6 +12271,7 @@ struct TessPipelineState {
 };
 
 const ps4gnm_tess::Kernels* TessKernels();
+bool MeshPayloadFrontOn();
 
 // The mesh tessellator is the default where the backend has mesh draws and no patch draws (Metal 4):
 // with the object stage's pre-stitch it beats the compute tessellator at every factor (bench, 11 draws
@@ -12363,6 +12364,7 @@ bool MeshDsSource(uint32_t domain, uint32_t spacing, bool cw, bool point_mode, u
     // as the compute tessellator (GetTessPipelines)
     cfg.output = point_mode ? ps4gnm_tess::kPoints : cw ? ps4gnm_tess::kTrianglesCw : ps4gnm_tess::kTrianglesCcw;
     cfg.max_v = max_v;
+    cfg.payload_front = MeshPayloadFrontOn();
     return ps4gnm_tess::MakeMeshSource(FinalMslStr(ds_pull, true), cfg, src, why);
 }
 
@@ -17749,12 +17751,27 @@ struct PendingTessDraw {
 };
 
 // The compute tessellator's kernels, made at the first compute tessellation (nullptr: they failed).
+// PS4_GNM_MESH_PAYLOAD (ps4_gnm_tessellator.h MeshPayload): the mesh tessellator's payload layout; the object
+// function (TessKernels) and every mesh function (MeshDsSource) take the same one. One log line.
+bool MeshPayloadFrontOn() {
+    static const bool on = [] {
+        const ps4gnm_tess::MeshPayload p = ps4gnm_tess::ParseMeshPayload(getenv("PS4_GNM_MESH_PAYLOAD"));
+        const bool apple7 = [S.dev supportsFamily:MTLGPUFamilyApple7], apple9 = [S.dev supportsFamily:MTLGPUFamilyApple9];
+        const bool front = ps4gnm_tess::MeshPayloadFront(p, apple7, apple9);
+        if (getenv("PS4_GNM_MESH_PAYLOAD"))
+            fprintf(stderr, "[gnm-tess] mesh payload %s (PS4_GNM_MESH_PAYLOAD=%s, GPU %s)\n", front ? "front" : "back",
+                    getenv("PS4_GNM_MESH_PAYLOAD"), S.dev.name.UTF8String);
+        return front;
+    }();
+    return on;
+}
+
 const ps4gnm_tess::Kernels* TessKernels() {
     static ps4gnm_tess::Kernels kernels;
     static int state = 0; // 0: not tried, 1: made, -1: failed
     if (state == 0) {
         std::string why;
-        state = ps4gnm_tess::MakeKernels(S.dev, &kernels, &why) ? 1 : -1;
+        state = ps4gnm_tess::MakeKernels(S.dev, &kernels, &why, MeshPayloadFrontOn()) ? 1 : -1;
         if (state < 0) RLog("tess-kernels", "compute tessellator kernels failed: %s", why.c_str());
     }
     return state > 0 ? &kernels : nullptr;

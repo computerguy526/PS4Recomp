@@ -203,7 +203,27 @@ struct MeshConfig {
     // tests: every triangle's domain points (MeshPoint, float4 x 3) to buffer(26) at an index
     // from the atomic counter buffer(25)[0], while below buffer(25)[1]
     bool capture = false;
+    // the payload's per-patch scratch offsets before its mesh threadgroup entries (MeshPayloadFront):
+    // must match the object function's (MakeKernels payload_front)
+    bool payload_front = false;
 };
+
+// PS4_GNM_MESH_PAYLOAD: the layout of the mesh tessellator's payload (object stage -> mesh stage).
+// back (default): {first_patch, entries[1024], scratch[32]}, as before. front: {first_patch, scratch[32],
+// entries[1024]}. On M1/M2 (GPU family Apple7 without Apple9) the object stage's per-thread stores to the
+// payload's tail fail command buffers with "Insufficient Memory" (kIOGPUCommandBufferCallbackErrorOutOfMemory),
+// more often the more object threadgroups a draw has (mesh_tessellator --frame/--scan on the M2: 50 % of
+// command buffers of 32 real draws; 0 with front). auto: front on M1/M2, back elsewhere. Unknown: back.
+enum class MeshPayload { Back, Front, Auto };
+inline MeshPayload ParseMeshPayload(const char* text) {
+    if (!text || !*text) return MeshPayload::Back;
+    const std::string t = text;
+    return t == "front" ? MeshPayload::Front : t == "auto" ? MeshPayload::Auto : MeshPayload::Back;
+}
+// apple7 = supportsFamily(MTLGPUFamilyApple7), apple9 = supportsFamily(MTLGPUFamilyApple9).
+inline bool MeshPayloadFront(MeshPayload p, bool apple7, bool apple9) {
+    return p == MeshPayload::Front || (p == MeshPayload::Auto && apple7 && !apple9);
+}
 
 // The mesh function `main0` (with the tessellator) from the pull variant of a domain shader
 // (gcn_tess_shader_set.vs_pull_msl after the renderer's own text passes): its entry point becomes
@@ -218,10 +238,10 @@ bool MakeMeshSource(const std::string& ds_pull, const MeshConfig& cfg, std::stri
 // the payload (kObjectThreads, halved as needed, at least 1).
 uint32_t PatchesPerObject(const MeshFeedback& fb);
 
-// The kernels' MSL, with the object function (for tests and diagnostics).
-const char* KernelSource();
+// The kernels' MSL, with the object function (for tests and diagnostics); payload_front: MeshConfig::payload_front.
+const char* KernelSource(bool payload_front = false);
 // Compiles the kernels (IEEE float math: the reference's clamps rely on NaN semantics).
-bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why);
+bool MakeKernels(id<MTLDevice> device, Kernels* out, std::string* why, bool payload_front = false);
 
 } // namespace ps4gnm_tess
 
