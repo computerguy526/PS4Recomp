@@ -21164,8 +21164,16 @@ struct PcRange {
 };
 struct PcWindow {
     uint64_t serial = 0, barriers = 0; // its id: encoder and barrier count
-    uint64_t base = 0, cap = 0;
-    id<MTLBuffer> val = nil, mark = nil, res = nil;
+    uint64_t cap = 0; // bytes of one part
+    // parts: each covers [base, base + cap) of guest memory with its own values and marks (pools of one window may be
+    // far apart: SotC's records and its index pool are 73 MiB apart)
+    struct Part {
+        uint64_t base = 0;
+        id<MTLBuffer> val = nil, mark = nil;
+        bool fresh = true; // marks not cleared yet
+    };
+    std::vector<Part> parts;
+    id<MTLBuffer> res = nil;
     uint32_t dispatches = 0, number = 0;
     bool usable = true, fresh = false;
     std::vector<uint32_t> rows;
@@ -21186,6 +21194,9 @@ struct PcState {
     bool prepped = false;
     std::vector<PcRange> ranges;
     std::vector<id<MTLBuffer>> keep;
+    // scratch reused dispatch after dispatch (the check's steps are ordered by barriers): a 56-MiB pool range per
+    // dispatch kept until the GPU was done ran the GPU out of memory (laptop 12-25)
+    std::vector<id<MTLBuffer>> starts, run1s;
 };
 static PcState& St() {
     static PcState& s = *new PcState;
@@ -21224,14 +21235,19 @@ static bool Init() {
     st.ok = true;
     return true;
 }
-static id<MTLBuffer> PcScratch(uint64_t n, bool shared = false) {
-    id<MTLBuffer> b = [S.dev newBufferWithLength:std::max<uint64_t>(n, 16)
-                                         options:shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
-    if (b) {
-        S.be->MakeResident(b, GnmResidencyClass::Builtin);
-        St().keep.push_back(b);
+// The k-th reused scratch buffer of a kind, at least n bytes (a smaller one is replaced; the old one is held until
+// the GPU is done with it).
+static id<MTLBuffer> PcReuse(std::vector<id<MTLBuffer>>& v, size_t k, uint64_t n) {
+    if (v.size() <= k) v.resize(k + 1);
+    if (v[k] && v[k].length >= n) return v[k];
+    if (v[k]) {
+        id<MTLBuffer> old = v[k];
+        S.be->Evict(old, OpenSeqMax());
+        AfterGpu([old] { (void)old; });
     }
-    return b;
+    v[k] = [S.dev newBufferWithLength:std::max<uint64_t>(n, 16) options:MTLResourceStorageModePrivate];
+    if (v[k]) S.be->MakeResident(v[k], GnmResidencyClass::Builtin);
+    return v[k];
 }
 static const MTLSize kTg = MTLSizeMake(256, 1, 1);
 static void PcCopy(id<MTLBuffer> src, uint64_t so, id<MTLBuffer> dst, uint64_t dof, uint64_t n) {
@@ -21279,11 +21295,11 @@ static void PcClose() {
     PcWindow w = st.win;
     st.win = PcWindow{};
     if (!w.usable || !w.dispatches) {
-        fprintf(stderr, "[gnm-hazard] pool check window #%u: not checked (a pool range outside the window's %llu MiB)\n", w.number,
-                (unsigned long long)(w.cap >> 20));
+        fprintf(stderr, "[gnm-hazard] pool check window #%u: not checked (pool ranges in more than 4 parts of %llu MiB, or a second "
+                        "run that could not be bound)\n", w.number, (unsigned long long)(w.cap >> 20));
         return;
     }
-    std::vector<id<MTLBuffer>> keep{w.val, w.mark, w.res};
+    std::vector<id<MTLBuffer>> keep{w.res}; // values and marks are reused by the next window
     for (id<MTLBuffer> b : keep) S.be->Evict(b, OpenSeqMax());
     AfterGpu([w, keep] {
         PcReport(w);
@@ -21343,8 +21359,9 @@ static void PoolCheckBefore(const DispatchRec& r) {
     if (st.ranges.empty()) return;
     bool any_pool = false;
     PcBarrier();
-    for (PcRange& g : st.ranges) {
-        g.start = PcScratch(g.n);
+    for (size_t k = 0; k < st.ranges.size(); ++k) {
+        PcRange& g = st.ranges[k];
+        g.start = PcReuse(st.starts, k, g.n);
         if (!g.start) return;
         PcCopy(g.buf, g.off, g.start, 0, g.n);
         any_pool |= g.row != 0;
@@ -21380,23 +21397,33 @@ static void PoolCheckJudged(bool joined_ok) {
     st.win = PcWindow{};
     st.win.serial = serial, st.win.barriers = S.cbarriers_total, st.win.number = (uint32_t)++st.windows_done;
     st.win.cap = st.max_bytes;
-    for (const PcRange& g : st.ranges)
-        if (g.row) {
-            st.win.base = g.lo;
-            break;
-        }
-    st.win.val = [S.dev newBufferWithLength:st.win.cap options:MTLResourceStorageModePrivate];
-    st.win.mark = [S.dev newBufferWithLength:st.win.cap options:MTLResourceStorageModePrivate];
+    st.win.parts.reserve(4); // PcPart hands out pointers into it: never reallocated
     st.win.res = [S.dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-    if (!st.win.val || !st.win.mark || !st.win.res) {
+    if (!st.win.res) {
         st.active = false;
         return;
     }
     memset(st.win.res.contents, 0, 64);
-    S.be->MakeResident(st.win.val, GnmResidencyClass::Builtin);
-    S.be->MakeResident(st.win.mark, GnmResidencyClass::Builtin);
     S.be->MakeResident(st.win.res, GnmResidencyClass::Builtin);
-    st.win.fresh = true; // its marks are cleared after the dispatch (PoolCheckAfter): r is bound now
+}
+
+// The window part that holds [lo, lo + n), made when there is none (at most 4; values and marks reused window after
+// window: windows follow each other in GPU order); nullptr if it cannot.
+static poolcheck::PcWindow::Part* PcPart(uint64_t lo, uint64_t n) {
+    using namespace poolcheck;
+    PcState& st = St();
+    for (auto& p : st.win.parts)
+        if (lo >= p.base && lo + n <= p.base + st.win.cap) return &p;
+    if (st.win.parts.size() >= 4 || n > st.win.cap) return nullptr;
+    static std::vector<id<MTLBuffer>>& wv = *new std::vector<id<MTLBuffer>>;
+    static std::vector<id<MTLBuffer>>& wm = *new std::vector<id<MTLBuffer>>;
+    PcWindow::Part p;
+    p.base = lo;
+    p.val = PcReuse(wv, st.win.parts.size(), st.win.cap);
+    p.mark = PcReuse(wm, st.win.parts.size(), st.win.cap);
+    if (!p.val || !p.mark) return nullptr;
+    st.win.parts.push_back(p);
+    return &st.win.parts.back();
 }
 
 // After r's dispatch (the first run): run 2 and the merge. rebind: binds r's resources again (BindStage), false if
@@ -21408,9 +21435,10 @@ static void PoolCheckAfter(const DispatchRec& r, id<MTLComputePipelineState> pso
     if (!st.prepped) return;
     st.prepped = false;
     PcBarrier();
-    for (PcRange& g : st.ranges) {
+    for (size_t k = 0; k < st.ranges.size(); ++k) {
+        PcRange& g = st.ranges[k];
         if (!g.row) continue;
-        g.run1 = PcScratch(g.n);
+        g.run1 = PcReuse(st.run1s, k, g.n);
         if (!g.run1) return;
         PcCopy(g.buf, g.off, g.run1, 0, g.n);
     }
@@ -21429,24 +21457,29 @@ static void PoolCheckAfter(const DispatchRec& r, id<MTLComputePipelineState> pso
                 (unsigned long long)r.cs->msl_hash);
     PcBarrier();
     bool in_window = st.active && st.win.usable && second;
-    for (const PcRange& g : st.ranges)
-        if (g.row && in_window && (g.lo < st.win.base || g.lo + g.n > st.win.base + st.win.cap)) in_window = false;
+    std::vector<PcWindow::Part*> parts(st.ranges.size(), nullptr);
+    for (size_t k = 0; k < st.ranges.size() && in_window; ++k)
+        if (st.ranges[k].row && !(parts[k] = PcPart(st.ranges[k].lo, st.ranges[k].n))) in_window = false;
     if (st.active && !in_window) st.win.usable = false;
-    if (in_window && st.win.fresh) {
-        PcFill(st.win.mark, 0, st.win.cap, 0);
-        PcBarrier();
-        st.win.fresh = false;
-    }
+    bool cleared = false;
+    for (auto& p : st.win.parts)
+        if (in_window && p.fresh) {
+            PcFill(p.mark, 0, st.win.cap, 0);
+            p.fresh = false, cleared = true;
+        }
+    if (cleared) PcBarrier();
     S.be->SetComputePipeline(St().merge);
-    for (const PcRange& g : st.ranges) {
+    for (size_t k = 0; k < st.ranges.size(); ++k) {
+        const PcRange& g = st.ranges[k];
         if (!g.row) continue;
-        // p: bytes, offset into the window, gather into the window, run 1 alone decides (run 2 did not run)
-        const uint32_t p[4] = {(uint32_t)g.n, in_window ? (uint32_t)(g.lo - st.win.base) : 0u, in_window ? 1u : 0u, second ? 0u : 1u};
+        const PcWindow::Part* part = in_window ? parts[k] : nullptr;
+        // p: bytes, offset into the window part, gather into the window, run 1 alone decides (run 2 did not run)
+        const uint32_t p[4] = {(uint32_t)g.n, part ? (uint32_t)(g.lo - part->base) : 0u, part ? 1u : 0u, second ? 0u : 1u};
         S.be->BindBuffer(GnmStage::Compute, 0, g.buf, g.off);
         S.be->BindBuffer(GnmStage::Compute, 1, g.run1, 0);
         S.be->BindBuffer(GnmStage::Compute, 2, g.start, 0);
-        S.be->BindBuffer(GnmStage::Compute, 3, in_window ? st.win.val : g.run1, 0);
-        S.be->BindBuffer(GnmStage::Compute, 4, in_window ? st.win.mark : g.run1, 0);
+        S.be->BindBuffer(GnmStage::Compute, 3, part ? part->val : g.run1, 0);
+        S.be->BindBuffer(GnmStage::Compute, 4, part ? part->mark : g.run1, 0);
         S.be->BindBuffer(GnmStage::Compute, 5, in_window ? st.win.res : g.start, 0);
         S.be->BindBytes(GnmStage::Compute, 6, p, sizeof(p));
         S.be->DispatchThreads(MTLSizeMake(g.n, 1, 1), kTg);
@@ -21507,8 +21540,8 @@ void SettleComputeHazards(const DispatchRec& r) {
 }
 
 // With each PS4_GNM_FPS_EVERY line: how many dispatches depended on an earlier one with no barrier
-// between them, and the most frequent pairs (count mode: with the kernels' MSL hashes, the buffer index, the V#
-// base, size and stride of both, whether both V#s are equal and whether both only write).
+// between them, and the most frequent pairs (count mode or pool rows: with the kernels' MSL hashes, the buffer index,
+// the V# base, size and stride of both, whether both V#s are equal and whether both only write).
 void PrintComputeHazards() {
     ComputeHazardState& h = g_chaz;
     if (!h.dispatches) return;
@@ -21521,7 +21554,9 @@ void PrintComputeHazards() {
         for (size_t i = 0; i < h.rows.size(); ++i) refused += h.refused[i].load(std::memory_order_relaxed);
         fprintf(stderr, ", pool pairs let through %llu (rows %zu, refused %d)\n", (unsigned long long)h.pooled, h.rows.size(), refused);
     }
-    static const bool detail = getenv("PS4_GNM_COMPUTE_HAZARDS") && !strcmp(getenv("PS4_GNM_COMPUTE_HAZARDS"), "count");
+    // the details with count, and with pool rows (the next pool to name shows up once the first is let through)
+    static const bool detail =
+        (getenv("PS4_GNM_COMPUTE_HAZARDS") && !strcmp(getenv("PS4_GNM_COMPUTE_HAZARDS"), "count")) || !h.rows.empty();
     std::vector<std::pair<uint64_t, std::string>> top;
     for (const auto& [k, p] : h.pairs) {
         char t[400];
