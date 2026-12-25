@@ -15,6 +15,7 @@
 //      stays predicated. Only the 64-thread workgroup: with 32 lanes or fewer the kernel is not split, and that
 //      translation gives each lane its own iteration count there, with and without the setting (a gap of the
 //      unsplit path, not of this setting).
+//   F: kernel A with an LDS read in the loop: no per-lane loop; with its LDS in a storage buffer the same text.
 // Run by TestGcnWaveLoops (pkg/runtime).
 
 #import <Foundation/Foundation.h>
@@ -256,8 +257,69 @@ static size_t Count(const char* s, const char* what) {
     return n;
 }
 
+// F: kernel A with an LDS read of the lane's slot inside the loop: the loop stays lock step. With workgroup
+// memory too large for Metal (a storage buffer, SharedMemoryToStoragePass) the text must not change.
+static const uint32_t kF[] = {
+    0xBEFC03C1u,  // s_mov_b32 m0, -1
+    0xBE88047Eu,  // s_mov_b64 s[8:9], exec
+    0xD2460001u, 0x00010008u,  // v_mbcnt_lo_u32_b32_e64 v1, s8, 0
+    0x48020209u,  // v_mbcnt_hi_u32_b32_e32 v1, s9, v1
+    0x34040282u,  // v_lshlrev_b32_e32 v2, 2, v1
+    0x4A060004u,  // v_add_i32_e32 v3, vcc, s4, v0
+    0x36060683u,  // v_and_b32_e32 v3, 3, v3
+    0x7E080280u,  // v_mov_b32_e32 v4, 0
+    0x7D880004u,  // v_cmp_gt_u32_e32 vcc, s4, v0
+    0xBE86246Au,  // s_and_saveexec_b64 s[6:7], vcc
+    0xBF88001Bu,  // s_cbranch_execz END
+    0xD8340000u, 0x00000002u,  // ds_write_b32 v2, v0
+    0xBF8C007Fu,  // s_waitcnt lgkmcnt(0)
+    0x7E0A0280u,  // v_mov_b32_e32 v5, 0
+    0xBE8A047Eu,  // s_mov_b64 s[10:11], exec
+    0x4A080B04u,  // v_add_i32_e32 v4, vcc, v4, v5
+    0xD8D80000u, 0x09000002u,  // ds_read_b32 v9, v2
+    0xBF8C007Fu,  // s_waitcnt lgkmcnt(0)
+    0x4A080909u,  // v_add_i32_e32 v4, vcc, v9, v4
+    0x4A080900u,  // v_add_i32_e32 v4, vcc, v0, v4
+    0x4A0A0A81u,  // v_add_i32_e32 v5, vcc, 1, v5
+    0x7D860705u,  // v_cmp_le_u32_e32 vcc, v5, v3
+    0x87FE6A7Eu,  // s_and_b64 exec, exec, vcc
+    0xBF89FFF6u,  // s_cbranch_execnz LOOP
+    0xBEFE040Au,  // s_mov_b64 exec, s[10:11]
+    0x7D840681u,  // v_cmp_eq_u32_e32 vcc, 1, v3
+    0xBE8C246Au,  // s_and_saveexec_b64 s[12:13], vcc
+    0xBF880002u,  // s_cbranch_execz SKIP
+    0x4A0808FFu, 0x00000064u,  // v_add_i32_e32 v4, vcc, 0x64, v4
+    0xBEFE040Cu,  // s_mov_b64 exec, s[12:13]
+    0x3A0E0484u,  // v_xor_b32_e32 v7, 4, v2
+    0xD8D80000u, 0x06000007u,  // ds_read_b32 v6, v7
+    0xBF8C007Fu,  // s_waitcnt lgkmcnt(0)
+    0x4A080906u,  // v_add_i32_e32 v4, vcc, v6, v4
+    0xBEFE0406u,  // s_mov_b64 exec, s[6:7]
+    0x34100082u,  // v_lshlrev_b32_e32 v8, 2, v0
+    0xE0701000u, 0x80000408u,  // buffer_store_dword v4, v8, s[0:3], 0 offen
+    0xBF810000u,  // s_endpgm
+};
+
+// Loops of a text that run per lane: a `for (;;)` whose body exchanges nothing between the SIMD groups
+// (no simd_any / simd_ballot: a lock-step loop decides "any lane still in it" through them).
+static size_t PerLaneLoops(const std::string& t) {
+    size_t n = 0;
+    for (size_t at = 0; (at = t.find("for (;;)", at)) != std::string::npos; at += 8) {
+        const size_t open = t.find('{', at);
+        if (open == std::string::npos) break;
+        size_t depth = 0, end = open;
+        for (; end < t.size(); ++end) {
+            if (t[end] == '{') ++depth;
+            else if (t[end] == '}' && --depth == 0) break;
+        }
+        const std::string body = t.substr(open, end - open);
+        n += body.find("simd_any") == std::string::npos && body.find("simd_ballot") == std::string::npos;
+    }
+    return n;
+}
+
 // The text of kernel k for a workgroup of `threads`, with or without the setting.
-static std::string Text(const uint32_t* code, size_t bytes, uint32_t threads, bool real_loops) {
+static std::string Text(const uint32_t* code, size_t bytes, uint32_t threads, bool real_loops, uint32_t lds_bytes = 2048) {
     gcn_runtime_info rt;
     gcn_compile_desc d;
     gcn_profile prof;
@@ -271,7 +333,7 @@ static std::string Text(const uint32_t* code, size_t bytes, uint32_t threads, bo
     rt.num_user_data = 6;
     rt.cs.workgroup_size[0] = threads;
     rt.cs.workgroup_size[1] = rt.cs.workgroup_size[2] = 1;
-    rt.cs.shared_memory_size = 2048;
+    rt.cs.shared_memory_size = lds_bytes;
     d.hw_stage = GCN_HW_CS;
     d.sw_stage = GCN_SW_COMPUTE;
     d.code = code;
@@ -409,6 +471,29 @@ int main() {
                 printf("wave loops: %s, %u threads: %zu lanes as the GCN wave, with and without the setting\n", c.name, threads,
                        checked);
             }
+        // per-lane loops: A has one with the setting, F (LDS in the loop) none; with its LDS in a storage buffer (64 KiB:
+        // over Metal's 32 KiB) F is not split at all, and the setting changes nothing
+        struct LoopCase {
+            const char* name;
+            const uint32_t* code;
+            size_t bytes;
+            uint32_t lds;
+            size_t want_on;
+        } loops[] = {{"A", kA, sizeof(kA), 2048, 1}, {"F", kF, sizeof(kF), 2048, 0}, {"F storage LDS", kF, sizeof(kF), 65536, 1}};
+        for (const LoopCase& l : loops) {
+            const std::string off = Text(l.code, l.bytes, 64, false, l.lds), on = Text(l.code, l.bytes, 64, true, l.lds);
+            if (off.empty() || on.empty()) return 1;
+            const size_t n_off = PerLaneLoops(off), n_on = PerLaneLoops(on);
+            if (getenv("WAVE_LOOPS_PRINT"))
+                printf("%s: per-lane loops %zu -> %zu, threadgroup LDS %s\n", l.name, n_off, n_on,
+                       on.find("threadgroup spvUnsafeArray") != std::string::npos ? "yes" : "no");
+            const bool storage = l.lds > 32768;
+            if (storage ? off != on : (n_off != 0 || n_on != l.want_on)) {
+                fprintf(stderr, "FAIL: %s: per-lane loops %zu -> %zu, want %s\n", l.name, n_off, n_on,
+                        storage ? "the same text" : l.want_on ? "0 -> 1" : "0 -> 0");
+                ++fails;
+            }
+        }
         if (fails) return 1;
         printf("wave loops: ok\n");
     }

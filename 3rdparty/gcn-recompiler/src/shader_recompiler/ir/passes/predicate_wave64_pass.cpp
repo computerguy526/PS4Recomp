@@ -50,6 +50,7 @@
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/passes/lane_mask_bits.h"
 #include "shader_recompiler/ir/passes/lane_slot.h"
+#include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/passes/wave_uniformity.h"
 #include "shader_recompiler/ir/post_order.h"
 #include "shader_recompiler/ir/program.h"
@@ -889,6 +890,13 @@ private:
         for (const IR::Block* block : blocks) {
             for (const IR::Inst& inst : block->Instructions()) {
                 if (inst.GetOpcode() == IR::Opcode::Barrier || IsUnsupportedSideEffect(inst.GetOpcode())) {
+                    return false;
+                }
+                // workgroup memory in a storage buffer (SharedMemoryToStoragePass): an access
+                // HasSharedAccess does not see, which needs GCN's lock-step order as well
+                if (IsBufferInstruction(inst) && inst.Arg(0).IsImmediate() &&
+                    inst.Arg(0).U32() < program.info.buffers.size() &&
+                    program.info.buffers[inst.Arg(0).U32()].buffer_type == BufferType::SharedMemory) {
                     return false;
                 }
                 if (inst.GetOpcode() == IR::Opcode::SetVirtualRegister &&
