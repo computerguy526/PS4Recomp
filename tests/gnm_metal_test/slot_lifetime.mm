@@ -128,10 +128,15 @@ int main() {
         }
         CHECK(be->WaitForRoom(seq, 1, 10000));
         CHECK(((const uint32_t*)dst.contents)[7] == 0x11223344u);
-        // seq 3: seq 2's part recycled: A is released now (no slot holds it, no part keeps it)
+        // seq 3: seq 2's part recycled: A is released now (no slot holds it, no part keeps it). With frame batching
+        // (PS4_GNM_RES_FRAME_COMMIT, default on) its removal waits for a frame end: the residency set holds it until the
+        // first commit after one (released below, after seq 3's commit).
+        const char* fc = getenv("PS4_GNM_RES_FRAME_COMMIT");
+        const bool batched = !(fc && !strcmp(fc, "0"));
+        be->NoteFrameEnd();
         be->BeginCmd(GnmCmdTarget::Main, @"seq 3", false);
         @autoreleasepool {
-            CHECK(weak_a == nil);
+            CHECK(batched ? weak_a != nil : weak_a == nil);
         }
         be->BeginCompute(false);
         be->SetComputePipeline(pso);
@@ -139,6 +144,9 @@ int main() {
         dispatch(); // slot 0 = B
         commit_wait();
         CHECK(((const uint32_t*)dst.contents)[7] == 0x55667788u);
+        @autoreleasepool {
+            CHECK(weak_a == nil); // released in either order: no leak
+        }
         for (int i = 0; i < 1000 && g_done.load() < 3; ++i) usleep(1000); // completions run on Metal's queue
         if (g_failed.load() || g_done.load() != 3) fprintf(stderr, "completions %d, failed %d\n", g_done.load(), g_failed.load());
         CHECK(g_failed.load() == 0 && g_done.load() == 3);

@@ -25,4 +25,7 @@ func TestMetalSlotLifetime(t *testing.T) {
 		t.Fatalf("build native Metal regression: %v\n%s", err, out)
 	}
 	runMetalTestBinary(t, bin)
+	// the residency removals of the old order (PS4_GNM_RES_FRAME_COMMIT=0: at every commit)
+	t.Setenv("PS4_GNM_RES_FRAME_COMMIT", "0")
+	runMetalTestBinary(t, bin)
 }
