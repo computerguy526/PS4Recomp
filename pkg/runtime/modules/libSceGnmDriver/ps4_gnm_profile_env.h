@@ -13,6 +13,7 @@
  *   PS4_GNM_DYNAMIC_STRIDES=1  gcn_profile::dynamic_buffer_strides
  *   PS4_GNM_NO_BOUNDS_EMIT     gcn_profile::needs_buffer_bounds_checks off (debug A/B)
  *   PS4_GNM_MEMTIME_TICKS=n    gcn_profile::memtime_ticks_per_read (s_memtime advances n per read; 0: constant 1)
+ *   PS4_GNM_WAVE_LOOPS=1       gcn_profile::wave64_real_loops (wave64 compute: real loops, fewer LDS barriers)
  *   PS4_GNM_NO_ADDRESS_CHECK=1 no gcn_set_image_address_check (AddressCheckOn): see there
  *
  * No Metal; tested by TestGnmExtract (TestProfileEnv).
@@ -37,6 +38,7 @@ inline void ApplyProfileEnv(gcn_profile* p, EnvFn env = ::getenv) {
     if (const char* e = env("PS4_GNM_IMAGE_TABLE_CAP"); e && atoi(e) > 0) p->open_table_entries = (uint32_t)std::min(atoi(e), 64);
     if (const char* e = env("PS4_GNM_DYNAMIC_STRIDES")) p->dynamic_buffer_strides = e[0] == '1';
     if (const char* e = env("PS4_GNM_MEMTIME_TICKS"); e && atoi(e) > 0) p->memtime_ticks_per_read = (uint32_t)atoi(e);
+    if (const char* e = env("PS4_GNM_WAVE_LOOPS")) p->wave64_real_loops = e[0] == '1';
 }
 
 // Whether the renderer tells a T# table entry at an unmapped guest address from a mapped one (the null image

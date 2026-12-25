@@ -147,6 +147,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     program.syntax_list = Shader::Gcn::BuildASL(pools, cfg, info);
     program.blocks = GenerateBlocks(program.syntax_list);
     program.post_order_blocks = Shader::IR::PostOrder(program.syntax_list.front().data.block);
+    program.block_pool = &pools.block_pool;
 
     // Run optimization passes on structured graph
     Shader::Optimization::SsaRepairPass(program);

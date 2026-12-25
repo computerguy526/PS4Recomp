@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include "shader_recompiler/frontend/instruction.h"
 #include "shader_recompiler/info.h"
@@ -11,6 +12,13 @@
 #include "shader_recompiler/ir/basic_block.h"
 
 namespace Shader::IR {
+
+// PS4Recomp (passes/lane_slot.h): an LDS write to the lane's own slot, stride * lane + offset
+struct LaneSlot {
+    u32 stride = 0; // bytes between the slots of neighbouring lanes
+    u32 offset = 0; // of lane 0's slot
+    u32 width = 0;  // bytes written
+};
 
 struct Program {
     explicit Program(Info& info_) : info{info_} {}
@@ -38,6 +46,13 @@ struct Program {
     // the wave's scalar state: predicate_wave64_pass.cpp writes them for the whole wave.
     std::unordered_set<const Inst*> lane_mask_phis;
     std::unordered_set<u64> scalar_mask_vregs;
+    // PS4Recomp: the pool the program's blocks come from, for passes on the structured program that
+    // add blocks (predicate_wave64_pass.cpp real loops); null where no pass may add any
+    Common::ObjectPool<Block>* block_pool{};
+    // PS4Recomp (Profile::wave64_real_loops): LDS writes of predicated code that go to their lane's
+    // own slot (passes/lane_slot.h), written once instead of once per half; SharedMemoryBarrierPass
+    // leaves out the barrier between two of them that no two lanes share a byte of
+    std::unordered_map<const Inst*, LaneSlot> lane_slot_writes;
     Info& info;
 };
 

@@ -73,6 +73,9 @@ struct Profile {
     // PS4Recomp: indexed buffer accesses of compute shaders take the V# stride from the user data at
     // run time (resource_patching_pass.cpp RuntimeStride): one text for every stride
     bool dynamic_buffer_strides{};
+    // PS4Recomp: predicate_wave64_pass.cpp / shared_memory_barrier_pass.cpp real loops, merge
+    // barriers only after branches with LDS accesses, lane-private LDS writes (PS4_GNM_WAVE_LOOPS)
+    bool wave64_real_loops{};
     bool wave64_force_fallback{}; // PS4Recomp: testing only (GCN_COMPILE_WAVE64_FALLBACK)
 
     template <typename Stage>

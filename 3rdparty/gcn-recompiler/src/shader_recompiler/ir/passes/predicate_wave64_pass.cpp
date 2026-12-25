@@ -27,6 +27,15 @@
 // if itself need not be predicated (HoistLaneReads). The pass runs on the structured program
 // before SSA is rebuilt (SsaRewritePass turns the predicate and the masked registers back into
 // values).
+//
+// With Profile::wave64_real_loops (PS4_GNM_WAVE_LOOPS) a loop nested in predicated code whose code
+// needs nothing of the whole wave (RealLoop: no lane read or ballot that needs it, no barrier, no
+// LDS access, no break or end that leaves code around it, and its scalar state stays in it as for
+// a RealBranch) is no longer predicated: it becomes a real per-lane loop, unchanged inside, in a
+// new if on P (lanes outside P skip it). It no longer iterates in every invocation until the whole
+// workgroup has left it, with an exchange of "any lane of the wave" per iteration; a lane runs
+// only its own iterations. Values it computes reach the code after it through registers, as those
+// of a predicated loop do (KeepLoopResults).
 
 #include <algorithm>
 #include <ranges>
@@ -40,6 +49,7 @@
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/passes/lane_mask_bits.h"
+#include "shader_recompiler/ir/passes/lane_slot.h"
 #include "shader_recompiler/ir/passes/wave_uniformity.h"
 #include "shader_recompiler/ir/post_order.h"
 #include "shader_recompiler/ir/program.h"
@@ -59,7 +69,9 @@ enum class Mode {
     RealBranch,   // an if in a predicated region with no barriers in it and no scalar state
                   // read outside the scope that wrote it: a real branch for P && cond,
                   // unchanged inside
-    InBranch,     // nested in a RealBranch if: unchanged code that only its lanes run
+    InBranch,     // nested in a RealBranch if or a RealLoop: unchanged code that only its lanes run
+    RealLoop,     // Profile::wave64_real_loops: a loop in a predicated region that needs nothing of
+                  // the whole wave: a real per-lane loop in an if on P, unchanged inside
 };
 
 // What a condition can differ between: nothing in the workgroup, waves, or lanes.
@@ -289,10 +301,10 @@ std::optional<size_t> WrittenOperand(IR::Opcode op) {
 
 class Pass {
 public:
-    Pass(IR::Program& program_, u32 num_threads, bool force_fallback_)
+    Pass(IR::Program& program_, u32 num_threads, bool force_fallback_, bool real_loops_)
         : program{program_}, syntax{program_.syntax_list}, uniformity{program_.info},
           wave_uniformity{program_.info, true}, lds_needs_wave{num_threads == 64},
-          force_fallback{force_fallback_} {}
+          force_fallback{force_fallback_}, real_loops{real_loops_ && program_.block_pool != nullptr} {}
 
     void Run() {
         if (!BuildRegions()) {
@@ -850,6 +862,139 @@ private:
                (lds_needs_wave || !HasSharedAccess(region)) && ScalarStateStaysInScope(region);
     }
 
+    // Profile::wave64_real_loops: whether a loop nested in a predicated region can run as a real
+    // per-lane loop (Mode::RealLoop). Nothing in it (nested regions and hoisted lane reads
+    // included) needs the whole wave; no break nested in it leaves a loop around it and no end is
+    // in it (Region::exits); it accesses no workgroup memory (GCN's lock-step LDS order between
+    // the halves of a wave is kept by predicated code only, see CanHoistLaneReads); its scalar
+    // state is dead where it is left (ScalarStateStaysInScope: GCN runs its scalar code for the
+    // whole wave while any lane is in it, a subgroup here only while one of its own lanes is);
+    // it has a preheader, its header and its merge block right after its Repeat (where WrapRealLoop
+    // puts the if around it); and what it computes for the code after it can go through a
+    // register (a selectable value that is not a lane mask bit).
+    bool CanRunRealLoop(const Region& region) {
+        if (!real_loops || region.type != NodeType::Loop || region.needs_wave || region.exits) {
+            return false;
+        }
+        if (region.open < 2 || !IsBlockNode(region.open - 1) || !IsBlockNode(region.open - 2) ||
+            !IsBlockNode(region.close + 1) || BlockAt(region.close + 1) != MergeOf(region)) {
+            return false;
+        }
+        if (HasSharedAccess(region) || (region.scalar_writes && !ScalarStateStaysInScope(region))) {
+            return false;
+        }
+        const auto blocks = LoopBlocks(region);
+        const std::unordered_set<u64> uniform_regs = UniformLoopRegisters(blocks);
+        std::unordered_map<const IR::Inst*, bool> memo;
+        for (const IR::Block* block : blocks) {
+            for (const IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() == IR::Opcode::Barrier || IsUnsupportedSideEffect(inst.GetOpcode())) {
+                    return false;
+                }
+                if (inst.GetOpcode() == IR::Opcode::SetVirtualRegister &&
+                    uniform_regs.contains(inst.Arg(0).VirtualReg().Key())) {
+                    // the wave's state carried in a register: not read after the loop
+                    bool read_after = false;
+                    ForEachReachedRead(inst, [&](const IR::Inst* read) {
+                        read_after |= !std::ranges::contains(blocks, read->GetParent());
+                    });
+                    if (read_after) {
+                        return false;
+                    }
+                }
+                if (inst.Type() == IR::Type::Void) {
+                    continue;
+                }
+                const bool used_after = std::ranges::any_of(inst.Uses(), [&](const IR::Use& use) {
+                    return !std::ranges::contains(blocks, use.user->GetParent());
+                });
+                if (!used_after) {
+                    continue;
+                }
+                if (inst.Type() == IR::Type::U1 || !IsSelectable(inst.Type()) ||
+                    UniformInLoop(IR::Value{const_cast<IR::Inst*>(&inst)}, uniform_regs, memo)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // The virtual registers written in a loop (lowered phis of its loop-carried values) that hold
+    // the same value in every lane of the wave: every write of one is of such a value, assuming
+    // that of the others (largest fixpoint). GCN keeps such state (scalar registers) for the whole
+    // wave while any lane runs the loop; a real loop keeps it per subgroup, only while one of the
+    // subgroup's lanes does.
+    std::unordered_set<u64> UniformLoopRegisters(const std::vector<IR::Block*>& blocks) {
+        std::unordered_set<u64> regs;
+        std::vector<const IR::Inst*> writes;
+        for (const IR::Block* block : blocks) {
+            for (const IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() == IR::Opcode::SetVirtualRegister) {
+                    regs.insert(inst.Arg(0).VirtualReg().Key());
+                }
+            }
+        }
+        for (IR::Block* block : program.blocks) {
+            for (const IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() == IR::Opcode::SetVirtualRegister &&
+                    regs.contains(inst.Arg(0).VirtualReg().Key())) {
+                    writes.push_back(&inst);
+                }
+            }
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            std::unordered_map<const IR::Inst*, bool> memo;
+            for (const IR::Inst* write : writes) {
+                const u64 key = write->Arg(0).VirtualReg().Key();
+                if (regs.contains(key) && !UniformInLoop(write->Arg(1), regs, memo)) {
+                    regs.erase(key);
+                    changed = true;
+                }
+            }
+        }
+        return regs;
+    }
+
+    // Whether a value is the same in every lane of the wave, with the registers in `regs` counted
+    // as such (UniformLoopRegisters). Pure computations of such values are; anything else only when
+    // WaveUniformity says so.
+    bool UniformInLoop(const IR::Value& value, const std::unordered_set<u64>& regs,
+                       std::unordered_map<const IR::Inst*, bool>& memo, int depth = 0) {
+        if (value.IsImmediate()) {
+            return true;
+        }
+        const IR::Inst* const inst = value.Inst();
+        if (const auto it = memo.find(inst); it != memo.end()) {
+            return it->second;
+        }
+        bool result;
+        if (wave_uniformity.IsUniform(value)) {
+            result = true;
+        } else if (inst->GetOpcode() == IR::Opcode::GetVirtualRegister) {
+            result = regs.contains(inst->Arg(0).VirtualReg().Key());
+        } else if (depth > 64 || inst->MayHaveSideEffects() || inst->Type() == IR::Type::Void ||
+                   IR::IsPhi(*inst) || inst->GetOpcode() == IR::Opcode::GetAttributeU32) {
+            result = false;
+        } else {
+            memo[inst] = false; // a cycle is not uniform by itself
+            // a source of its own (an attribute, a lane id: only immediate operands) that
+            // WaveUniformity does not call uniform differs between lanes
+            result = std::ranges::any_of(std::views::iota(size_t{0}, inst->NumArgs()),
+                                         [&](size_t i) { return !inst->Arg(i).IsImmediate(); });
+            for (size_t i = 0; i < inst->NumArgs() && result; ++i) {
+                const IR::Value arg = inst->Arg(i);
+                if (arg.IsImmediate()) {
+                    continue;
+                }
+                result = UniformInLoop(arg, regs, memo, depth + 1);
+            }
+        }
+        memo[inst] = result;
+        return result;
+    }
+
     bool BuildRegions() {
         std::vector<int> stack;
         bool has_regions = false;
@@ -1040,7 +1185,7 @@ private:
                 break;
             case Mode::Predicated:
                 if (!branch) {
-                    region.mode = Mode::Predicated;
+                    region.mode = CanRunRealLoop(region) ? Mode::RealLoop : Mode::Predicated;
                 } else {
                     region.mode = plain ? Mode::RealBranch : Mode::MaskedBranch;
                 }
@@ -1051,6 +1196,7 @@ private:
                 break;
             case Mode::RealBranch:
             case Mode::InBranch:
+            case Mode::RealLoop:
                 region.mode = Mode::InBranch;
                 break;
             }
@@ -1636,8 +1782,13 @@ private:
                 continue;
             }
             if (predicated && IsSharedWrite(*inst)) {
-                WriteSharedInHalves(block, inst);
-                continue;
+                if (const auto slot = OwnLaneSlot(*inst)) {
+                    // one write: no two lanes share a byte of it (masked below, as other effects)
+                    program.lane_slot_writes[inst] = *slot;
+                } else {
+                    WriteSharedInHalves(block, inst);
+                    continue;
+                }
             }
             IR::IREmitter before{*block, at};
             before.PredicatedBegin(Predicate(before));
@@ -1652,6 +1803,48 @@ private:
                 user->SetArg(operand, result);
             }
         }
+    }
+
+    // Profile::wave64_real_loops: the slot of an LDS write (not an atomic) of a 64-thread workgroup
+    // to its lane's own slot (lane_slot.h). A ballot of `true` gives the full mask of the wave where
+    // every invocation runs it: in a block outside every region but uniform ifs (no lane has left
+    // anything there) of a program none of whose lanes ends early.
+    std::optional<IR::LaneSlot> OwnLaneSlot(const IR::Inst& inst) {
+        if (!real_loops || !lds_needs_wave || lanes_may_end) {
+            return std::nullopt;
+        }
+        u32 width = 0;
+        switch (inst.GetOpcode()) {
+        case IR::Opcode::WriteSharedU16:
+            width = 2;
+            break;
+        case IR::Opcode::WriteSharedU32:
+            width = 4;
+            break;
+        case IR::Opcode::WriteSharedU64:
+            width = 8;
+            break;
+        default:
+            return std::nullopt;
+        }
+        FindInnermost();
+        const auto full_mask = [&](const IR::Inst& ballot) {
+            if (!ballot.Arg(0).IsImmediate() || !ballot.Arg(0).U1()) {
+                return false;
+            }
+            const auto it = innermost.find(ballot.GetParent());
+            if (it == innermost.end()) {
+                return true;
+            }
+            for (int r = it->second; r >= 0; r = regions[r].parent) {
+                if (regions[r].type != NodeType::If || regions[r].divergent ||
+                    regions[r].mode != Mode::Unchanged) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        return LaneSlotOf(inst.Arg(0), width, full_mask);
     }
 
     // An LDS write or atomic is one step of the wave: the lower subgroup of each wave runs it,
@@ -1971,7 +2164,8 @@ private:
         }
         size_t num_predicated = 0;
         for (const Region& region : regions) {
-            if (region.mode == Mode::Predicated && region.type == NodeType::Loop) {
+            if ((region.mode == Mode::Predicated && region.type == NodeType::Loop) ||
+                region.mode == Mode::RealLoop) {
                 KeepLoopResults(region);
             }
         }
@@ -2031,8 +2225,90 @@ private:
             }
             RemoveEnds();
         }
-        LOG_INFO(Render_Recompiler, "wave64: {} EXEC-divergent ifs and loops run predicated",
-                 num_predicated);
+        // last: the if around a real loop adds syntax nodes (region indices are stale afterwards)
+        size_t num_real_loops = 0;
+        std::vector<IR::Block*> real_loop_merges;
+        for (const Region& region : regions) {
+            if (region.mode == Mode::RealLoop) {
+                real_loop_merges.push_back(MergeOf(region));
+            }
+        }
+        for (IR::Block* merge : real_loop_merges) {
+            WrapRealLoop(merge);
+            ++num_real_loops;
+        }
+        if (num_real_loops != 0) {
+            program.blocks.clear();
+            for (const IR::AbstractSyntaxNode& node : syntax) {
+                if (node.type == NodeType::Block) {
+                    program.blocks.push_back(node.data.block);
+                }
+            }
+            program.post_order_blocks = IR::PostOrder(syntax.front().data.block);
+        }
+        LOG_INFO(Render_Recompiler, "wave64: {} EXEC-divergent ifs and loops run predicated, {} loops per lane",
+                 num_predicated, num_real_loops);
+    }
+
+    // Mode::RealLoop: the loop whose merge block is `merge`, unchanged, in an if on P:
+    //   preheader; If(P) header Loop ... Repeat; M' (new, empty) EndIf; merge
+    // The loop and its breaks leave to M', which falls through to the if's merge (the loop's old
+    // merge). A lane outside P skips the loop, a lane in P runs it as written. The if is a branch
+    // nested in predicated code (Program::branch_merges): SharedMemoryBarrierPass puts no barrier
+    // in it, and its merge is reached by every invocation again.
+    void WrapRealLoop(IR::Block* merge) {
+        size_t loop = 0;
+        while (loop < syntax.size() &&
+               !(syntax[loop].type == NodeType::Loop && syntax[loop].data.loop.merge == merge)) {
+            ++loop;
+        }
+        size_t repeat = loop;
+        while (repeat < syntax.size() &&
+               !(syntax[repeat].type == NodeType::Repeat && syntax[repeat].data.repeat.merge == merge)) {
+            ++repeat;
+        }
+        ASSERT_MSG(repeat < syntax.size() && loop >= 2 && IsBlockNode(loop - 1) && IsBlockNode(loop - 2) &&
+                       IsBlockNode(repeat + 1) && BlockAt(repeat + 1) == merge,
+                   "wave64: a real loop lost its shape");
+        IR::Block* const pre = BlockAt(loop - 2);
+        IR::Block* const header = BlockAt(loop - 1);
+        IR::Block* const exit = program.block_pool->Create(*merge->inst_pool);
+        // the loop's blocks leave to M' instead of the merge
+        for (size_t i = loop - 1; i < repeat; ++i) {
+            if (!IsBlockNode(i)) {
+                if (syntax[i].type == NodeType::Break && syntax[i].data.break_node.merge == merge) {
+                    syntax[i].data.break_node.merge = exit;
+                }
+                continue;
+            }
+            IR::Block* const block = BlockAt(i);
+            for (IR::Block*& succ : block->imm_successors) {
+                if (succ == merge) {
+                    succ = exit;
+                    std::erase(merge->imm_predecessors, block);
+                    exit->imm_predecessors.push_back(block);
+                }
+            }
+        }
+        syntax[loop].data.loop.merge = exit;
+        syntax[repeat].data.repeat.merge = exit;
+        exit->AddBranch(merge);
+        pre->AddBranch(merge);
+        IR::IREmitter ir{*pre};
+        IR::AbstractSyntaxNode if_node{};
+        if_node.type = NodeType::If;
+        if_node.data.if_node.cond = ir.ConditionRef(Predicate(ir));
+        if_node.data.if_node.body = header;
+        if_node.data.if_node.merge = merge;
+        IR::AbstractSyntaxNode exit_node{};
+        exit_node.type = NodeType::Block;
+        exit_node.data.block = exit;
+        IR::AbstractSyntaxNode end_if{};
+        end_if.type = NodeType::EndIf;
+        end_if.data.end_if.merge = merge;
+        syntax.insert(syntax.begin() + std::ptrdiff_t(repeat + 1), {exit_node, end_if});
+        syntax.insert(syntax.begin() + std::ptrdiff_t(loop - 1), if_node);
+        program.branch_merges.insert(merge);
     }
 
     IR::Program& program;
@@ -2041,6 +2317,7 @@ private:
     WaveUniformity wave_uniformity; // the same in every lane of each wave
     const bool lds_needs_wave;
     const bool force_fallback; // GCN_COMPILE_WAVE64_FALLBACK (tests)
+    const bool real_loops;     // Profile::wave64_real_loops (Mode::RealLoop)
     std::vector<Region> regions;
     std::unordered_set<const IR::Inst*> mask_values;
     bool mask_values_known = false;
@@ -2078,7 +2355,7 @@ void PredicateWave64Pass(IR::Program& program, const RuntimeInfo& runtime_info,
         num_threads <= 32) {
         return;
     }
-    Pass{program, num_threads, profile.wave64_force_fallback}.Run();
+    Pass{program, num_threads, profile.wave64_force_fallback, profile.wave64_real_loops}.Run();
 }
 
 } // namespace Shader::Optimization

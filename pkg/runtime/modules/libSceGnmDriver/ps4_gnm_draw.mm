@@ -4715,6 +4715,9 @@ uint64_t GuestAbi() {
 }
 
 std::string FinalMsl(const gcn_shader* sh, uint32_t hw, std::string* twin = nullptr);
+// PS4_GNM_WAVE_LOOPS twins (NoteWaveLoopsTwin): the text of a compute shader made without the setting
+std::mutex g_wave_twin_mu;
+std::unordered_map<const gcn_shader*, std::string> g_wave_twin;
 // PS4_GNM_TWIN_CHECK=1 (diagnostics, local; ): see TwinCheck
 bool TwinCheckOn() {
     static const bool on = [] {
@@ -5850,6 +5853,24 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
     std::string msl_str;
     if (!(AheadMslOn() && AheadMsl().Take(ps4gnm::AheadTexts::NameOf(gcn_shader_msl(sh), hw), &msl_str)))
         msl_str = FinalMsl(sh, hw, TwinCheckOn() ? &twin : nullptr);
+    if (TwinCheckOn() && hw == GCN_HW_CS) {
+        // PS4_GNM_WAVE_LOOPS: the twin is the text made without it (NoteWaveLoopsTwin), with the same final steps
+        std::string off;
+        {
+            std::lock_guard<std::mutex> lk(g_wave_twin_mu);
+            if (auto it = g_wave_twin.find(sh); it != g_wave_twin.end()) {
+                off = std::move(it->second);
+                g_wave_twin.erase(it);
+            }
+        }
+        if (!off.empty()) {
+            twin = FinalMslStr(off.c_str(), false, hw, nullptr);
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 200)
+                fprintf(stderr, "[gnm-wave] cs 0x%llx: twin = the text without PS4_GNM_WAVE_LOOPS (%zu -> %zu bytes)\n",
+                        (unsigned long long)code_addr, twin.size(), msl_str.size());
+        }
+    }
     if (!twin.empty()) s->twin_msl = std::make_shared<const std::string>(std::move(twin));
     const char* msl = msl_str.c_str();
     DumpMsl(s, msl);
@@ -6271,6 +6292,30 @@ gcn_compile_desc ShaderCompileDesc(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_r
     return desc;
 }
 
+// PS4_GNM_WAVE_LOOPS=1 with PS4_GNM_TWIN_CHECK=1 (diagnostics): a compute shader translated with
+// gcn_profile::wave64_real_loops is translated once more without it, from the same desc (guest memory read
+// again right away); a different text is the twin TwinCheck runs against it (FinishShader takes it).
+// Only shaders translated in the session (PS4_GNM_NO_GCN_CACHE=1 for all of them).
+void NoteWaveLoopsTwin(const gcn_compile_desc& made_with, const gcn_shader* sh) {
+    if (!sh || made_with.hw_stage != GCN_HW_CS || !TwinCheckOn() || !S.profile.wave64_real_loops) return;
+    const char* on = gcn_shader_msl(sh);
+    if (!on) return;
+    gcn_profile off = S.profile;
+    off.wave64_real_loops = false;
+    gcn_compile_desc d = ShaderCompileDesc((gcn_hw_stage)made_with.hw_stage, (gcn_sw_stage)made_with.sw_stage,
+                                           *made_with.runtime, made_with.code_addr, made_with.user_data, true);
+    d.profile = &off;
+    d.pool = made_with.pool;
+    d.pool_count = made_with.pool_count;
+    gcn_shader* o = nullptr;
+    char err[256] = {0};
+    if (gcn_compile(&d, &o, err, sizeof(err)) == GCN_OK && o && gcn_shader_msl(o) && strcmp(gcn_shader_msl(o), on) != 0) {
+        std::lock_guard<std::mutex> lk(g_wave_twin_mu);
+        g_wave_twin[sh] = gcn_shader_msl(o);
+    }
+    if (o) gcn_shader_destroy(o);
+}
+
 // PS4_GNM_FAST_FIT=1: the permutation lookup of a draw first asks gcn_shader_sharps_fit whether the
 // program's last permutation fits (ps4_gnm_fast_fit.h); anything but a yes takes the full lookup.
 // PS4_GNM_FAST_FIT_CHECK=<n>: every n-th yes is checked with the full lookup, which then counts.
@@ -6474,6 +6519,7 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
             jd.read_ctx = &job->trace;
             char jerr[1024] = {0};
             gcn_status st = gcn_compile(&jd, &job->sh, jerr, sizeof(jerr));
+            if (st == GCN_OK) NoteWaveLoopsTwin(jd, job->sh);
             if (st != GCN_OK) {
                 if (job->sh) gcn_shader_destroy(job->sh);
                 job->sh = nullptr;
@@ -6509,6 +6555,7 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
     const double t0 = CFAbsoluteTimeGetCurrent();
     const gcn_status st = gcn_compile(&d, &sh, err, sizeof(err));
     g_hitch.gcn_ms += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    if (st == GCN_OK) NoteWaveLoopsTwin(d, sh);
     NoteLiveGcn(tess_stage, hw, sw, code_addr, vec.size(), false, cacheable, trace.over, rt);
     if (st != GCN_OK) {
         RLog("compile-fail", "shader 0x%llx (hw %u) failed to compile: status %d: %s",

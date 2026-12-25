@@ -295,16 +295,17 @@ static void TestProfileEnv() {
     ps4gnm::ApplyProfileEnv(&p, FakeEnv);
     Check(!memcmp(&p, &d, sizeof(p)), "no settings: the profile as it was");
     static const char* const all[] = {"PS4_GNM_LANE_PAST_END", "1", "PS4_GNM_POINTER_READS", "1", "PS4_GNM_IMAGE_TABLE_CAP", "99",
-                                      "PS4_GNM_DYNAMIC_STRIDES", "1", "PS4_GNM_NO_BOUNDS_EMIT", "", nullptr};
+                                      "PS4_GNM_DYNAMIC_STRIDES", "1", "PS4_GNM_NO_BOUNDS_EMIT", "", "PS4_GNM_WAVE_LOOPS", "1", nullptr};
     g_env = all;
     ps4gnm::ApplyProfileEnv(&p, FakeEnv);
     Check(p.emulate_absent_lanes && p.lower_lane_pointers && p.open_table_entries == 64 && p.dynamic_buffer_strides &&
-              !p.needs_buffer_bounds_checks, "every setting; the table cap at most 64");
-    static const char* const off[] = {"PS4_GNM_LANE_PAST_END", "0", "PS4_GNM_DYNAMIC_STRIDES", "0", "PS4_GNM_IMAGE_TABLE_CAP", "x", nullptr};
+              !p.needs_buffer_bounds_checks && p.wave64_real_loops, "every setting; the table cap at most 64");
+    static const char* const off[] = {"PS4_GNM_LANE_PAST_END", "0", "PS4_GNM_DYNAMIC_STRIDES", "0", "PS4_GNM_IMAGE_TABLE_CAP", "x",
+                                      "PS4_GNM_WAVE_LOOPS", "0", nullptr};
     g_env = off;
     ps4gnm::ApplyProfileEnv(&p, FakeEnv);
-    Check(!p.emulate_absent_lanes && !p.dynamic_buffer_strides && p.open_table_entries == 64 && p.lower_lane_pointers,
-          "0 turns a switch off; what is not set stays");
+    Check(!p.emulate_absent_lanes && !p.dynamic_buffer_strides && p.open_table_entries == 64 && p.lower_lane_pointers &&
+              !p.wave64_real_loops, "0 turns a switch off; what is not set stays");
     static const char* const nochk[] = {"PS4_GNM_NO_ADDRESS_CHECK", "1", nullptr};
     static const char* const chk0[] = {"PS4_GNM_NO_ADDRESS_CHECK", "0", nullptr};
     g_env = nullptr;

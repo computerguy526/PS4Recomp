@@ -31,7 +31,7 @@ namespace {
 constexpr u32 kMagic = 0x534E4347; // "GCNS"
 // Bump when the serialized layout below changes without a source change elsewhere.
 #define GCN_SHADER_CACHE_FORMAT "4"
-constexpr u32 kFormatVersion = 23; // 2: Info::uses_guest_memory, 3: Info::null_image_reads,
+constexpr u32 kFormatVersion = 24; // 2: Info::uses_guest_memory, 3: Info::null_image_reads,
                                    // 4: Info::zeroed_write_lanes,
                                    // 5: Info::unpredicated_wave_regions / per_subgroup_lane_ops,
                                    // 6: Info::per_lane_ends (u4-graphics) or Info::image_tables,
@@ -60,6 +60,7 @@ constexpr u32 kFormatVersion = 23; // 2: Info::uses_guest_memory, 3: Info::null_
                                    //     ImageResource::variant_subkeys, Info::variant_keys_seen
                                    // 22: Profile::memtime_ticks_per_read
                                    // 23: Profile::nan_coords_zero
+                                   // 24: Profile::wave64_real_loops
 constexpr char kCacheId[] = GCN_BUILD_ID "-f" GCN_SHADER_CACHE_FORMAT;
 
 // Tripwires: a new member in one of these types must be added to Write()/Read() below.

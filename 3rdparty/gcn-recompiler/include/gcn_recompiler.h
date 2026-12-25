@@ -164,6 +164,14 @@ typedef struct gcn_profile {
                                                          accesses read the V# stride at run time
                                                          (where the user data hold the V#), so its
                                                          text is the same for every stride */
+    bool wave64_real_loops;                           /* false; true: wave64 compute shaders that run as
+                                                         32-wide subgroups keep fewer workgroup steps:
+                                                         a loop in predicated code that needs nothing of
+                                                         the whole wave runs as a real per-lane loop, a
+                                                         branch with no LDS access gets no barrier at its
+                                                         merge, and an LDS write to a slot of its own lane
+                                                         is one write (not one per half); see
+                                                         predicate_wave64_pass.cpp (PS4_GNM_WAVE_LOOPS) */
 } gcn_profile;
 
 /* supports_expanded_vertex_params: vertex k (0..2) of the primitive's per-vertex parameter at
