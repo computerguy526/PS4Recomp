@@ -241,6 +241,15 @@ unsigned long ps4_gnm_arena_keep(const char *env, const ps4_lowmem_preset *prese
 // is the word (NULL = unset); a value that is not a power of two in [2, 64] is ignored. Returns bytes.
 #define PS4_GNM_SUBWINDOW_DEFAULT_MB 16ull
 uint64_t ps4_gnm_subwindow_bytes(const char *env, const ps4_lowmem_preset *preset);
+// PS4_GNM_WINDOW_KB (default off): a small-range window below 2 MiB, a power of two in [64, 1024] KiB; it wins over
+// the size above (`mb_bytes`, from ps4_gnm_subwindow_bytes). Anything else (NULL, "", not a power of two, out of the
+// range) keeps `mb_bytes`. SotC 8 GB census (PS4_GNM_MEM_KINDS): binds asked for about a quarter of the 4 MiB windows.
+uint64_t ps4_gnm_subwindow_kb_bytes(const char *env, uint64_t mb_bytes);
+// The alignment of a small range that crosses a sub-window boundary: 2 MiB, or the sub-window when it is smaller.
+uint64_t ps4_gnm_cross_align_bytes(uint64_t subwindow);
+// The grain the no-copy accounting counts distinct bytes in: 2 MiB, or the sub-window down to 256 KiB, so windows
+// smaller than 2 MiB are not counted as 2 MiB each.
+uint64_t ps4_gnm_acct_grain_bytes(uint64_t subwindow);
 
 // ---- System memory pressure (PS4_GNM_MEMPRESSURE, or on with PS4_LOW_MEMORY) ----
 // A DISPATCH_SOURCE_TYPE_MEMORYPRESSURE event holds the renderer in its over-budget state (idle windows and

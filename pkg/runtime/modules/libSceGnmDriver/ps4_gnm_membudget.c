@@ -465,6 +465,25 @@ uint64_t ps4_gnm_subwindow_bytes(const char *env, const ps4_lowmem_preset *prese
     return mb << 20;
 }
 
+uint64_t ps4_gnm_subwindow_kb_bytes(const char *env, uint64_t mb_bytes) {
+    if (env && *env) {
+        char *e = NULL;
+        const unsigned long long v = strtoull(env, &e, 10);
+        if (e && !*e && v >= 64 && v <= 1024 && (v & (v - 1)) == 0) return (uint64_t)v << 10;
+    }
+    return mb_bytes;
+}
+
+uint64_t ps4_gnm_cross_align_bytes(uint64_t subwindow) {
+    const uint64_t two = 2ull << 20;
+    return subwindow && subwindow < two ? subwindow : two;
+}
+
+uint64_t ps4_gnm_acct_grain_bytes(uint64_t subwindow) {
+    const uint64_t g = ps4_gnm_cross_align_bytes(subwindow);
+    return g < (256ull << 10) ? (256ull << 10) : g;
+}
+
 const char *ps4_lowmem_pick(const char *env, int preset_on, uint64_t preset_value, char *buf, unsigned long size) {
     if (env) return env;
     if (!preset_on || !buf || size < 2) return NULL;

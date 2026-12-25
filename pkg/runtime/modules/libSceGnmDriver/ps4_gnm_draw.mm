@@ -1972,10 +1972,16 @@ const uint64_t kWindow = PS4_GNM_WINDOW_SIZE;
 static const uint64_t kSubWindow = [] {
     ps4_lowmem_preset low{};
     ps4_lowmem_preset_init(&low, ps4_gpumem_mem_total(), getenv("PS4_LOW_MEMORY"));
-    return ps4_gnm_subwindow_bytes(getenv("PS4_GNM_WINDOW_MB"), &low);
+    // PS4_GNM_WINDOW_KB (default off): below 2 MiB (ps4_gnm_membudget.h)
+    const uint64_t b = ps4_gnm_subwindow_kb_bytes(getenv("PS4_GNM_WINDOW_KB"),
+                                                  ps4_gnm_subwindow_bytes(getenv("PS4_GNM_WINDOW_MB"), &low));
+    if (b < (2ull << 20))
+        fprintf(stderr, "[gnm-mem] small guest ranges bind through %llu KiB windows (PS4_GNM_WINDOW_KB)\n",
+                (unsigned long long)(b >> 10));
+    return b;
 }();
-const uint64_t kCrossWindowAlign = 2ull << 20;
-const uint64_t kAcctWindow = 2ull << 20;
+const uint64_t kCrossWindowAlign = ps4_gnm_cross_align_bytes(kSubWindow);
+const uint64_t kAcctWindow = ps4_gnm_acct_grain_bytes(kSubWindow); // 2 MiB; finer with PS4_GNM_WINDOW_KB
 
 // Guest ranges whose host pages were replaced (direct memory remapped/unmapped by the
 // kernel layer). A no-copy MTLBuffer keeps referencing the pages it was created over,

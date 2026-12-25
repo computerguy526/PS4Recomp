@@ -154,6 +154,24 @@ static void test_caps_and_idle(void) {
     CHECK(ps4_gnm_arena_keep("x", &off, 16) == 16);
 }
 
+static void test_window_kb(void) {
+    const uint64_t KiB = 1024;
+    CHECK(ps4_gnm_subwindow_kb_bytes(NULL, 4 * MiB) == 4 * MiB);
+    CHECK(ps4_gnm_subwindow_kb_bytes("", 4 * MiB) == 4 * MiB);
+    CHECK(ps4_gnm_subwindow_kb_bytes("512", 4 * MiB) == 512 * KiB);
+    CHECK(ps4_gnm_subwindow_kb_bytes("64", 16 * MiB) == 64 * KiB);
+    CHECK(ps4_gnm_subwindow_kb_bytes("1024", 4 * MiB) == 1 * MiB);
+    CHECK(ps4_gnm_subwindow_kb_bytes("32", 4 * MiB) == 4 * MiB);   // too small
+    CHECK(ps4_gnm_subwindow_kb_bytes("2048", 4 * MiB) == 4 * MiB); // too large: PS4_GNM_WINDOW_MB covers it
+    CHECK(ps4_gnm_subwindow_kb_bytes("768", 4 * MiB) == 4 * MiB);  // not a power of two
+    CHECK(ps4_gnm_subwindow_kb_bytes("512k", 4 * MiB) == 4 * MiB);
+    CHECK(ps4_gnm_cross_align_bytes(4 * MiB) == 2 * MiB && ps4_gnm_cross_align_bytes(16 * MiB) == 2 * MiB);
+    CHECK(ps4_gnm_cross_align_bytes(2 * MiB) == 2 * MiB && ps4_gnm_cross_align_bytes(512 * KiB) == 512 * KiB);
+    CHECK(ps4_gnm_cross_align_bytes(0) == 2 * MiB);
+    CHECK(ps4_gnm_acct_grain_bytes(4 * MiB) == 2 * MiB && ps4_gnm_acct_grain_bytes(1 * MiB) == 1 * MiB);
+    CHECK(ps4_gnm_acct_grain_bytes(512 * KiB) == 512 * KiB && ps4_gnm_acct_grain_bytes(64 * KiB) == 256 * KiB);
+}
+
 int main(void) {
     test_caps_and_idle();
     test_preset_words();
@@ -162,6 +180,7 @@ int main(void) {
     test_policies();
     test_subwindow();
     test_pressure();
+    test_window_kb();
     if (fails) {
         fprintf(stderr, "lowmem_unit: %d failure(s)\n", fails);
         return 1;
