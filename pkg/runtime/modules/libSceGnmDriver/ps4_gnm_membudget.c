@@ -707,3 +707,12 @@ int ps4_gpumem_should_release2(const ps4_gpumem_policy *p, uint64_t now_ns, uint
     if (hard_over) return idle >= p->press_ns;
     return idle >= reuse_ns;
 }
+
+uint64_t ps4_gpumem_hard_bytes(uint64_t charged, uint64_t device) { return charged > device ? charged : device; }
+
+uint64_t ps4_gpumem_hard_purge_gap(uint64_t prev_gap_ns, uint64_t before, uint64_t after) {
+    const uint64_t base = 2000000000ull, max = 32000000000ull;
+    if (!prev_gap_ns || after + (64ull << 20) <= before) return base;
+    const uint64_t g = prev_gap_ns * 2;
+    return g > max ? max : g;
+}

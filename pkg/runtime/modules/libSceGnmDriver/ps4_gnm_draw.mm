@@ -2101,6 +2101,7 @@ struct GpuMem {
     // 8 GB hard cap (PS4_GNM_HARD_CAP_MB, ps4_gnm_membudget.h): set by StartGpuMemSampler; hard_over by the sampler
     uint64_t hard_cap = 0;
     std::atomic<bool> hard_over{false};
+    std::atomic<uint64_t> hard_bytes{0}; // ps4_gpumem_hard_bytes of the latest sample
     std::atomic<uint64_t> hard_times{0}, hard_purges{0};
     // PS4_GNM_OOM_BACKOFF_MS: after an out-of-memory command buffer, until backoff_until a new command buffer
     // first waits for the ones in flight (EnsureCmd)
@@ -2273,7 +2274,8 @@ void TakeGpuMemSample(ps4_gpumem_sample* s) {
 
 // PS4_GNM_OOM_GUARD: false when a new device buffer of `size` bytes must not be made. Any thread.
 bool OomAdmitBuffer(uint64_t size) {
-    if (!ps4_oomguard_refuse(&g_mem.oom, g_mem.charged.load(std::memory_order_relaxed), size)) return true;
+    const uint64_t at = std::max(g_mem.charged.load(std::memory_order_relaxed), g_mem.hard_bytes.load(std::memory_order_relaxed));
+    if (!ps4_oomguard_refuse(&g_mem.oom, at, size)) return true;
     g_mem.oom_refused.fetch_add(1, std::memory_order_relaxed);
     RLog("oom-refuse", "[gnm-mem] out-of-memory guard: a %llu MiB buffer refused (charged %llu MiB)",
          (unsigned long long)(size >> 20), (unsigned long long)(g_mem.charged.load() >> 20));
@@ -2450,12 +2452,18 @@ void StartGpuMemSampler(uint64_t mem_size) {
             g_mem.over.store(ps4_gpumem_effective_over(budget.over != 0, s.t_ns, hold_until) != 0,
                              std::memory_order_release);
             if (g_mem.hard_cap) {
-                // hysteresis: over above the cap, back under below 95 % of it; while over, a purge every 2 s
+                // what the driver counts (ps4_gpumem_hard_bytes); hysteresis: over above the cap, back under below 95 %
+                // of it; while over, purges paced by ps4_gpumem_hard_purge_gap
+                const uint64_t hb = ps4_gpumem_hard_bytes(charged, s.device);
+                g_mem.hard_bytes.store(hb, std::memory_order_relaxed);
                 const bool was = g_mem.hard_over.load(std::memory_order_relaxed);
-                const bool now_over = was ? charged > g_mem.hard_cap / 100 * 95 : charged > g_mem.hard_cap;
+                const bool now_over = was ? hb > g_mem.hard_cap / 100 * 95 : hb > g_mem.hard_cap;
                 g_mem.hard_over.store(now_over, std::memory_order_release);
-                static uint64_t last_hard_purge = 0;
-                if (now_over && s.t_ns - last_hard_purge >= 2000000000ull) {
+                static uint64_t last_hard_purge = 0, hard_gap = 0, hard_before = 0;
+                if (!now_over) hard_gap = 0;
+                if (now_over && s.t_ns - last_hard_purge >= (hard_gap ? hard_gap : 0)) {
+                    hard_gap = ps4_gpumem_hard_purge_gap(hard_gap, hard_before, hb);
+                    hard_before = hb;
                     last_hard_purge = s.t_ns;
                     g_mem.oom_purge.store(true, std::memory_order_release);
                     g_mem.hard_purges.fetch_add(1, std::memory_order_relaxed);
@@ -2465,7 +2473,7 @@ void StartGpuMemSampler(uint64_t mem_size) {
                     if (ps4_gpumem_oom_log_due(n))
                         fprintf(stderr, "[gnm-mem] over the hard cap (%llu of %llu MiB, %llu times): large buffers refused, "
                                         "purging, sticky windows released\n",
-                                (unsigned long long)(charged >> 20), (unsigned long long)(g_mem.hard_cap >> 20),
+                                (unsigned long long)(hb >> 20), (unsigned long long)(g_mem.hard_cap >> 20),
                                 (unsigned long long)n);
                 }
             }
@@ -2496,9 +2504,10 @@ void StartGpuMemSampler(uint64_t mem_size) {
                         (unsigned long long)g_mem.refused_written.load(), (unsigned long long)g_mem.copies.load(),
                         (unsigned long long)(g_mem.copy_bytes.load() >> 20), budget.over ? "; OVER BUDGET" : "");
                 if (g_mem.hard_cap || g_mem.reuse_ns || g_mem.backoff_ns)
-                    fprintf(stderr, "[gnm-mem] hard cap %llu MiB: %s, over %llu times, purges %llu, refused %llu; out-of-memory "
+                    fprintf(stderr, "[gnm-mem] hard cap %llu MiB at %llu MiB: %s, over %llu times, purges %llu, refused %llu; out-of-memory "
                                     "failures %llu, back-off waits %llu; windows bounced %llu, sticky released %llu\n",
-                            (unsigned long long)(g_mem.hard_cap >> 20), g_mem.hard_over.load() ? "OVER" : "under",
+                            (unsigned long long)(g_mem.hard_cap >> 20), (unsigned long long)(g_mem.hard_bytes.load() >> 20),
+                            g_mem.hard_over.load() ? "OVER" : "under",
                             (unsigned long long)g_mem.hard_times.load(), (unsigned long long)g_mem.hard_purges.load(),
                             (unsigned long long)g_mem.oom_refused.load(), (unsigned long long)g_mem.oom_fails.load(),
                             (unsigned long long)g_mem.backoff_waits.load(), (unsigned long long)g_mem.bounces.load(),

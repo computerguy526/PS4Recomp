@@ -324,6 +324,14 @@ int ps4_gnm_exit_hold_due(int crashing, const char *word, int owned_depth);
 // 5461 MiB on 8 GB -> 4369 MiB), or of iogpu.wired_limit_mb when that is set lower; otherwise off (0). Above it the
 // renderer refuses large new device buffers, purges at once and gives sticky windows up (see below).
 uint64_t ps4_gpumem_hard_cap(const char *env_mb, int lowmem_on, uint64_t workset, uint64_t wired_limit_mb);
+// What the hard cap is compared with: the larger of the charged total and MTLDevice.currentAllocatedSize. The GPU driver
+// counts every no-copy buffer at its full length (overlapping windows more than once), as currentAllocatedSize does, so
+// the charged total alone (each window once) stayed under the cap while the driver sat at its limit (box8 ofprep_sm:
+// charged 4121, device 4782 MiB, accelerator 5416 of 5461 MiB).
+uint64_t ps4_gpumem_hard_bytes(uint64_t charged, uint64_t device);
+// Gap to the next purge while over the hard cap: 2 s after a purge that lowered the hard bytes by 64 MiB or more, else
+// twice the previous gap up to 32 s (a purge that cannot help must not churn the caches every 2 s). prev_gap 0: 2 s.
+uint64_t ps4_gpumem_hard_purge_gap(uint64_t prev_gap_ns, uint64_t before, uint64_t after);
 // The out-of-memory guard with its 8 GB default: word "1" on, "0" off, unset/junk on in low-memory mode. Large
 // buffers are refused above hard_cap (0: 1.5 x RAM, as ps4_oomguard_init).
 void ps4_oomguard_init2(ps4_oomguard *g, const char *word, const char *capture_mb, uint64_t mem_total, int lowmem_on,

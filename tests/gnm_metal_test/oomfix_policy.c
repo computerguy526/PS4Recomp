@@ -36,6 +36,17 @@ static void test_hard_cap(void) {
     CHECK(ps4_gpumem_hard_cap(NULL, 1, 0, 4096) == 4096 * MiB / 100 * 80);
 }
 
+static void test_hard_bytes(void) {
+    CHECK(ps4_gpumem_hard_bytes(4121 * MiB, 4782 * MiB) == 4782 * MiB); // the driver's count (per-buffer no-copy)
+    CHECK(ps4_gpumem_hard_bytes(3000 * MiB, 2000 * MiB) == 3000 * MiB);
+    const uint64_t g2 = 2 * S;
+    CHECK(ps4_gpumem_hard_purge_gap(0, 0, 4500 * MiB) == g2);                 // first purge
+    CHECK(ps4_gpumem_hard_purge_gap(g2, 4500 * MiB, 4400 * MiB) == g2);       // helped (-100 MiB): keep 2 s
+    CHECK(ps4_gpumem_hard_purge_gap(g2, 4500 * MiB, 4480 * MiB) == 4 * S);    // futile: back off
+    CHECK(ps4_gpumem_hard_purge_gap(16 * S, 4500 * MiB, 4500 * MiB) == 32 * S);
+    CHECK(ps4_gpumem_hard_purge_gap(32 * S, 4500 * MiB, 4600 * MiB) == 32 * S); // capped
+}
+
 static void test_oomguard_default(void) {
     ps4_oomguard g;
     ps4_oomguard_init2(&g, NULL, NULL, 8 * GiB, 1, 4369 * MiB);
@@ -103,6 +114,7 @@ static void test_exit_quiesce(void) {
 
 int main(void) {
     test_hard_cap();
+    test_hard_bytes();
     test_oomguard_default();
     test_backoff();
     test_window_reuse();
