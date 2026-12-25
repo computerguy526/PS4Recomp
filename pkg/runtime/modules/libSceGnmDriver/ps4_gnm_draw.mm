@@ -2720,8 +2720,11 @@ void SweepGuestWindows() {
 void OwnTextureMade(id<MTLTexture> t) {
     if (t && S.be) S.be->MakeResident(t, GnmResidencyClass::Texture);
 }
+// The depth guest-write tracker's entry for a texture (g_dgw + g_dgw_targets, defined with the tracker below).
+void ForgetDepthGuestWriteTarget(const void* key);
 void OwnTextureDropped(id<MTLTexture> t) {
     if (t && S.be) S.be->Evict(t, OpenSeqMax());
+    if (t) ForgetDepthGuestWriteTarget((__bridge const void*)t);
 }
 
 void ForgetTexture(void* key) {
@@ -2731,6 +2734,7 @@ void ForgetTexture(void* key) {
     if (auto dc = S.depth_comp.find(key); dc != S.depth_comp.end()) OwnTextureDropped(dc->second.tex);
     S.depth_comp.erase(key);
     S.depth_version.erase(key);
+    ForgetDepthGuestWriteTarget(key); // a released depth target must not take a sampled plane upload
     S.depth_last_write.erase(key);
     S.depth_sample_order.erase(key);
     S.mip_target_views.erase(key);
@@ -10916,6 +10920,11 @@ struct DgwTarget {
     __weak id<MTLTexture> tex;
 };
 std::unordered_map<const void*, DgwTarget> g_dgw_targets; // the textures g_dgw knows, as last bound
+void ForgetDepthGuestWriteTarget(const void* key) {
+    if (!key) return;
+    if (g_dgw_targets.erase(key)) g_dgw.Forget(key);
+    else if (g_dgw.Info(key, ps4gnm::DepthGuestWrites::kDepth)) g_dgw.Forget(key);
+}
 struct DgwRenderStats {
     uint64_t clears = 0, uploads = 0, partial_uploads = 0, sampled_uploads = 0, failed = 0, superseded = 0;
 } g_dgw_rs;
@@ -11122,6 +11131,9 @@ bool ApplyDepthGuestWrites(const DepthTarget& db, id<MTLTexture> t, uint32_t sli
 // get the plane copied from guest memory first. Must run while no encoder of the use is open.
 void FlushDepthGuestWritesAt(uint64_t address) {
     if (!DepthGuestWritesOn() || !g_dgw.AnyPending()) return;
+    // textures the cache dropped since the last sweep left their residency set already, but the retired list keeps
+    // them alive (and the weak refs below set): forget them first (box8 rsck "depth plane texture ... removed")
+    if (S.tex) ForgetRetiredTextures(S.tex);
     using DGW = ps4gnm::DepthGuestWrites;
     const void* key = nullptr;
     DGW::Plane plane = DGW::kDepth;
