@@ -44,6 +44,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -76,6 +78,7 @@
 #include "ps4_gnm_completion_fence.h"
 #include "ps4_gnm_depth_companion.h"
 #include "ps4_gnm_compute_hazard.h"
+#include "ps4_gnm_hazard_pool.h"
 #include "ps4_gnm_flat_hazard.h"
 #include "ps4_gnm_guest_window.h"
 #include "ps4_gnm_nocopy_index.h"
@@ -21060,7 +21063,10 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
 // ps4_gnm_compute_hazard.h.
 // PS4_GNM_COMPUTE_HAZARDS=1: a barrier before a dispatch that reads what an earlier one writes, or
 // writes what it reads, or stores to an image it stores to; all: also before one that writes a
-// buffer an earlier one writes; count: only counted and named (PrintComputeHazards); unset: off.
+// buffer an earlier one writes; count: only counted and named (PrintComputeHazards), judged by the
+// `all` rule; unset: off.
+// PS4_GNM_HAZARD_POOL=<msl hash>:<buffer index>[,...]: rows of write-only pools whose writers need no
+// barrier between them (ps4_gnm_hazard_pool.h); PS4_GNM_HAZARD_POOL_CHECK=1: the proof (HazardPoolCheck).
 // Dispatches through guest memory (uses_guest_memory) are not known by range and not judged.
 // Encoder thread.
 struct ComputeHazardState {
@@ -21070,33 +21076,46 @@ struct ComputeHazardState {
     struct Pair {
         uint64_t n = 0, lo = 0;
         const char* kind = "";
+        ps4gnm::ComputeAccess was{}, is{};
     };
     std::map<std::pair<uint64_t, uint64_t>, Pair> pairs; // (earlier shader, this one)
-    uint64_t dispatches = 0, overlaps = 0, inserted = 0, full = 0;
+    uint64_t dispatches = 0, overlaps = 0, inserted = 0, full = 0, pooled = 0;
+    std::vector<ps4gnm_hazard_pool::Row> rows;
+    std::atomic<bool> refused[64] = {}; // rows the check found order-dependent (any thread sets them)
 };
 ComputeHazardState& g_chaz = *new ComputeHazardState;
 
-void SettleComputeHazards(const DispatchRec& r) {
-    enum { Off, Count, Data, All };
+enum { kHazOff, kHazCount, kHazData, kHazAll };
+static int ComputeHazardMode() {
     static const int mode = [] {
         const char* v = getenv("PS4_GNM_COMPUTE_HAZARDS");
-        return !v ? Off : !strcmp(v, "count") ? Count : !strcmp(v, "all") ? All : v[0] == '1' ? Data : Off;
+        const int m = !v ? kHazOff : !strcmp(v, "count") ? kHazCount : !strcmp(v, "all") ? kHazAll : v[0] == '1' ? kHazData : kHazOff;
+        const char* rows = getenv("PS4_GNM_HAZARD_POOL");
+        if (!ps4gnm_hazard_pool::ParseRows(rows, &g_chaz.rows) || g_chaz.rows.size() > 64) {
+            fprintf(stderr, "[gnm-draw] FATAL: PS4_GNM_HAZARD_POOL=%s (<msl hash>:<buffer index 0-63>[,...], at most 64 rows)\n",
+                    rows);
+            abort();
+        }
+        if (!g_chaz.rows.empty()) {
+            g_chaz.rule.SetMerge(true);
+            fprintf(stderr, "[gnm-hazard] pool rows %zu (%s)%s\n", g_chaz.rows.size(), rows,
+                    m == kHazOff ? ": unused, PS4_GNM_COMPUTE_HAZARDS is off" : "");
+        }
+        return m;
     }();
-    if (mode == Off) return;
+    return mode;
+}
+
+// The buffers and images r's dispatch uses, by guest address (into `now`), with the pool rows marked.
+static void CollectComputeAccesses(const DispatchRec& r, std::vector<ps4gnm::ComputeAccess>& now) {
     ComputeHazardState& h = g_chaz;
-    const uint64_t serial = S.be->EncoderSerial();
-    if (h.serial != serial || h.barriers != S.cbarriers_total) {
-        h.rule.Barrier();
-        h.serial = serial;
-        h.barriers = S.cbarriers_total;
-    }
-    h.now.clear();
-    h.dispatches++;
+    now.clear();
     const Shader* s = r.cs;
     for (uint32_t i = 0; i < s->bufs.size(); ++i) {
         const gcn_buffer_binding& bb = s->bufs[i];
         if (bb.type == GCN_BUFFER_GDS) { // one range of its own, above every guest address
-            h.now.push_back({1ull << 60, (1ull << 60) + 0x10000, r.addr, true, true, false});
+            now.push_back({1ull << 60, (1ull << 60) + 0x10000, r.addr, true, true, false});
+            now.back().msl = s->msl_hash;
             continue;
         }
         uint32_t v[4];
@@ -21104,19 +21123,364 @@ void SettleComputeHazards(const DispatchRec& r) {
         if (bb.type != GCN_BUFFER_GUEST || !gcn_shader_fetch_buffer_sharp(s->sh, i, r.flat.data(), s->code_addr, v)) continue;
         gcn_decode_buffer(v, &d);
         const uint64_t n = d.size_bytes >= 0x80000000u ? 64u << 20 : d.size_bytes; // as BindStage binds it
-        if (d.base_address && n)
-            h.now.push_back({d.base_address, d.base_address + n, r.addr, bb.is_read || !bb.is_written, bb.is_written, false});
+        if (!d.base_address || !n) continue;
+        ps4gnm::ComputeAccess a{d.base_address, d.base_address + n, r.addr, bb.is_read || !bb.is_written, bb.is_written, false};
+        a.msl = s->msl_hash, a.slot = (int32_t)i, a.stride = d.stride;
+        if (!h.rows.empty() && !a.read && a.written) {
+            const uint32_t row = ps4gnm_hazard_pool::Find(h.rows, s->msl_hash, i);
+            if (row && !h.refused[row - 1].load(std::memory_order_relaxed)) a.pool = row;
+        }
+        now.push_back(a);
     }
     ImageDesc scratch;
     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
         uint64_t n = 0;
         const ImageDesc* img = StageImage(s, r.flat, i, &scratch, &n);
-        if (img && img->valid && img->address && n)
-            h.now.push_back({img->address, img->address + n, r.addr, !s->imgs[i].is_storage, s->imgs[i].is_storage, true});
+        if (img && img->valid && img->address && n) {
+            now.push_back({img->address, img->address + n, r.addr, !s->imgs[i].is_storage, s->imgs[i].is_storage, true});
+            now.back().msl = s->msl_hash;
+        }
     }
-    if (r.indirect_addr) h.now.push_back({r.indirect_addr, r.indirect_addr + 12, r.addr, true, false, false});
+    if (r.indirect_addr) {
+        now.push_back({r.indirect_addr, r.indirect_addr + 12, r.addr, true, false, false});
+        now.back().msl = s->msl_hash;
+    }
+}
+
+// ---- PS4_GNM_HAZARD_POOL_CHECK=1 (diagnostics, laptop; never in a profile): is a pool row right? The method:
+// ps4_gnm_hazard_pool.h. A window = the dispatches let through without a barrier between them; sampled ones are
+// checked: each dispatch of a listed kernel in such a window runs twice (PoolCheckBefore before its bind: the pool
+// ranges saved and filled with sentinel 1, its other written buffers saved; PoolCheckAfter after its dispatch: run 1
+// copied, the pool filled with sentinel 2, the other written buffers put back, bound and dispatched again, merged).
+// PS4_GNM_HAZARD_POOL_CHECK_N: windows checked (24), _EVERY: every n-th window (40), _FROM_S: not before that many
+// seconds after the first judged dispatch (30), _MAX_MB: largest pool range (64). Lines "[gnm-hazard] pool check".
+namespace poolcheck {
+struct PcRange {
+    uint64_t lo = 0, n = 0;
+    id<MTLBuffer> buf = nil; // the guest buffer
+    uint64_t off = 0;
+    id<MTLBuffer> start = nil, run1 = nil; // scratch: before the dispatch, after run 1 (pool ranges)
+    uint32_t row = 0;                      // pool row; 0: another written buffer
+};
+struct PcWindow {
+    uint64_t serial = 0, barriers = 0; // its id: encoder and barrier count
+    uint64_t base = 0, cap = 0;
+    id<MTLBuffer> val = nil, mark = nil, res = nil;
+    uint32_t dispatches = 0, number = 0;
+    bool usable = true, fresh = false;
+    std::vector<uint32_t> rows;
+    std::vector<uint64_t> kernels;
+};
+struct PcState {
+    bool tried = false, ok = false;
+    id<MTLComputePipelineState> copy = nil, fill = nil, merge = nil;
+    int limit = 24, every = 40, from_s = 30;
+    uint64_t max_bytes = 64ull << 20;
+    std::chrono::steady_clock::time_point t0{};
+    bool t0_set = false;
+    uint64_t windows_seen = 0; // windows of listed kernels (sampled or not)
+    int windows_done = 0;
+    bool active = false; // the open window is checked
+    PcWindow win;
+    // the current dispatch
+    bool prepped = false;
+    std::vector<PcRange> ranges;
+    std::vector<id<MTLBuffer>> keep;
+};
+static PcState& St() {
+    static PcState& s = *new PcState;
+    return s;
+}
+static bool On() {
+    static const bool on = [] {
+        const char* e = getenv("PS4_GNM_HAZARD_POOL_CHECK");
+        return e && !strcmp(e, "1");
+    }();
+    return on;
+}
+static bool Init() {
+    PcState& st = St();
+    if (st.tried) return st.ok;
+    st.tried = true;
+    if (const char* e = getenv("PS4_GNM_HAZARD_POOL_CHECK_N")) st.limit = std::max(0, std::min(atoi(e), 1000));
+    if (const char* e = getenv("PS4_GNM_HAZARD_POOL_CHECK_EVERY")) st.every = std::max(1, atoi(e));
+    if (const char* e = getenv("PS4_GNM_HAZARD_POOL_CHECK_FROM_S")) st.from_s = std::max(0, atoi(e));
+    if (const char* e = getenv("PS4_GNM_HAZARD_POOL_CHECK_MAX_MB")) st.max_bytes = (uint64_t)std::max(1, std::min(atoi(e), 512)) << 20;
+    NSError* err = nil;
+    id<MTLLibrary> lib = [S.dev newLibraryWithSource:@(ps4gnm_hazard_pool::kCheckSource) options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "[gnm-hazard] pool check: kernels did not compile: %s\n", err.localizedDescription.UTF8String);
+        return false;
+    }
+    const char* names[3] = {"hp_copy", "hp_fill", "hp_merge"};
+    __strong id<MTLComputePipelineState>* out[3] = {&st.copy, &st.fill, &st.merge};
+    for (int i = 0; i < 3; ++i) {
+        id<MTLFunction> f = [lib newFunctionWithName:@(names[i])];
+        *out[i] = f ? [S.dev newComputePipelineStateWithFunction:f error:&err] : nil;
+        if (!*out[i]) return false;
+    }
+    fprintf(stderr, "[gnm-hazard] pool check on: %d windows, every %d-th, from %d s, pool ranges up to %llu MiB\n", st.limit,
+            st.every, st.from_s, (unsigned long long)(st.max_bytes >> 20));
+    st.ok = true;
+    return true;
+}
+static id<MTLBuffer> PcScratch(uint64_t n, bool shared = false) {
+    id<MTLBuffer> b = [S.dev newBufferWithLength:std::max<uint64_t>(n, 16)
+                                         options:shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
+    if (b) {
+        S.be->MakeResident(b, GnmResidencyClass::Builtin);
+        St().keep.push_back(b);
+    }
+    return b;
+}
+static const MTLSize kTg = MTLSizeMake(256, 1, 1);
+static void PcCopy(id<MTLBuffer> src, uint64_t so, id<MTLBuffer> dst, uint64_t dof, uint64_t n) {
+    const uint32_t nn = (uint32_t)n;
+    S.be->SetComputePipeline(St().copy);
+    S.be->BindBuffer(GnmStage::Compute, 0, src, so);
+    S.be->BindBuffer(GnmStage::Compute, 1, dst, dof);
+    S.be->BindBytes(GnmStage::Compute, 2, &nn, sizeof(nn));
+    S.be->DispatchThreads(MTLSizeMake(n, 1, 1), kTg);
+}
+static void PcFill(id<MTLBuffer> dst, uint64_t off, uint64_t n, uint8_t value) {
+    const uint32_t p[2] = {(uint32_t)n, value};
+    S.be->SetComputePipeline(St().fill);
+    S.be->BindBuffer(GnmStage::Compute, 0, dst, off);
+    S.be->BindBytes(GnmStage::Compute, 1, p, sizeof(p));
+    S.be->DispatchThreads(MTLSizeMake(n, 1, 1), kTg);
+}
+static void PcBarrier() {
+    S.be->Barrier(kGnmStageDispatch | kGnmStageBlit, kGnmStageDispatch | kGnmStageBlit, kGnmScopeBuffers | kGnmScopeTextures);
+}
+static void PcReport(const PcWindow& w) {
+    if (!w.res) return;
+    const uint32_t* res = (const uint32_t*)w.res.contents;
+    std::string rows, kernels;
+    for (uint32_t r : w.rows) rows += (rows.empty() ? "" : ",") + std::to_string(r);
+    char b[24];
+    for (size_t i = 0; i < w.kernels.size() && i < 6; ++i) {
+        snprintf(b, sizeof(b), "%s%016llx", i ? "," : "", (unsigned long long)w.kernels[i]);
+        kernels += b;
+    }
+    const bool diff = res[ps4gnm_hazard_pool::kResDifferent] != 0;
+    fprintf(stderr, "[gnm-hazard] pool check window #%u: %u dispatches (msl %s), rows %s: %s; bytes written %u, overlapping "
+                    "equal %u, different %u (first at window +0x%x), unstable %u%s\n",
+            w.number, w.dispatches, kernels.c_str(), rows.c_str(), diff ? "DIFFERENT" : "order-free", res[0], res[1], res[2],
+            res[ps4gnm_hazard_pool::kResFirstSet] ? res[ps4gnm_hazard_pool::kResFirst] : 0u, res[3],
+            diff ? " -> rows refused for this run" : "");
+    if (diff)
+        for (uint32_t r : w.rows)
+            if (r >= 1 && r <= 64) g_chaz.refused[r - 1].store(true, std::memory_order_relaxed);
+}
+static void PcClose() {
+    PcState& st = St();
+    if (!st.active) return;
+    st.active = false;
+    PcWindow w = st.win;
+    st.win = PcWindow{};
+    if (!w.usable || !w.dispatches) {
+        fprintf(stderr, "[gnm-hazard] pool check window #%u: not checked (a pool range outside the window's %llu MiB)\n", w.number,
+                (unsigned long long)(w.cap >> 20));
+        return;
+    }
+    std::vector<id<MTLBuffer>> keep{w.val, w.mark, w.res};
+    for (id<MTLBuffer> b : keep) S.be->Evict(b, OpenSeqMax());
+    AfterGpu([w, keep] {
+        PcReport(w);
+        (void)keep;
+    });
+}
+} // namespace poolcheck
+
+// Before r's dispatch binds (open compute encoder): saves what the check's two runs need. Only when a window may be
+// checked now (the open one, or the next sampled one).
+static void PoolCheckBefore(const DispatchRec& r) {
+    using namespace poolcheck;
+    PcState& st = St();
+    st.prepped = false;
+    if (!st.keep.empty()) { // an earlier dispatch's scratch it did not use
+        std::vector<id<MTLBuffer>> keep;
+        keep.swap(st.keep);
+        for (id<MTLBuffer> b : keep) S.be->Evict(b, OpenSeqMax());
+        AfterGpu([keep] { (void)keep; });
+    }
+    if (!On() || g_chaz.rows.empty() || ComputeHazardMode() == kHazOff || r.cs->info.uses_guest_memory) return;
+    bool listed = false;
+    for (const auto& row : g_chaz.rows) listed |= row.msl == r.cs->msl_hash;
+    if (!listed) return;
+    if (!st.t0_set) st.t0 = std::chrono::steady_clock::now(), st.t0_set = true;
+    if (std::chrono::steady_clock::now() - st.t0 < std::chrono::seconds(st.from_s)) return;
+    const bool next_sampled = st.windows_done < st.limit && (st.windows_seen + 1) % (uint64_t)st.every == 0;
+    if (!st.active && !next_sampled) return;
+    if (!Init()) return;
+    std::vector<ps4gnm::ComputeAccess> acc;
+    CollectComputeAccesses(r, acc);
+    const char* skip = nullptr;
+    uint64_t total = 0;
+    for (const auto& a : acc) {
+        if (a.image && a.written) skip = "stores an image";
+        if (a.lo >= (1ull << 60)) skip = "uses GDS";
+        if (a.written && !a.image) total += a.hi - a.lo;
+        if (a.pool && a.hi - a.lo > st.max_bytes) skip = "pool range too large";
+        if (a.pool)
+            for (const auto& b : acc)
+                if (b.read && b.lo < a.hi && a.lo < b.hi) skip = "reads its pool";
+    }
+    if (total > 4 * st.max_bytes) skip = "writes too much";
+    if (skip) {
+        static int said = 0;
+        if (said++ < 8) fprintf(stderr, "[gnm-hazard] pool check: msl %016llx not checked (%s)\n", (unsigned long long)r.cs->msl_hash, skip);
+        return;
+    }
+    st.ranges.clear();
+    for (const auto& a : acc) {
+        if (!a.written || a.image) continue;
+        PcRange g;
+        g.lo = a.lo, g.n = a.hi - a.lo, g.row = a.pool;
+        if (!GuestBuffer(g.lo, g.n, GuestAccess::Write, &g.buf, &g.off)) return; // not bindable now: not checked
+        st.ranges.push_back(g);
+    }
+    if (st.ranges.empty()) return;
+    bool any_pool = false;
+    PcBarrier();
+    for (PcRange& g : st.ranges) {
+        g.start = PcScratch(g.n);
+        if (!g.start) return;
+        PcCopy(g.buf, g.off, g.start, 0, g.n);
+        any_pool |= g.row != 0;
+    }
+    PcBarrier();
+    for (const PcRange& g : st.ranges)
+        if (g.row) PcFill(g.buf, g.off, g.n, ps4gnm_hazard_pool::kSent1);
+    PcBarrier();
+    g_cstate.Reset(S.be->EncoderSerial()); // pipeline and buffers set behind the binder's back
+    st.prepped = any_pool;
+    if (!any_pool) {
+        static int said = 0;
+        if (said++ < 4) fprintf(stderr, "[gnm-hazard] pool check: msl %016llx writes no pool here\n", (unsigned long long)r.cs->msl_hash);
+    }
+}
+
+// Settle's verdict for the dispatch: which window it is in (its id after any barrier put in for it).
+static void PoolCheckJudged(bool joined_ok) {
+    using namespace poolcheck;
+    PcState& st = St();
+    if (!On() || g_chaz.rows.empty()) return;
+    const uint64_t serial = S.be->EncoderSerial();
+    const bool same = st.active && st.win.serial == serial && st.win.barriers == S.cbarriers_total && joined_ok;
+    if (same) return;
+    // a new window starts with this dispatch (only windows of listed kernels count)
+    bool listed = false;
+    for (const auto& row : g_chaz.rows) listed |= row.msl == g_chaz.now.front().msl;
+    PcClose();
+    if (!listed) return;
+    st.windows_seen++;
+    if (!st.prepped || st.windows_done >= st.limit || st.windows_seen % (uint64_t)st.every != 0) return;
+    st.active = true;
+    st.win = PcWindow{};
+    st.win.serial = serial, st.win.barriers = S.cbarriers_total, st.win.number = (uint32_t)++st.windows_done;
+    st.win.cap = st.max_bytes;
+    for (const PcRange& g : st.ranges)
+        if (g.row) {
+            st.win.base = g.lo;
+            break;
+        }
+    st.win.val = [S.dev newBufferWithLength:st.win.cap options:MTLResourceStorageModePrivate];
+    st.win.mark = [S.dev newBufferWithLength:st.win.cap options:MTLResourceStorageModePrivate];
+    st.win.res = [S.dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    if (!st.win.val || !st.win.mark || !st.win.res) {
+        st.active = false;
+        return;
+    }
+    memset(st.win.res.contents, 0, 64);
+    S.be->MakeResident(st.win.val, GnmResidencyClass::Builtin);
+    S.be->MakeResident(st.win.mark, GnmResidencyClass::Builtin);
+    S.be->MakeResident(st.win.res, GnmResidencyClass::Builtin);
+    st.win.fresh = true; // its marks are cleared after the dispatch (PoolCheckAfter): r is bound now
+}
+
+// After r's dispatch (the first run): run 2 and the merge. rebind: binds r's resources again (BindStage), false if
+// it cannot; redispatch: dispatches r again.
+static void PoolCheckAfter(const DispatchRec& r, id<MTLComputePipelineState> pso, const std::function<bool()>& rebind,
+                           const std::function<void()>& redispatch) {
+    using namespace poolcheck;
+    PcState& st = St();
+    if (!st.prepped) return;
+    st.prepped = false;
+    PcBarrier();
+    for (PcRange& g : st.ranges) {
+        if (!g.row) continue;
+        g.run1 = PcScratch(g.n);
+        if (!g.run1) return;
+        PcCopy(g.buf, g.off, g.run1, 0, g.n);
+    }
+    PcBarrier();
+    for (const PcRange& g : st.ranges) {
+        if (g.row) PcFill(g.buf, g.off, g.n, ps4gnm_hazard_pool::kSent2);
+        else PcCopy(g.start, 0, g.buf, g.off, g.n); // its own written buffers as before run 1
+    }
+    PcBarrier();
+    g_cstate.Reset(S.be->EncoderSerial());
+    S.be->SetComputePipeline(pso);
+    const bool second = rebind();
+    if (second) redispatch();
+    else
+        fprintf(stderr, "[gnm-hazard] pool check: msl %016llx could not be bound again; run 1 kept, window not checked\n",
+                (unsigned long long)r.cs->msl_hash);
+    PcBarrier();
+    bool in_window = st.active && st.win.usable && second;
+    for (const PcRange& g : st.ranges)
+        if (g.row && in_window && (g.lo < st.win.base || g.lo + g.n > st.win.base + st.win.cap)) in_window = false;
+    if (st.active && !in_window) st.win.usable = false;
+    if (in_window && st.win.fresh) {
+        PcFill(st.win.mark, 0, st.win.cap, 0);
+        PcBarrier();
+        st.win.fresh = false;
+    }
+    S.be->SetComputePipeline(St().merge);
+    for (const PcRange& g : st.ranges) {
+        if (!g.row) continue;
+        // p: bytes, offset into the window, gather into the window, run 1 alone decides (run 2 did not run)
+        const uint32_t p[4] = {(uint32_t)g.n, in_window ? (uint32_t)(g.lo - st.win.base) : 0u, in_window ? 1u : 0u, second ? 0u : 1u};
+        S.be->BindBuffer(GnmStage::Compute, 0, g.buf, g.off);
+        S.be->BindBuffer(GnmStage::Compute, 1, g.run1, 0);
+        S.be->BindBuffer(GnmStage::Compute, 2, g.start, 0);
+        S.be->BindBuffer(GnmStage::Compute, 3, in_window ? st.win.val : g.run1, 0);
+        S.be->BindBuffer(GnmStage::Compute, 4, in_window ? st.win.mark : g.run1, 0);
+        S.be->BindBuffer(GnmStage::Compute, 5, in_window ? st.win.res : g.start, 0);
+        S.be->BindBytes(GnmStage::Compute, 6, p, sizeof(p));
+        S.be->DispatchThreads(MTLSizeMake(g.n, 1, 1), kTg);
+        if (in_window && std::find(st.win.rows.begin(), st.win.rows.end(), g.row) == st.win.rows.end()) st.win.rows.push_back(g.row);
+    }
+    PcBarrier();
+    if (in_window) {
+        st.win.dispatches++;
+        if (std::find(st.win.kernels.begin(), st.win.kernels.end(), r.cs->msl_hash) == st.win.kernels.end())
+            st.win.kernels.push_back(r.cs->msl_hash);
+    }
+    g_cstate.Reset(S.be->EncoderSerial());
+    // scratch held until the GPU is done (Metal 4 command buffers retain nothing)
+    std::vector<id<MTLBuffer>> keep;
+    keep.swap(st.keep);
+    for (id<MTLBuffer> b : keep) S.be->Evict(b, OpenSeqMax());
+    AfterGpu([keep] { (void)keep; });
+    st.ranges.clear();
+}
+
+void SettleComputeHazards(const DispatchRec& r) {
+    const int mode = ComputeHazardMode();
+    if (mode == kHazOff) return;
+    ComputeHazardState& h = g_chaz;
+    const uint64_t serial = S.be->EncoderSerial();
+    if (h.serial != serial || h.barriers != S.cbarriers_total) {
+        h.rule.Barrier();
+        h.serial = serial;
+        h.barriers = S.cbarriers_total;
+    }
+    h.dispatches++;
+    CollectComputeAccesses(r, h.now);
     const ps4gnm::ComputeHazards::Verdict v =
-        h.rule.Judge(h.now, mode == All ? ps4gnm::ComputeHazards::Rule::All : ps4gnm::ComputeHazards::Rule::Data);
+        h.rule.Judge(h.now, mode == kHazData ? ps4gnm::ComputeHazards::Rule::Data : ps4gnm::ComputeHazards::Rule::All);
     const bool overlap = v.hazard != ps4gnm::ComputeHazard::None;
     if (overlap) {
         h.overlaps++;
@@ -21124,38 +21488,64 @@ void SettleComputeHazards(const DispatchRec& r) {
         p.n++;
         p.lo = std::max(v.was.lo, v.is.lo);
         p.kind = v.Kind();
+        p.was = v.was, p.is = v.is;
     }
-    if (mode != Count && v.NeedsBarrier()) {
+    bool put = false;
+    if (mode != kHazCount && v.NeedsBarrier()) {
         S.be->Barrier(kGnmStageDispatch | kGnmStageBlit, kGnmStageDispatch | kGnmStageBlit, kGnmScopeBuffers | kGnmScopeTextures);
         S.n_cbarriers++;
         h.barriers = ++S.cbarriers_total;
         h.rule.Barrier();
         (overlap ? h.inserted : h.full)++;
+        put = true;
     } else if (v.full) {
         h.rule.Barrier(); // counting only
     }
+    if (v.pooled && !put) h.pooled++;
+    if (!h.now.empty()) PoolCheckJudged(!put);
     h.rule.Add(h.now);
 }
 
 // With each PS4_GNM_FPS_EVERY line: how many dispatches depended on an earlier one with no barrier
-// between them, and the most frequent pairs.
+// between them, and the most frequent pairs (count mode: with the kernels' MSL hashes, the buffer index, the V#
+// base, size and stride of both, whether both V#s are equal and whether both only write).
 void PrintComputeHazards() {
     ComputeHazardState& h = g_chaz;
     if (!h.dispatches) return;
-    fprintf(stderr, "[gnm-hazard] dispatches %llu, depending on an earlier one without a barrier %llu (barriers put in %llu, for a long list %llu)\n",
-            (unsigned long long)h.dispatches, (unsigned long long)h.overlaps, (unsigned long long)h.inserted, (unsigned long long)h.full);
+    fprintf(stderr, "[gnm-hazard] dispatches %llu, depending on an earlier one without a barrier %llu (barriers put in %llu, for a long list %llu)"
+                    "%s",
+            (unsigned long long)h.dispatches, (unsigned long long)h.overlaps, (unsigned long long)h.inserted, (unsigned long long)h.full,
+            h.rows.empty() ? "\n" : "");
+    if (!h.rows.empty()) {
+        int refused = 0;
+        for (size_t i = 0; i < h.rows.size(); ++i) refused += h.refused[i].load(std::memory_order_relaxed);
+        fprintf(stderr, ", pool pairs let through %llu (rows %zu, refused %d)\n", (unsigned long long)h.pooled, h.rows.size(), refused);
+    }
+    static const bool detail = getenv("PS4_GNM_COMPUTE_HAZARDS") && !strcmp(getenv("PS4_GNM_COMPUTE_HAZARDS"), "count");
     std::vector<std::pair<uint64_t, std::string>> top;
     for (const auto& [k, p] : h.pairs) {
-        char t[160];
-        snprintf(t, sizeof(t), "CS 0x%llx -> 0x%llx %s at 0x%llx", (unsigned long long)k.first, (unsigned long long)k.second, p.kind,
-                 (unsigned long long)p.lo);
+        char t[400];
+        int o = snprintf(t, sizeof(t), "CS 0x%llx -> 0x%llx %s at 0x%llx", (unsigned long long)k.first, (unsigned long long)k.second, p.kind,
+                         (unsigned long long)p.lo);
+        if (detail && o > 0 && o < (int)sizeof(t)) {
+            const auto &a = p.was, &b = p.is;
+            snprintf(t + o, sizeof(t) - o,
+                     " | msl %016llx buf %d [0x%llx +0x%llx stride %u %s] -> msl %016llx buf %d [0x%llx +0x%llx stride %u %s]; "
+                     "same V# %s, both write-only %s",
+                     (unsigned long long)a.msl, a.slot, (unsigned long long)a.lo, (unsigned long long)(a.hi - a.lo), a.stride,
+                     a.image ? "image" : a.read && a.written ? "rw" : a.written ? "w" : "r", (unsigned long long)b.msl, b.slot,
+                     (unsigned long long)b.lo, (unsigned long long)(b.hi - b.lo), b.stride,
+                     b.image ? "image" : b.read && b.written ? "rw" : b.written ? "w" : "r",
+                     a.lo == b.lo && a.hi == b.hi && a.stride == b.stride ? "y" : "n",
+                     !a.read && !b.read && a.written && b.written && !a.image && !b.image ? "y" : "n");
+        }
         top.emplace_back(p.n, t);
     }
     std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    for (size_t i = 0; i < top.size() && i < 8; ++i)
+    for (size_t i = 0; i < top.size() && i < (detail ? 16u : 8u); ++i)
         fprintf(stderr, "[gnm-hazard]   %llu x %s\n", (unsigned long long)top[i].first, top[i].second.c_str());
     h.pairs.clear();
-    h.dispatches = h.overlaps = h.inserted = h.full = 0;
+    h.dispatches = h.overlaps = h.inserted = h.full = h.pooled = 0;
 }
 
 // Binds and encodes one dispatch of r's shader: on `forced` (a re-run on the second queue) or on
@@ -21503,6 +21893,7 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
     // profiling aid: one encoder per dispatch, named after the shader
     if (!forced && labels && S.be->OpenEncoder() == GnmEncoder::Compute) S.be->EndEncoder();
     if (!forced) ComputeEncoder("hazard print");
+    if (!forced && !args) PoolCheckBefore(r); // PS4_GNM_HAZARD_POOL_CHECK: before anything of r is bound
     const GnmComputeSink enc{S.be.get(), forced}; // forced: a queue2 encoder; nil: the backend's
     uint64_t serial = forced ? 0 : S.be->EncoderSerial();
     if (!forced && labels)
@@ -21559,6 +21950,32 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
     } else {
         enc.Dispatch(MTLSizeMake(r.dim_x, r.dim_y, r.dim_z), tg);
     }
+    if (!forced && !args && poolcheck::St().prepped)
+        PoolCheckAfter(
+            r, pso,
+            [&] {
+                for (int tries = 0; tries < 2; ++tries) {
+                    const uint64_t s0 = S.be->EncoderSerial();
+                    S.buffer_stores.clear();
+                    Binder b3{.stage = Stage::Compute, .serial = s0, .textures_out = nullptr, .textures_in = tex_in};
+                    if (cap::g_pass) cap::ForgetBindings(Stage::Compute);
+                    if (!BindStage(r.cs, r.ud, r.flat, b3, bc, push, &why)) return false;
+                    if (S.be->OpenEncoder() == GnmEncoder::Compute && S.be->EncoderSerial() == s0) return true;
+                    ComputeEncoder("hazard print"); // a hazard flush inside BindStage: once more on the new encoder
+                    g_cstate.Reset(S.be->EncoderSerial());
+                    S.be->SetComputePipeline(pso);
+                }
+                return false;
+            },
+            [&] {
+                if (r.indirect_addr) {
+                    id<MTLBuffer> ab;
+                    uint64_t off;
+                    if (GuestBuffer(r.indirect_addr, 12, GuestAccess::Read, &ab, &off)) S.be->DispatchIndirect(ab, off, tg);
+                } else {
+                    S.be->Dispatch(MTLSizeMake(r.dim_x, r.dim_y, r.dim_z), tg);
+                }
+            });
     if (!forced && !args && r.cs->twin_msl) TwinCheck(r, pso, tg);
     if (!forced) S.pending = true;
     // the dispatch is encoded: its buffer stores happen. A guest memory dispatch's stores happen
