@@ -126,6 +126,7 @@
 #include "ps4_gnm_tessellator.h"
 #include "ps4_gnm_unjitter.h"
 #include "ps4_gnm_scene_size.h"
+#include "ps4_gnm_watch.h"
 #include "ps4_gnm_decal_bias.h"
 #include "ps4_gnm_upload_arena.h"
 #include "ps4_gnm_idle_release.h"
@@ -134,6 +135,26 @@
 #include "ps4_metal_screen.h"
 #include "ps4_hitch.h"
 #include "ps4_frame_timeline.h"
+
+// PS4_GNM_WATCH=<addr>,...: change log of the bindings of those surfaces (ps4_gnm_watch.h)
+static ps4gnm_watch::Watch& GnmWatch() {
+    static ps4gnm_watch::Watch& w = *[] {
+        auto* x = new ps4gnm_watch::Watch;
+        x->Set(ps4gnm_watch::ParseList(getenv("PS4_GNM_WATCH")));
+        return x;
+    }();
+    return w;
+}
+static std::string WatchTexText(id<MTLTexture> t) {
+    if (!t) return "nil";
+    const MTLTextureSwizzleChannels w = t.swizzle;
+    const char* ch = "01RGBA??";
+    char b[96];
+    snprintf(b, sizeof b, "%p fmt %lu type %lu %lux%lu swz %c%c%c%c%s", (__bridge void*)t, (unsigned long)t.pixelFormat,
+             (unsigned long)t.textureType, (unsigned long)t.width, (unsigned long)t.height, ch[w.red & 7],
+             ch[w.green & 7], ch[w.blue & 7], ch[w.alpha & 7], t.parentTexture ? " view" : "");
+    return b;
+}
 
 // PS4_GNM_SCENE_SIZE=1: the scene's render size per present, tallied in the perf block (ps4_gnm_scene_size.h)
 static bool SceneSizeOn() {
@@ -8815,6 +8836,23 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 break;
             }
             uint64_t base = bd.base_address;
+            if (GnmWatch().On() && GnmWatch().Matches(s->code_addr)) {
+                // a watched shader: the first 128 bytes its buffer holds in guest memory now, when they change
+                uint8_t gb[128] = {};
+                const uint32_t n = std::min<uint32_t>(bd.size_bytes, sizeof gb);
+                ReadGuest(S.ctx, bd.base_address, gb, n);
+                std::string d = "size " + std::to_string(bd.size_bytes) + (bb.is_written ? " written" : "") + ":";
+                char h[4];
+                for (uint32_t k = 0; k < n; ++k) {
+                    snprintf(h, sizeof h, k % 4 ? "%02x" : " %02x", gb[k]);
+                    d += h;
+                }
+                char role[64];
+                snprintf(role, sizeof role, "%s 0x%llx buf%u", b.stage == Stage::Compute ? "CS" : "GS", (unsigned long long)s->code_addr, i);
+                if (GnmWatch().Changed(s->code_addr, role, d))
+                    fprintf(stderr, "[gnm-watch] p%llu %s 0x%llx: %s\n", (unsigned long long)S.present_idx, role,
+                            (unsigned long long)bd.base_address, d.c_str());
+            }
             if (static const bool lb = getenv("PS4_GNM_LOG_BIGBUF") != nullptr; lb && bd.size_bytes > (1u << 20)) {
                 static std::set<uint64_t>& seen = *new std::set<uint64_t>;
                 if (seen.insert(s->code_addr * 64 + i).second)
@@ -8987,6 +9025,19 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                         S.tex->TouchSampled(memo->entry);
                         if (ib.msl_arg_index != UINT32_MAX) b.ArgTexture(memo->view, ib.msl_arg_index, argtab);
                         else b.Texture(memo->view, ib.msl_texture);
+                        if (GnmWatch().On()) {
+                            const uint64_t wa = ((uint64_t)raw[0] | ((uint64_t)(raw[1] & 0x3F) << 32)) << 8;
+                            if (GnmWatch().Matches(wa) || GnmWatch().Matches(s->code_addr)) {
+                                char role[96];
+                                snprintf(role, sizeof role, "%s 0x%llx img%u sampled", b.stage == Stage::Vertex ? "VS" : b.stage == Stage::Fragment ? "PS" : "CS",
+                                         (unsigned long long)s->code_addr, i);
+                                const std::string d = "raw " + std::to_string(raw[1] >> 20 & 0x3f) + "/" + std::to_string(raw[1] >> 26 & 0xf) +
+                                                      " sel " + std::to_string(raw[3] & 0xfff) + " -> " + WatchTexText(memo->view) + " path memo";
+                                if (GnmWatch().Changed(wa, role, d))
+                                    fprintf(stderr, "[gnm-watch] p%llu %s 0x%llx: %s\n", (unsigned long long)S.present_idx, role,
+                                            (unsigned long long)wa, d.c_str());
+                            }
+                        }
                         continue;
                     }
                 } else {
@@ -9000,6 +9051,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
         }
         bool memo_store = false;
         id<MTLTexture> tex = nil;
+        const char* wpath = "none"; // PS4_GNM_WATCH: the branch that found the texture
         ImageDesc img;
         const ImageDesc* staged = StageImage(s, flat, i, &img);
         if (staged && staged != &img) img = *staged; // a copy: SelectMipLevel and MipChainFor change it
@@ -9010,6 +9062,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                            ib.table == UINT32_MAX ? -1 : (int32_t)ib.table_entry);
         if (have) {
             if (ib.is_depth) {
+                wpath = "depth";
                 tex = DepthTargetFor(img.address, img);
                 if (!tex) tex = DepthFromMemory(img, false);
                 if (!tex) RLog("depth-tex", "depth texture at 0x%llx (fmt %u/%u %ux%u tile %u) not a known depth target",
@@ -9017,6 +9070,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                                (uint32_t)img.tile_mode);
             } else if (ib.is_storage) {
                 SelectMipLevel(&img); // MipChainSources reads the levels back
+                wpath = "storage";
                 tex = S.tex->GetStorageTexture(img);
                 if (tex) {
                     // storage writes go to a GPU-owned texture
@@ -9030,17 +9084,22 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 }
             } else if (id<MTLTexture> as = b.stage == Stage::Compute && g_bind_async ? AsyncSnapRead(img) : nil) {
                 tex = as; // fix 42: the surface as it was before graphics overwrote it
+                wpath = "async-snap";
             } else if (id<MTLTexture> dt = StencilPlaneDepth(img)) {
                 // the stencil plane of a depth target, read as an 8-bit integer image
                 tex = [dt newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+                wpath = "stencil-plane";
             } else if (id<MTLTexture> dt = DepthTargetAsColor(img)) {
                 tex = DepthCompanion(dt, false);
+                wpath = "depth-as-color";
                 if (!tex) RLog("depth-as-color", "depth surface 0x%llx sampled as color: no companion",
                                (unsigned long long)img.address);
             } else if (id<MTLTexture> mc = MipChainFor(img, false)) {
                 tex = mc;
+                wpath = "mip-chain";
             } else {
                 tex = SampleOrderCopy(SampledTexture(img), false);
+                wpath = "sampled";
                 if (id<MTLTexture> pa = PackedArrayFor(img, false)) { // PS4_GNM_PACKED_ARRAYS (default off; title profile)
                     static std::atomic<uint64_t> served{0};
                     static uint64_t last_p = 0;
@@ -9051,6 +9110,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                                 (unsigned long long)S.present_idx, (unsigned long long)served.load());
                     }
                     tex = pa;
+                    wpath = "packed-array";
                     memo = nullptr; // never memoize: the assembled texture follows the GPU targets
                 }
                 // Kept when the lookup found a CPU texture and no GPU-owned surface overlaps its
@@ -9080,6 +9140,19 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                                img.raw_dfmt, img.raw_nfmt, img.width, img.height, (uint32_t)img.type,
                                (uint32_t)img.tile_mode);
             }
+        }
+        if (have && GnmWatch().On() && (GnmWatch().Matches(img.address) || GnmWatch().Matches(s->code_addr))) {
+            char role[96];
+            snprintf(role, sizeof role, "%s 0x%llx img%u %s", b.stage == Stage::Vertex ? "VS" : b.stage == Stage::Fragment ? "PS" : "CS",
+                     (unsigned long long)s->code_addr, i, ib.is_storage ? "storage" : "sampled");
+            char d0[160];
+            snprintf(d0, sizeof d0, "fmt %u/%u %ux%ux%u type %u tile %u sel %s view %s -> ", img.raw_dfmt, img.raw_nfmt, img.width,
+                     img.height, img.depth, (uint32_t)img.type, (uint32_t)img.tile_mode,
+                     ps4gnm_watch::SwizzleDigits(img.dst_sel_raw).c_str(), ps4gnm_watch::SwizzleDigits(img.view_swizzle).c_str());
+            const std::string d = d0 + WatchTexText(tex) + " path " + wpath;
+            if (GnmWatch().Changed(img.address, role, d))
+                fprintf(stderr, "[gnm-watch] p%llu %s 0x%llx: %s\n", (unsigned long long)S.present_idx, role,
+                        (unsigned long long)img.address, d.c_str());
         }
         if (ShouldTrace())
             fprintf(stderr, "[gnm-trace]    %s img[%u] slot %u %s%s addr=0x%llx fmt=%u/%u %ux%u type=%u tile=%u -> %s\n",
@@ -20945,6 +21018,20 @@ void DrawEncode(DrawRec& r) {
                         key.color[i] ? "yes" : "no", rs.blend[i].enable);
             }
         }
+        if (GnmWatch().On())
+            for (int i = 0; i < 8; ++i) {
+                const ColorTarget& c = rs.color[i];
+                if (!c.bound || !GnmWatch().Matches(c.address)) continue;
+                char role[64], d[200];
+                snprintf(role, sizeof role, "PS 0x%llx MRT%d", (unsigned long long)ps_addr, i);
+                snprintf(d, sizeof d, "fmt %u/%u %ux%u swap %u mtl %u export %s mask %x enabled %d -> ", c.raw_format,
+                         c.raw_number_type, c.pitch, c.height, c.comp_swap, c.mtl_format,
+                         ps4gnm_watch::SwizzleDigits(c.export_swizzle).c_str(), c.target_mask, c.enabled);
+                const std::string ds = d + WatchTexText(key.color[i]);
+                if (GnmWatch().Changed(c.address, role, ds))
+                    fprintf(stderr, "[gnm-watch] p%llu %s 0x%llx: %s\n", (unsigned long long)S.present_idx, role,
+                            (unsigned long long)c.address, ds.c_str());
+            }
     }
     return;
 }
