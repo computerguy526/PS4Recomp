@@ -417,6 +417,33 @@ func TestTitle8GBProfiles(t *testing.T) {
 	}
 }
 
+// TestSpiderMan8GBWaveLoops: CUSA02299's 8 GB mode runs its wave64 kernels with real per-lane loops
+// (PS4_GNM_WAVE_LOOPS); other titles' 8 GB profiles do not until each has its own run.
+func TestSpiderMan8GBWaveLoops(t *testing.T) {
+	files, _ := filepath.Glob("../../profiles/8gb/*.env")
+	found := false
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		title := strings.TrimSuffix(filepath.Base(f), ".env")
+		has := false
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.TrimSpace(l) == "PS4_GNM_WAVE_LOOPS=1" {
+				has = true
+			}
+		}
+		found = found || title == "CUSA02299"
+		if has != (title == "CUSA02299") {
+			t.Errorf("%s: PS4_GNM_WAVE_LOOPS=1 present %v", title, has)
+		}
+	}
+	if !found {
+		t.Error("no 8 GB profile for CUSA02299")
+	}
+}
+
 // cleanEnv: the environment without PS4_* words (a developer's shell may set some).
 func cleanEnv() []string {
 	var env []string
