@@ -26,6 +26,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -184,6 +185,7 @@ struct GnmBackendStats {
     uint64_t residency_asserts = 0; // Metal 4, PS4_GNM_RESIDENCY_CHECK=1: non-resident resources used
     uint64_t access_fences = 0;     // AccessFence fences made (updated at an encoder's end) so far
     uint64_t alias_waits = 0;       // WaitAccessFence waits encoded so far
+    uint64_t dropped_commits = 0;   // Metal 4: commits not made because the GPU was quiesced for exit (GnmQuiesce)
     uint64_t unstored = 0;          // attachments not stored because no draw wrote them (tracks_writes)
 };
 
@@ -457,6 +459,13 @@ public:
     // the kind of each command buffer part from the part at the same position of the previous
     // frame (the allocator trim); Metal 3 does nothing.
     virtual void NoteFrameEnd() {}
+    // Exit with work on the GPU (box8panic): once GnmQuiesce() is set, Metal 4 commits nothing more (the
+    // command buffers are ended and dropped). WaitGpuIdle (any thread) returns true once the feedback of every
+    // command buffer committed before has run, false after timeout_ms. Metal 3: true at once.
+    virtual bool WaitGpuIdle(double timeout_ms) {
+        (void)timeout_ms;
+        return true;
+    }
     virtual void PrintEncoderTimes(uint64_t) {} // PS4_GNM_ENCODER_TIMES, Metal 3
     // GPU timestamps (Metal 4): Timestamp writes one into slot `index` (< TimestampSlots()) of the
     // backend's timestamp heap at this point of the open part, precisely (Metal may split the open
@@ -573,6 +582,8 @@ GnmBackendChoice ChooseBackend(const char* env, bool device_has_metal4, uint32_t
 // The prefer_metal4 that ps4draw::Init passes: whether the backend used when PS4_GNM_METAL is not
 // set is Metal 4 (where the device and the backend allow it).
 bool DefaultPrefersMetal4();
+// Set on the way out of the process (ps4_gnm_quiesce_for_exit): no more queue commits (GnmBackend::WaitGpuIdle).
+std::atomic<bool>& GnmQuiesce();
 const char* BackendName(GnmBackendKind k); // "metal3" / "metal4"
 // What this build's Metal 4 backend implements (ps4_gnm_backend_metal4.mm).
 extern const uint32_t kMetal4BackendCaps;

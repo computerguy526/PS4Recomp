@@ -8,6 +8,16 @@
 // There are kGnmResidencyClasses (3) sets, well under the 32 residency sets a queue takes.
 // GnmResidency holds a strong reference to every allocation it holds, so a release the renderer
 // forgets shows as a leak (Count), never as a set entry of a freed object. Thread-safe.
+// Driver ordering rules (box8panic: the IOGPU kernel side panicked with "Memory object not found in
+// fMemoryCountedSet or fPendingMemorySet"), kept by the safe path (PS4_GNM_RES_SAFE, default on):
+// a removal that became due (Retire) only marks the allocation; Commit calls removeAllocation and commits,
+// and the reference is dropped after that commit, so an allocation is never freed while a set may still
+// list it; an Add of a marked allocation before that commit cancels the removal without any set call, so
+// one commit never both removes and adds the same allocation. With frame batching
+// (PS4_GNM_RES_FRAME_COMMIT, default on) due removals reach the sets at the first Commit after NoteFrame
+// (or once kDoomedFlush of them wait); adds are committed at once (an allocation must be in its set before
+// a command buffer that uses it is committed). The journal (SetJournal, PS4_GNM_RESIDENCY_CHECK) records
+// the set calls between two commits and counts a commit with a remove and an add of the same allocation.
 // Misuse aborts with a message: Add or Remove before a successful Init, or an Add of an
 // allocation already held in another class's set.
 #ifndef PS4_GNM_RESIDENCY_H
@@ -39,7 +49,15 @@ public:
     // the calls. Unknown allocations: ignored.
     void Remove(id<MTLAllocation> a, uint64_t after_seq);
     void Retire(uint64_t completed_seq);
-    void Commit(); // [set commit] for every changed set
+    void Commit(); // [set commit] for every changed set (applies due removals: see above)
+    void NoteFrame(); // a frame ended: the next Commit applies the due removals (frame batching)
+    void SetSafe(bool on);       // PS4_GNM_RES_SAFE (default on); off: removals at Retire, as before
+    void SetFrameBatch(bool on); // PS4_GNM_RES_FRAME_COMMIT
+    void SetJournal(bool on);    // count commits that remove and add one allocation
+    uint64_t JournalViolations() const;
+    size_t DoomedCount() const;  // due removals not yet committed (their allocations still listed)
+    uint64_t RemovalCommits() const; // commits that carried removals
+    ~GnmResidency();
     // In a set (held or waiting for its removal): a itself, or for a texture view its parent
     // texture, for a texture over a buffer that buffer.
     bool Contains(id<MTLAllocation> a) const;
@@ -77,6 +95,21 @@ private:
     // removals by seq (a min-heap: the smallest after_seq on top)
     std::priority_queue<Pending, std::vector<Pending>, std::greater<Pending>> pending_;
     bool track_removed_ = false;
+    // safe path: removals due but not committed (strong reference until after the removing commit)
+    struct Doomed {
+        id<MTLAllocation> a;
+        uint8_t cls;
+    };
+    static constexpr size_t kDoomedFlush = 1024;
+    std::unordered_map<const void*, Doomed> doomed_;
+    bool safe_ = true, frame_batch_ = false, frame_due_ = false;
+    uint64_t removal_commits_ = 0;
+    // journal: per set, the allocations added / removed since its last commit
+    bool journal_ = false;
+    uint64_t journal_violations_ = 0;
+    std::unordered_map<const void*, uint8_t> journal_ops_[kGnmResidencyClasses]; // bit 1 add, bit 2 remove
+    void JournalNote(int cls, const void* k, uint8_t bit);
+    void CommitLocked(bool removals);
     std::unordered_map<const void*, RemovedInfo> removed_;
 };
 

@@ -35,11 +35,37 @@ bool GnmResidency::Init(id<MTLDevice> dev, std::string* why) {
     return true;
 }
 
+GnmResidency::~GnmResidency() {
+    // due removals: out of their sets before the references go (the sets die with this object)
+    std::lock_guard<std::mutex> lk(mu_);
+    if (inited_ && !doomed_.empty()) CommitLocked(true);
+}
+
+void GnmResidency::JournalNote(int cls, const void* k, uint8_t bit) {
+    if (journal_) journal_ops_[cls][k] |= bit;
+}
+
 void GnmResidency::Add(id<MTLAllocation> a, GnmResidencyClass c) {
-    if (!a) return;
+    if (!a) return; // never a nil entry in a set
     std::lock_guard<std::mutex> lk(mu_);
     if (!inited_) Fatal("Add before a successful Init", a);
     const void* k = (__bridge const void*)a;
+    if (auto d = doomed_.find(k); d != doomed_.end()) {
+        if (d->second.cls == (uint8_t)c) {
+            // its removal was due but not committed: cancelled, no set call (never remove + add in one commit)
+            entries_.emplace(k, Entry{a, (uint8_t)c, 0});
+            doomed_.erase(d);
+            if (track_removed_) removed_.erase(k);
+            return;
+        }
+        // held by another class's set: that removal is committed on its own first
+        const int oc = d->second.cls;
+        [sets_[oc] removeAllocation:d->second.a];
+        JournalNote(oc, k, 2);
+        [sets_[oc] commit];
+        journal_ops_[oc].clear();
+        doomed_.erase(d);
+    }
     auto it = entries_.find(k);
     if (it != entries_.end()) {
         if (it->second.cls != (uint8_t)c) Fatal("Add with another class than the set that holds it", a);
@@ -49,6 +75,7 @@ void GnmResidency::Add(id<MTLAllocation> a, GnmResidencyClass c) {
     entries_.emplace(k, Entry{a, (uint8_t)c, 0});
     if (track_removed_) removed_.erase(k);
     [sets_[(int)c] addAllocation:a];
+    JournalNote((int)c, k, 1);
     dirty_[(int)c] = true;
 }
 
@@ -75,20 +102,90 @@ void GnmResidency::Retire(uint64_t completed_seq) {
                 if (removed_.size() >= (1u << 16)) removed_.clear();
                 removed_[it->first] = RemovedInfo{p.first, completed_seq};
             }
-            [sets_[it->second.cls] removeAllocation:it->second.a];
-            dirty_[it->second.cls] = true;
+            if (safe_) {
+                doomed_.emplace(it->first, Doomed{it->second.a, it->second.cls}); // removed at the next Commit
+            } else {
+                [sets_[it->second.cls] removeAllocation:it->second.a];
+                JournalNote(it->second.cls, it->first, 2);
+                dirty_[it->second.cls] = true;
+            }
             entries_.erase(it);
         }
     }
 }
 
 void GnmResidency::Commit() {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (int i = 0; i < kGnmResidencyClasses; ++i)
+    std::vector<Doomed> drop; // released after the lock and after the removing commit
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const bool removals = !doomed_.empty() && (!frame_batch_ || frame_due_ || doomed_.size() >= kDoomedFlush);
+        if (removals) {
+            drop.reserve(doomed_.size());
+            for (auto& [k, d] : doomed_) drop.push_back(d);
+        }
+        CommitLocked(removals);
+    }
+}
+
+void GnmResidency::CommitLocked(bool removals) {
+    if (removals) {
+        for (auto& [k, d] : doomed_) {
+            [sets_[d.cls] removeAllocation:d.a];
+            JournalNote(d.cls, k, 2);
+            dirty_[d.cls] = true;
+        }
+        removal_commits_++;
+        frame_due_ = false;
+    }
+    for (int i = 0; i < kGnmResidencyClasses; ++i) {
+        if (journal_) {
+            for (auto& [k, ops] : journal_ops_[i])
+                if (ops == 3) journal_violations_++;
+            journal_ops_[i].clear();
+        }
         if (dirty_[i]) {
             [sets_[i] commit];
             dirty_[i] = false;
         }
+    }
+    if (removals) doomed_.clear(); // the references go only now (Commit's copy outlives the lock)
+}
+
+void GnmResidency::NoteFrame() {
+    std::lock_guard<std::mutex> lk(mu_);
+    frame_due_ = true;
+}
+
+void GnmResidency::SetSafe(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!on && !doomed_.empty()) CommitLocked(true);
+    safe_ = on;
+}
+
+void GnmResidency::SetFrameBatch(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    frame_batch_ = on;
+}
+
+void GnmResidency::SetJournal(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    journal_ = on;
+    for (auto& j : journal_ops_) j.clear();
+}
+
+uint64_t GnmResidency::JournalViolations() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return journal_violations_;
+}
+
+size_t GnmResidency::DoomedCount() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return doomed_.size();
+}
+
+uint64_t GnmResidency::RemovalCommits() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return removal_commits_;
 }
 
 // The allocation that makes a resident: the root of a texture view's parents (a view of a view has

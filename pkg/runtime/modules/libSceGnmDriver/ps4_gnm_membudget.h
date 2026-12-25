@@ -317,6 +317,41 @@ int ps4_arena_admit(const ps4_arena_cap *c, ps4_capture_window *w, uint64_t fram
 // not when this thread owns it already (owned_depth > 0), not with word "0" (PS4_GNM_EXIT_HOLD=0).
 int ps4_gnm_exit_hold_due(int crashing, const char *word, int owned_depth);
 
+// ---- 8 GB hard cap, guard default, back-off, window reuse (box8panic: the 3 kernel panics on an 8 GB M2 all came
+// from runs at the IOGPU wired cap with out-of-memory command buffers and heavy no-copy window churn) ----
+// Hard cap on the charged total (PS4_GNM_HARD_CAP_MB): env "0" = off, a positive number = that many MiB; unset or
+// junk: in low-memory mode 80 % of the GPU's working-set limit (recommendedMaxWorkingSetSize = the IOGPU wired cap,
+// 5461 MiB on 8 GB -> 4369 MiB), or of iogpu.wired_limit_mb when that is set lower; otherwise off (0). Above it the
+// renderer refuses large new device buffers, purges at once and gives sticky windows up (see below).
+uint64_t ps4_gpumem_hard_cap(const char *env_mb, int lowmem_on, uint64_t workset, uint64_t wired_limit_mb);
+// The out-of-memory guard with its 8 GB default: word "1" on, "0" off, unset/junk on in low-memory mode. Large
+// buffers are refused above hard_cap (0: 1.5 x RAM, as ps4_oomguard_init).
+void ps4_oomguard_init2(ps4_oomguard *g, const char *word, const char *capture_mb, uint64_t mem_total, int lowmem_on,
+                        uint64_t hard_cap);
+// Back-off after an out-of-memory command buffer (PS4_GNM_OOM_BACKOFF_MS, 1..60000; unset/junk 10000 with the
+// guard on; "0" or the guard off = none): for that long a new command buffer first waits (bounded) for the ones in
+// flight, so the renderer does not keep queueing work at the cap. Returns ns.
+uint64_t ps4_gnm_oom_backoff_ns(const char *env, int guard_on);
+// 1 when a new command buffer must wait: inside the back-off (now < until) with command buffers in flight.
+int ps4_gnm_backoff_due(uint64_t now_ns, uint64_t until_ns, uint64_t inflight);
+// No-copy window reuse (PS4_GNM_WINDOW_REUSE seconds, 1..600; unset/junk 10 in low-memory mode, else off; "0"
+// off): a window made again within that time after its release "bounced" and becomes sticky: it is kept while
+// bound within the reuse time instead of being released after press_ns / idle_ns, unless the hard cap is passed.
+// Each bounce wired and unwired its pages and changed the residency sets (952 windows, 5.4 GB in 151 s, box8).
+uint64_t ps4_gnm_window_reuse_ns(const char *env, int lowmem_on);
+int ps4_gnm_window_bounced(uint64_t released_at_ns, uint64_t now_ns, uint64_t reuse_ns);
+// ps4_gpumem_should_release with stickiness: a sticky window (reuse_ns != 0) is released only once idle for
+// reuse_ns, or over the hard cap (hard_over) after press_ns; any other window as ps4_gpumem_should_release.
+int ps4_gpumem_should_release2(const ps4_gpumem_policy *p, uint64_t now_ns, uint64_t last_use_ns, int over_budget,
+                               int sticky, int hard_over, uint64_t reuse_ns);
+
+// ---- GPU quiesce at exit (PS4_GNM_EXIT_QUIESCE, default on) ----
+// On the way out (ps4_host_quit, the crash exit) the backend commits nothing more and waits up to the returned
+// milliseconds for the command buffers in flight: an exit with work on the GPU raced the driver's teardown into
+// a kernel panic on an 8 GB M2 (box8panic). word "0" = off (returns 0); ms: PS4_GNM_EXIT_QUIESCE_MS, 1..30000,
+// unset or junk = 3000.
+uint64_t ps4_gnm_exit_quiesce_ms(const char *word, const char *ms);
+
 // ---- GPU out-of-memory probe (PS4_GNM_OOM_PROBE=1, default off; log only) ----
 // What a command buffer held, carried with its completion record.
 typedef struct ps4_oomprobe_cb {

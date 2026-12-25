@@ -653,3 +653,57 @@ int ps4_tess_auto_note(ps4_tess_auto *t, int failed, int oom, uint32_t mesh_draw
     t->switched = 1;
     return 1;
 }
+
+uint64_t ps4_gnm_exit_quiesce_ms(const char *word, const char *ms) {
+    if (word && strcmp(word, "0") == 0) return 0;
+    const uint64_t v = parse_u64(ms);
+    return v >= 1 && v <= 30000 ? v : 3000;
+}
+
+uint64_t ps4_gpumem_hard_cap(const char *env_mb, int lowmem_on, uint64_t workset, uint64_t wired_limit_mb) {
+    if (env_mb && strcmp(env_mb, "0") == 0) return 0;
+    const uint64_t mb = parse_u64(env_mb);
+    if (mb && mb <= (UINT64_MAX >> 20)) return mb << 20;
+    if (!lowmem_on) return 0;
+    uint64_t cap = workset;
+    if (wired_limit_mb && wired_limit_mb <= (UINT64_MAX >> 20) && (!cap || (wired_limit_mb << 20) < cap))
+        cap = wired_limit_mb << 20;
+    return cap / 100 * 80;
+}
+
+void ps4_oomguard_init2(ps4_oomguard *g, const char *word, const char *capture_mb, uint64_t mem_total, int lowmem_on,
+                        uint64_t hard_cap) {
+    const int on = word && strcmp(word, "1") == 0 ? 1 : word && strcmp(word, "0") == 0 ? 0 : lowmem_on != 0;
+    ps4_oomguard_init(g, on ? "1" : NULL, capture_mb, mem_total);
+    if (g->on && hard_cap) g->refuse_charged = hard_cap;
+}
+
+uint64_t ps4_gnm_oom_backoff_ns(const char *env, int guard_on) {
+    if (!guard_on || (env && strcmp(env, "0") == 0)) return 0;
+    const uint64_t ms = parse_u64(env);
+    return (ms >= 1 && ms <= 60000 ? ms : 10000) * 1000000ull;
+}
+
+int ps4_gnm_backoff_due(uint64_t now_ns, uint64_t until_ns, uint64_t inflight) {
+    return now_ns < until_ns && inflight > 0;
+}
+
+uint64_t ps4_gnm_window_reuse_ns(const char *env, int lowmem_on) {
+    if (env && strcmp(env, "0") == 0) return 0;
+    const uint64_t s = parse_u64(env);
+    if (s >= 1 && s <= 600) return s * 1000000000ull;
+    return lowmem_on ? 10ull * 1000000000ull : 0;
+}
+
+int ps4_gnm_window_bounced(uint64_t released_at_ns, uint64_t now_ns, uint64_t reuse_ns) {
+    return reuse_ns && released_at_ns && now_ns >= released_at_ns && now_ns - released_at_ns < reuse_ns;
+}
+
+int ps4_gpumem_should_release2(const ps4_gpumem_policy *p, uint64_t now_ns, uint64_t last_use_ns, int over_budget,
+                               int sticky, int hard_over, uint64_t reuse_ns) {
+    if (!sticky || !reuse_ns) return ps4_gpumem_should_release(p, now_ns, last_use_ns, over_budget);
+    if (now_ns < last_use_ns) return 0;
+    const uint64_t idle = now_ns - last_use_ns;
+    if (hard_over) return idle >= p->press_ns;
+    return idle >= reuse_ns;
+}

@@ -386,6 +386,10 @@ void GmCloseChain();
 // Operations whose result the CP or the guest observes (waits, CPU writes of guest memory,
 // presents) wait for the queue to drain. PS4_GNM_SYNC_ENCODE=1 runs everything inline.
 // =====================================================================================
+// Exit with work on the GPU (box8panic): no more commits, then a bounded wait for the command buffers in flight
+// (PS4_GNM_EXIT_QUIESCE, ps4_gnm_membudget.h). Any thread, once; defined with g_hook_be.
+void QuiesceGpuForExit(const char* why);
+
 namespace encq {
 // GuestWrite: the renderer's bookkeeping of a CPU write to guest memory (NotifyGuestWriteImpl); the CP
 // writes the bytes before it queues any later job.
@@ -555,6 +559,7 @@ void HoldForCrashExit() {
     }
     fprintf(stderr, "[gnm-draw] exit after a crash: the encoder did not stop within 2 s; ending without the exit "
                     "handlers\n");
+    QuiesceGpuForExit("crash");
     fflush(stderr);
     _exit(1);
 }
@@ -568,6 +573,7 @@ void HoldForCrashExit() {
 void EndAfterCrashExit() {
     if (!ps4_gnm_exit_hold_due(ps4_host_crashing(), getenv("PS4_GNM_EXIT_HOLD"), 0)) return;
     fprintf(stderr, "[gnm-draw] exit after a crash: ending after the renderer's exit handlers (no static destruction)\n");
+    QuiesceGpuForExit("crash");
     fflush(NULL);
     _exit(1);
 }
@@ -892,6 +898,7 @@ struct AliasState;
 struct GuestWin {
     id<MTLBuffer> buf = nil;
     uint64_t last_use = 0;
+    bool sticky = false; // PS4_GNM_WINDOW_REUSE: made again soon after its release (ps4_gpumem_should_release2)
     std::shared_ptr<AliasState> alias; // Metal 3: the accesses through it (FlushAliasOrders)
 };
 
@@ -1443,6 +1450,21 @@ inline bool ShaderCompiling(const Shader* s) { return s == &S.pending_shader || 
 // it resets S.be. A hook that loaded it before the clear still finds the backend alive: its
 // destructor first waits for every completion handler (and the presenter's hooks are unset first).
 std::atomic<GnmBackend*> g_hook_be{nullptr};
+
+void QuiesceGpuForExit(const char* why) {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
+    const uint64_t ms = ps4_gnm_exit_quiesce_ms(getenv("PS4_GNM_EXIT_QUIESCE"), getenv("PS4_GNM_EXIT_QUIESCE_MS"));
+    if (!ms) return;
+    ps4gnm::GnmQuiesce().store(true, std::memory_order_release);
+    GnmBackend* be = g_hook_be.load(std::memory_order_acquire);
+    if (!be) return;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const bool idle = be->WaitGpuIdle((double)ms);
+    fprintf(stderr, "[gnm-draw] exit (%s): GPU commits stopped; %s after %.0f ms\n", why,
+            idle ? "command buffers in flight finished" : "command buffers still in flight (gave up waiting)",
+            (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
+}
 
 // PS4_GNM_MTL4_ONLY_CLEARS=1 on the Metal 4 backend (debug, set by Init): draws are skipped once
 // their render pass has begun, so the pass's clears and loads happen and the draw does not.
@@ -2076,6 +2098,18 @@ struct GpuMem {
     std::atomic<uint64_t> oom_until{0}, oom_fails{0}, oom_capture_skips{0}, oom_refused{0};
     std::atomic<bool> oom_purge{false};
     ps4_capture_window capture{}; // encoder thread
+    // 8 GB hard cap (PS4_GNM_HARD_CAP_MB, ps4_gnm_membudget.h): set by StartGpuMemSampler; hard_over by the sampler
+    uint64_t hard_cap = 0;
+    std::atomic<bool> hard_over{false};
+    std::atomic<uint64_t> hard_times{0}, hard_purges{0};
+    // PS4_GNM_OOM_BACKOFF_MS: after an out-of-memory command buffer, until backoff_until a new command buffer
+    // first waits for the ones in flight (EnsureCmd)
+    uint64_t backoff_ns = 0;
+    std::atomic<uint64_t> backoff_until{0}, backoff_waits{0};
+    // PS4_GNM_WINDOW_REUSE: release times of window keys (encoder thread), bounces seen, sticky windows released
+    uint64_t reuse_ns = 0;
+    std::unordered_map<uint64_t, uint64_t> released_at;
+    std::atomic<uint64_t> bounces{0}, sticky_released{0}, sticky_kept{0};
     uint64_t park_cap = 0; // PS4_GNM_TEX_VOLATILE (ps4_gnm_texpark.h): parked-bytes cap, 0 = off
     // sm8gb4 idle release (ps4_gnm_idle_release.h): PS4_GNM_STAGING_IDLE_S, PS4_GNM_PSO_IDLE_S, PS4_GNM_TEMPLATE_LAZY
     uint64_t staging_idle_ns = 0, pso_idle_ns = 0, tmpl_idle_ns = 0;
@@ -2322,7 +2356,24 @@ void StartGpuMemSampler(uint64_t mem_size) {
             dispatch_resume(s_press);
         }
     }
-    ps4_oomguard_init(&g_mem.oom, getenv("PS4_GNM_OOM_GUARD"), getenv("PS4_GNM_CAPTURE_FRAME_MB"), ps4_gpumem_mem_total());
+    {
+        // box8panic fixes (ps4_gnm_membudget.h): hard cap under the IOGPU wired cap, the out-of-memory guard and its
+        // back-off on by default in low-memory mode, no-copy window reuse
+        int wired_limit = 0;
+        size_t wl = sizeof(wired_limit);
+        if (sysctlbyname("iogpu.wired_limit_mb", &wired_limit, &wl, nullptr, 0) != 0 || wired_limit < 0) wired_limit = 0;
+        const uint64_t workset = S.dev ? (uint64_t)S.dev.recommendedMaxWorkingSetSize : 0;
+        g_mem.hard_cap = ps4_gpumem_hard_cap(getenv("PS4_GNM_HARD_CAP_MB"), low.on, workset, (uint64_t)wired_limit);
+        ps4_oomguard_init2(&g_mem.oom, getenv("PS4_GNM_OOM_GUARD"), getenv("PS4_GNM_CAPTURE_FRAME_MB"),
+                           ps4_gpumem_mem_total(), low.on, g_mem.hard_cap);
+        g_mem.backoff_ns = ps4_gnm_oom_backoff_ns(getenv("PS4_GNM_OOM_BACKOFF_MS"), g_mem.oom.on);
+        g_mem.reuse_ns = ps4_gnm_window_reuse_ns(getenv("PS4_GNM_WINDOW_REUSE"), low.on);
+        if (g_mem.hard_cap || g_mem.backoff_ns || g_mem.reuse_ns)
+            fprintf(stderr, "[gnm-mem] hard cap %llu MiB (working set %llu MiB, iogpu.wired_limit_mb %d; 0 = off), "
+                            "out-of-memory back-off %llu ms, window reuse %llu s\n",
+                    (unsigned long long)(g_mem.hard_cap >> 20), (unsigned long long)(workset >> 20), wired_limit,
+                    (unsigned long long)(g_mem.backoff_ns / 1000000ull), (unsigned long long)(g_mem.reuse_ns / 1000000000ull));
+    }
     if (g_mem.oom.on) {
         S.arena.admit = +[](size_t size) { return OomAdmitBuffer(size); };
         fprintf(stderr, "[gnm-mem] out-of-memory guard on: captures %llu MiB a frame (0 = no cap), buffers over 16 MiB "
@@ -2398,6 +2449,26 @@ void StartGpuMemSampler(uint64_t mem_size) {
                                                  g_mem.oom_until.load(std::memory_order_relaxed));
             g_mem.over.store(ps4_gpumem_effective_over(budget.over != 0, s.t_ns, hold_until) != 0,
                              std::memory_order_release);
+            if (g_mem.hard_cap) {
+                // hysteresis: over above the cap, back under below 95 % of it; while over, a purge every 2 s
+                const bool was = g_mem.hard_over.load(std::memory_order_relaxed);
+                const bool now_over = was ? charged > g_mem.hard_cap / 100 * 95 : charged > g_mem.hard_cap;
+                g_mem.hard_over.store(now_over, std::memory_order_release);
+                static uint64_t last_hard_purge = 0;
+                if (now_over && s.t_ns - last_hard_purge >= 2000000000ull) {
+                    last_hard_purge = s.t_ns;
+                    g_mem.oom_purge.store(true, std::memory_order_release);
+                    g_mem.hard_purges.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (now_over && !was) {
+                    const uint64_t n = g_mem.hard_times.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (ps4_gpumem_oom_log_due(n))
+                        fprintf(stderr, "[gnm-mem] over the hard cap (%llu of %llu MiB, %llu times): large buffers refused, "
+                                        "purging, sticky windows released\n",
+                                (unsigned long long)(charged >> 20), (unsigned long long)(g_mem.hard_cap >> 20),
+                                (unsigned long long)n);
+                }
+            }
             if (pressed && !was_pressed && scrub_s) scrub_last = 0; // pressure began: give back unmapped-address pages now
             was_pressed = pressed;
             if (change) {
@@ -2424,6 +2495,14 @@ void StartGpuMemSampler(uint64_t mem_size) {
                         (unsigned long long)g_mem.refused_large.load(), (unsigned long long)g_mem.refused_holes.load(),
                         (unsigned long long)g_mem.refused_written.load(), (unsigned long long)g_mem.copies.load(),
                         (unsigned long long)(g_mem.copy_bytes.load() >> 20), budget.over ? "; OVER BUDGET" : "");
+                if (g_mem.hard_cap || g_mem.reuse_ns || g_mem.backoff_ns)
+                    fprintf(stderr, "[gnm-mem] hard cap %llu MiB: %s, over %llu times, purges %llu, refused %llu; out-of-memory "
+                                    "failures %llu, back-off waits %llu; windows bounced %llu, sticky released %llu\n",
+                            (unsigned long long)(g_mem.hard_cap >> 20), g_mem.hard_over.load() ? "OVER" : "under",
+                            (unsigned long long)g_mem.hard_times.load(), (unsigned long long)g_mem.hard_purges.load(),
+                            (unsigned long long)g_mem.oom_refused.load(), (unsigned long long)g_mem.oom_fails.load(),
+                            (unsigned long long)g_mem.backoff_waits.load(), (unsigned long long)g_mem.bounces.load(),
+                            (unsigned long long)g_mem.sticky_released.load());
                 if (tc) {
                     fprintf(stderr, "[gnm-mem] texture cache at %llu s: sampled %llu (%llu MiB, peak %llu MiB, budget %llu MiB), "
                                     "GPU-owned %llu (%llu MiB); evicted %llu (%llu MiB), superseded GPU-owned %llu (%llu MiB), "
@@ -2541,6 +2620,13 @@ void AliasPruneReleased();
 std::unordered_map<uint64_t, GuestWin>::iterator ReleaseWindow(std::unordered_map<uint64_t, GuestWin>::iterator it) {
     GuestWin* wptr = &it->second;
     ForgetGuestBufs(wptr);
+    if (g_mem.reuse_ns) {
+        if (g_mem.released_at.size() >= 16384) // bounded: entries older than the reuse time go
+            for (auto r = g_mem.released_at.begin(); r != g_mem.released_at.end();)
+                r = g_mem.tick - r->second >= g_mem.reuse_ns ? g_mem.released_at.erase(r) : std::next(r);
+        g_mem.released_at[it->first] = g_mem.tick;
+        if (it->second.sticky) g_mem.sticky_released.fetch_add(1, std::memory_order_relaxed);
+    }
     S.be->Evict(it->second.buf, OpenSeqMax()); // the open command buffer may still use it
     AliasWindowReleased(it->second, it->first);
     if (g_mem.on) g_mem.pending.push_back({it->first, (uint64_t)it->second.buf.length, OpenSeqMax()});
@@ -2698,8 +2784,10 @@ void SweepGuestWindows() {
         g_mem.last_refused_clear = now;
     }
     uint64_t n_rel = 0, bytes = 0;
+    const bool hard_over = g_mem.hard_over.load(std::memory_order_acquire);
     for (auto it = S.guest_bufs.begin(); it != S.guest_bufs.end();) {
-        if (ps4_gpumem_should_release(&g_mem.policy, now, it->second.last_use, over)) {
+        if (ps4_gpumem_should_release2(&g_mem.policy, now, it->second.last_use, over, it->second.sticky, hard_over,
+                                       g_mem.reuse_ns)) {
             bytes += it->second.buf.length;
             it = ReleaseWindow(it);
             n_rel++;
@@ -3291,7 +3379,17 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
                  (unsigned long long)base, (unsigned long long)(end - base));
             return false;
         }
-        it = S.guest_bufs.emplace(key, GuestWin{b, 0, nullptr}).first;
+        it = S.guest_bufs.emplace(key, GuestWin{b, 0, false, nullptr}).first;
+        if (g_mem.reuse_ns) {
+            // made again soon after its release: kept from now on while it is bound within the reuse time
+            if (auto r = g_mem.released_at.find(key); r != g_mem.released_at.end()) {
+                if (ps4_gnm_window_bounced(r->second, g_mem.tick, g_mem.reuse_ns)) {
+                    it->second.sticky = true;
+                    g_mem.bounces.fetch_add(1, std::memory_order_relaxed);
+                }
+                g_mem.released_at.erase(r);
+            }
+        }
         AliasWindowCreated(it->second, key);
         S.be->MakeResident(b, GnmResidencyClass::Guest); // until ReleaseWindow
         if (g_mem.on) {
@@ -3729,6 +3827,15 @@ void EnsureCmd() {
                      (unsigned long long)kMaxCommandBuffers);
             GiveUpGpu(what);
         }
+        // PS4_GNM_OOM_BACKOFF_MS: after an out-of-memory failure, no new command buffer is queued behind the ones
+        // in flight (bounded: 50 ms, then on as before)
+        if (room && g_mem.backoff_ns &&
+            ps4_gnm_backoff_due(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), g_mem.backoff_until.load(std::memory_order_acquire),
+                                [&] { const uint64_t c = CompletedSeq(); return c < committed ? committed - c : 0; }())) {
+            EncWaitTimer w(encq::room_ns);
+            g_mem.backoff_waits.fetch_add(1, std::memory_order_relaxed);
+            (void)S.be->WaitForRoom(committed, 1, 50.0);
+        }
     }
     S.cmd_index = S.n_cmdbufs++;
     {
@@ -3978,6 +4085,7 @@ void CommitDoneFn(void* p, const GnmCompletion& c) {
         g_mem.oom_until.store(ps4_gpumem_oom_hold(now, g_mem.oom_until.load()));
         g_mem.over.store(true, std::memory_order_release);
         g_mem.oom_purge.store(true, std::memory_order_release);
+        if (g_mem.backoff_ns) g_mem.backoff_until.store(now + g_mem.backoff_ns, std::memory_order_release);
         const uint64_t n = g_mem.oom_fails.fetch_add(1, std::memory_order_relaxed) + 1;
         oom_quiet = n > 3;
         if (ps4_gpumem_oom_log_due(n))
@@ -24893,6 +25001,7 @@ ImageTableStats GetImageTableStats() {
 void ReleaseBackend() {
     if (ps4_host_crashing()) {
         g_completion_gate.Close();
+        QuiesceGpuForExit("crash"); // before the encoder hold: no thread commits while the process goes
         return;
     }
     encq::Run([] {
@@ -24977,3 +25086,7 @@ extern "C" uint64_t ps4_gnm_compile_gate(char* out, size_t n) {
     if (out && n) snprintf(out, n, "%s", s.c_str());
     return live;
 }
+
+// ps4_host_quit (core/recomp_runtime.c): before its _exit, stop GPU commits and wait for the command buffers in
+// flight (box8panic: exiting with them raced the GPU driver's teardown).
+extern "C" void ps4_gnm_quiesce_for_exit(void) { ps4draw::QuiesceGpuForExit("quit"); }

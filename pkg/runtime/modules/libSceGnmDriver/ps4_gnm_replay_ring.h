@@ -101,6 +101,21 @@ public:
         for (unsigned i = 0; (tail_seen_ = tail_.load(std::memory_order_acquire)) != head_; ++i) Pause(i);
     }
     const Counts& GetCounts() const { return counts_; } // producer
+    // Any thread: until the consumer has run everything published before the call, or timeout_ns passed.
+    bool WaitConsumed(uint64_t timeout_ns) {
+        const uint64_t pos = Published();
+        const auto end = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
+        // (not Wake: it publishes the producer's head_, which only the producer may read)
+        if (asleep_.load(std::memory_order_seq_cst)) {
+            { std::lock_guard<std::mutex> lk(mu_); }
+            cv_.notify_one();
+        }
+        for (unsigned i = 0; tail_.load(std::memory_order_acquire) < pos; ++i) {
+            if (std::chrono::steady_clock::now() >= end) return false;
+            Pause(i);
+        }
+        return true;
+    }
 
     // ---- consumer
     // Runs every published command: fn(const Cmd&, const uint64_t* payload, uint64_t pos), pos being

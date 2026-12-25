@@ -404,6 +404,13 @@ public:
     bool IsResident(id<MTLAllocation> a) const override { return inner_->IsResident(a); } // as far as replayed
 
     GnmBackendStats Stats() const override { return inner_->Stats(); }
+    // any thread: what was recorded before reaches the backend (or is dropped there once quiesced), then its wait
+    bool WaitGpuIdle(double timeout_ms) override {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!ring_.WaitConsumed((uint64_t)(timeout_ms * 1e6))) return false;
+        const double used = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return inner_->WaitGpuIdle(timeout_ms > used ? timeout_ms - used : 0);
+    }
     bool ProbeResidency(GnmResidencyProbe* out, bool top) const override { return inner_->ProbeResidency(out, top); }
     void NoteFrameEnd() override {
         if (direct_) return inner_->NoteFrameEnd();

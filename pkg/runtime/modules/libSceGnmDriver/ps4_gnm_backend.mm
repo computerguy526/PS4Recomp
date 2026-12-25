@@ -18,6 +18,11 @@ static_assert((uint64_t)kGnmScopeBuffers == (uint64_t)MTLBarrierScopeBuffers, "k
 static_assert((uint64_t)kGnmScopeTextures == (uint64_t)MTLBarrierScopeTextures,
               "kGnmScopeTextures != MTLBarrierScopeTextures");
 
+std::atomic<bool>& GnmQuiesce() {
+    static std::atomic<bool>* f = new std::atomic<bool>(false); // never destroyed: exit handlers and late threads read it
+    return *f;
+}
+
 const char* BackendName(GnmBackendKind k) { return k == GnmBackendKind::Metal4 ? "metal4" : "metal3"; }
 
 [[noreturn]] static void UnsetBindOp(GnmBackend* be, const char* op) {

@@ -2148,6 +2148,8 @@ __attribute__((weak)) void ps4_gnm_pso_archive_save_for_quit(double timeout_s) {
 __attribute__((weak)) void ps4_gnm_capture_save_for_quit(double timeout_s) { (void)timeout_s; }
 // Stops the guest's GPU work for good, so that the saves get the CPU; and takes the window away.
 __attribute__((weak)) void ps4_gnm_hold_for_quit(void) {}
+// No more GPU commits, and a bounded wait for the command buffers in flight (the Metal driver's strong definition).
+__attribute__((weak)) void ps4_gnm_quiesce_for_exit(void) {}
 __attribute__((weak)) void ps4_metal_screen_hide_for_quit(void) {}
 // Whether the guest is writing a save, and how long ago it wrote the newest one (libSceSaveData).
 __attribute__((weak)) bool ps4_savedata_writing(void) { return false; }
@@ -2275,6 +2277,8 @@ static void host_save_for_quit(bool ends) {
 
 void ps4_host_quit(int code) {
   host_save_for_quit(true);
+  ps4_gnm_quiesce_for_exit();
+  fflush(NULL);
   _exit(code);
 }
 

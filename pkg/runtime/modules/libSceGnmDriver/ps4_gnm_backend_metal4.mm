@@ -3,6 +3,8 @@
 #include <execinfo.h>
 #include "ps4_gnm_backend_metal4.h"
 
+#include <thread>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +38,11 @@ std::unique_ptr<GnmBackend> MakeMetal4Backend() { return std::make_unique<Metal4
 static bool EnvOn(const char* name) {
     const char* v = getenv(name);
     return v && !strcmp(v, "1");
+}
+
+static bool EnvOff(const char* name) {
+    const char* v = getenv(name);
+    return v && !strcmp(v, "0");
 }
 
 static MTLLoadAction LoadOf(GnmLoad l) {
@@ -168,6 +175,10 @@ bool Metal4Backend::Init(id<MTLDevice> dev, std::string* why) {
     no_barriers_ = EnvOn("PS4_GNM_MTL4_NO_BARRIERS");
     check_residency_ = EnvOn("PS4_GNM_RESIDENCY_CHECK");
     res_.TrackRemoved(check_residency_); // the ASSERT line says whether (and when) a resource left its set
+    // driver ordering rules (ps4_gnm_residency.h): PS4_GNM_RES_SAFE=0 / PS4_GNM_RES_FRAME_COMMIT=0 restore the old order
+    res_.SetSafe(!EnvOff("PS4_GNM_RES_SAFE"));
+    res_.SetFrameBatch(!EnvOff("PS4_GNM_RES_FRAME_COMMIT"));
+    res_.SetJournal(check_residency_);
     return true;
 }
 
@@ -441,6 +452,15 @@ void Metal4Backend::Submit(int q, bool final, uint64_t seq, bool with_main, GnmC
     uint64_t gid;
     {
         std::lock_guard<std::mutex> lk(seq_mu_);
+        // quiesced for exit (GnmQuiesce): checked under seq_mu_, so WaitGpuIdle counts every commit made before it
+        if (GnmQuiesce().load(std::memory_order_acquire)) {
+            if (n) dropped_commits_.fetch_add(1, std::memory_order_relaxed);
+            for (int t = 0; t < 3; ++t)
+                if (committed[t]) t_[t].signals.clear();
+            if (final) last_seq_ = seq;
+            g.gid = 0;
+            return;
+        }
         if (!g.gid) g.gid = ++next_gid_;
         gid = g.gid;
         SeqRec& r = recs_[gid];
@@ -650,10 +670,27 @@ void Metal4Backend::NoteFrameEnd() {
     frame_prev_ = frame_cur_;
     frame_prev_n_ = frame_idx_;
     frame_idx_ = 0;
+    res_.NoteFrame(); // due residency removals go with the next commit (PS4_GNM_RES_FRAME_COMMIT)
+    if (check_residency_ && frames % 600 == 0) {
+        const uint64_t v = res_.JournalViolations();
+        if (v) fprintf(stderr, "[gnm-draw] ASSERT residency: %llu commits removed and added one allocation\n", (unsigned long long)v);
+    }
+}
+
+bool Metal4Backend::WaitGpuIdle(double timeout_ms) {
+    // bounded also when a crashed thread holds seq_mu_ (the exit path after a crash)
+    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds((int64_t)(timeout_ms * 1000));
+    std::unique_lock<std::mutex> lk(seq_mu_, std::defer_lock);
+    while (!lk.try_lock()) {
+        if (std::chrono::steady_clock::now() >= end) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    return feedback_cv_.wait_until(lk, end, [&] { return feedback_pending_ == 0; });
 }
 
 GnmBackendStats Metal4Backend::Stats() const {
     GnmBackendStats s;
+    s.dropped_commits = dropped_commits_.load(std::memory_order_relaxed);
     s.commits = commits_.load(std::memory_order_relaxed);
     s.split_commits = split_commits_.load(std::memory_order_relaxed);
     s.allocators = allocators_.load(std::memory_order_relaxed);

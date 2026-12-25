@@ -122,6 +122,7 @@ public:
     void Evict(id<MTLAllocation> a, uint64_t after_seq) override;
     bool IsResident(id<MTLAllocation> a) const override { return res_.Contains(a); }
     GnmBackendStats Stats() const override;
+    bool WaitGpuIdle(double timeout_ms) override;
     void NoteFrameEnd() override;
 
     // tests: the residency sets; the distinct command allocators in use (committed parts not yet
@@ -412,6 +413,7 @@ public:
 
 private:
     // allocators_: live (created - released); GnmBackendStats::allocators
+    std::atomic<uint64_t> dropped_commits_{0};
     std::atomic<uint64_t> commits_{0}, split_commits_{0}, allocators_{0}, resets_{0}, created_{0}, released_{0};
     std::atomic<uint64_t> alloc_bytes_{0}; // GnmBackendStats::allocator_bytes (read by any thread)
     // PS4_GNM_RESIDENCY_CHECK=1 (read once in Init): every resource bound, used, drawn from, copied
