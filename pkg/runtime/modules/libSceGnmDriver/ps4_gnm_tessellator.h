@@ -209,16 +209,17 @@ struct MeshConfig {
 };
 
 // PS4_GNM_MESH_PAYLOAD: the layout of the mesh tessellator's payload (object stage -> mesh stage).
-// back (default): {first_patch, entries[1024], scratch[32]}, as before. front: {first_patch, scratch[32],
+// back: {first_patch, entries[1024], scratch[32]}, as before. front: {first_patch, scratch[32],
 // entries[1024]}. On M1/M2 (GPU family Apple7 without Apple9) the object stage's per-thread stores to the
 // payload's tail fail command buffers with "Insufficient Memory" (kIOGPUCommandBufferCallbackErrorOutOfMemory),
 // more often the more object threadgroups a draw has (mesh_tessellator --frame/--scan on the M2: 50 % of
-// command buffers of 32 real draws; 0 with front). auto: front on M1/M2, back elsewhere. Unknown: back.
+// command buffers of 32 real draws; 0 with front). auto (default; unset, empty or unknown): front on M1/M2,
+// back elsewhere, so M3 and later keep the old text byte for byte.
 enum class MeshPayload { Back, Front, Auto };
 inline MeshPayload ParseMeshPayload(const char* text) {
-    if (!text || !*text) return MeshPayload::Back;
+    if (!text || !*text) return MeshPayload::Auto;
     const std::string t = text;
-    return t == "front" ? MeshPayload::Front : t == "auto" ? MeshPayload::Auto : MeshPayload::Back;
+    return t == "front" ? MeshPayload::Front : t == "back" ? MeshPayload::Back : MeshPayload::Auto;
 }
 // apple7 = supportsFamily(MTLGPUFamilyApple7), apple9 = supportsFamily(MTLGPUFamilyApple9).
 inline bool MeshPayloadFront(MeshPayload p, bool apple7, bool apple9) {

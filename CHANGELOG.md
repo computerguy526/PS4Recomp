@@ -2,6 +2,15 @@
 
 Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nightly-*`) are unchanged.
 
+## mac-1.1.5 (draft)
+
+- **Fixes:**
+  - Fixes "Insufficient Memory" mesh tessellation failures on M1/M2 that could fall back to compute or reset the GPU.
+    The mesh tessellator's object stage now writes its per-patch scratch ahead of the mesh threadgroup entries in the
+    payload on GPU family Apple7 without Apple9 (`PS4_GNM_MESH_PAYLOAD`, default `auto`; `back` = old layout,
+    `front` = new layout everywhere). M3 and later are unchanged. 8 GB M2, `CUSA02299`: 0 failed command buffers and
+    the mesh tessellator kept for the whole run (two runs); outputs bit-identical to the old layout (unit test).
+
 ## mac-1.1.4 (2026-12-24)
 
 - **`CUSA08034`: 30 fps cap in the default profile** (`PS4_FLIP_RATE_MIN=1`).

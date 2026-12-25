@@ -17758,9 +17758,9 @@ bool MeshPayloadFrontOn() {
         const ps4gnm_tess::MeshPayload p = ps4gnm_tess::ParseMeshPayload(getenv("PS4_GNM_MESH_PAYLOAD"));
         const bool apple7 = [S.dev supportsFamily:MTLGPUFamilyApple7], apple9 = [S.dev supportsFamily:MTLGPUFamilyApple9];
         const bool front = ps4gnm_tess::MeshPayloadFront(p, apple7, apple9);
-        if (getenv("PS4_GNM_MESH_PAYLOAD"))
+        if (getenv("PS4_GNM_MESH_PAYLOAD") || front)
             fprintf(stderr, "[gnm-tess] mesh payload %s (PS4_GNM_MESH_PAYLOAD=%s, GPU %s)\n", front ? "front" : "back",
-                    getenv("PS4_GNM_MESH_PAYLOAD"), S.dev.name.UTF8String);
+                    getenv("PS4_GNM_MESH_PAYLOAD") ? getenv("PS4_GNM_MESH_PAYLOAD") : "unset: auto", S.dev.name.UTF8String);
         return front;
     }();
     return on;

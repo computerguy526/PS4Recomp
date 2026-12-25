@@ -1466,13 +1466,18 @@ int main(int argc, char** argv) {
         // PS4_GNM_MESH_PAYLOAD: parse, GPU gate, and the two layouts' text
         {
             int bad = 0;
-            bad += ParseMeshPayload(nullptr) != MeshPayload::Back;
-            bad += ParseMeshPayload("") != MeshPayload::Back;
+            bad += ParseMeshPayload(nullptr) != MeshPayload::Auto; // default: auto
+            bad += ParseMeshPayload("") != MeshPayload::Auto;
             bad += ParseMeshPayload("back") != MeshPayload::Back;
             bad += ParseMeshPayload("front") != MeshPayload::Front;
             bad += ParseMeshPayload("auto") != MeshPayload::Auto;
-            bad += ParseMeshPayload("Front") != MeshPayload::Back; // unknown: back
-            bad += ParseMeshPayload("1") != MeshPayload::Back;
+            bad += ParseMeshPayload("Front") != MeshPayload::Auto; // unknown: the default
+            bad += ParseMeshPayload("1") != MeshPayload::Auto;
+            // the default's family gate: front only on Apple7 without Apple9 (M1/M2)
+            bad += !MeshPayloadFront(ParseMeshPayload(nullptr), true, false); // M1/M2
+            bad += MeshPayloadFront(ParseMeshPayload(nullptr), true, true);   // M3, M4, M5
+            bad += MeshPayloadFront(ParseMeshPayload(nullptr), false, false); // not Apple7
+            bad += MeshPayloadFront(ParseMeshPayload("back"), true, false);   // back forces back on M1/M2
             bad += MeshPayloadFront(MeshPayload::Back, true, false);
             bad += !MeshPayloadFront(MeshPayload::Front, true, true);
             bad += !MeshPayloadFront(MeshPayload::Front, false, false);
