@@ -2,16 +2,57 @@
 
 Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nightly-*`) are unchanged.
 
-## mac-1.1.5 (draft)
+## mac-1.1.5 (2026-12-25)
 
-- **Game version warning.** `play.sh` and `build-game.sh` warn when the game is not the tested version (`APP_VER`
-  from `param.sfo`), and crash reports name the title id and `APP_VER`. Rebuild (`scripts/build.sh`, then the game).
+- **8 GB mode (`PS4_8GB=1`, still off by default), `CUSA02299`:**
+  - **1280x720 dynamic-resolution floor, colours correct now** (`PS4_GUEST_PATCH=drs720`, on in the 8 GB profile). The
+    game's reduced level is 1280x720 instead of 1664x936. A 7th site lowers the game's own width threshold for temporal
+    upsampling (1600 to 1024), so the 720 level takes the same path as the stock level; without it, red and blue were
+    swapped (the reason it was off in mac-1.1.4). 8 GB M2, one run each: GPU 37.2 vs 38.9 ms a frame while the reduced
+    level is on, play 21.3 vs 20.7 fps. Small gain; the picture check passed (frames at 105 and 155 s).
+  - **Compute pipelines built for 512 threads per threadgroup on M1/M2** (`PS4_GNM_CS_THREADS=512`; acts only on GPUs
+    without Dynamic Caching, M3 and later build as before). Same code, same results. 8 GB M2, fight scene, one run each:
+    deferred-lighting kernel 13.0-13.5 to 10.6-10.9 ms, 17.0-17.3 to 18.1-18.5 fps.
+  - **Real per-lane loops in split wave64 kernels** (`PS4_GNM_WAVE_LOOPS=1`): barriers only where a branch touches
+    shared memory. 8 GB M2: lighting kernel 10.7-10.9 to 8.3-8.6 ms, GPU time inside encoders about 3 ms a frame lower;
+    13 dispatches checked on a real frame's own inputs, 0 texels differ. M4 Pro (word set by hand, default
+    mode): GPU 17.4 to 16.1 ms a frame, 30 fps cap held either way.
+- **8 GB mode, both titles: faster draw setup** (`PS4_GNM_FAST_FIT=1 PS4_GNM_FLAT_FAST=2`): the permutation lookup of a
+  draw first asks whether the program's last permutation still fits, and simple flattened user-data tables are read
+  directly. Every quick answer was checked against the full lookup over a run (CUSA02299 6.4 M fits, CUSA08034 20.4 M),
+  0 different. 8 GB M2: command processor 16.4 to 14.4 ms a frame (CUSA02299), 30.2 to 26.5 ms (CUSA08034).
 - **Fixes:**
-  - Fixes "Insufficient Memory" mesh tessellation failures on M1/M2 that could fall back to compute or reset the GPU.
-    The mesh tessellator's object stage now writes its per-patch scratch ahead of the mesh threadgroup entries in the
-    payload on GPU family Apple7 without Apple9 (`PS4_GNM_MESH_PAYLOAD`, default `auto`; `back` = old layout,
-    `front` = new layout everywhere). M3 and later are unchanged. 8 GB M2, `CUSA02299`: 0 failed command buffers and
-    the mesh tessellator kept for the whole run (two runs); outputs bit-identical to the old layout (unit test).
+  - Mesh tessellation on M1/M2 failed with "Insufficient Memory" (and fell back to the compute tessellator, or reset
+    the GPU): the object stage wrote its per-patch scratch behind the mesh threadgroup entries of the payload. It now
+    writes it in front on GPU family Apple7 without Apple9 (`PS4_GNM_MESH_PAYLOAD`, default `auto`; `back` = old layout,
+    `front` = new layout everywhere). M3 and later are unchanged. 8 GB M2, `CUSA02299`: 0 failed command buffers in two
+    runs; outputs bit-identical to the old layout (unit test).
+  - The depth guest-write tracker forgot released depth textures only at release: a texture the cache had already
+    dropped could still be copied into. It now forgets them when the cache drops them.
+- **Stall watchdog, on by default** (`PS4_STALL_WATCHDOG`, 10000 ms; 0 = off): when no frame comes for 10 s, one log
+  line names the waits the stuck threads are in, plus every host thread's stack. Laptop runs with it on and off:
+  same frame times.
+- **Game version warning:** `play.sh` and `build-game.sh` warn when the game is not the tested version (`APP_VER` from
+  `param.sfo`, tested versions in `profiles/<TITLE_ID>.tested`); crash reports name the title id and `APP_VER`.
+- **`scripts/play.sh --prepare-state | --prepare-only`:** says whether the first-start shader step is due, or does it
+  and starts nothing.
+- **Shipped shader list `CUSA02299`** extended with what 8 GB M2 runs met (2,220 shaders, 4,282 pipelines). A changed
+  list or profile makes an existing cache prepare the new entries once (both titles this time).
+- **New words, off by default:** `PS4_GNM_HAZARD_POOL` (+ `_CHECK`), `PS4_GNM_WATCH` (diagnosis), `PS4_GNM_MESH_PAYLOAD` (above).
+- **Release checks** (empty cache, player path, this build, M4 Pro): both titles, default and 8 GB
+  mode: the preparation before play reaches 100 %, and the play session after it has 0 live compiles, 0 skipped
+  draws, 0 pipelines made in a frame and 0 failed command buffers. On the 8 GB M2 (8 GB mode): `CUSA02299` first
+  start prepares to 100 % with 0 live compiles (mac-1.1.4: 4), two route runs with 0 live compiles, 0 failed command
+  buffers and 0 GPU faults; `CUSA08034` two route runs the same, 18.1-18.3 fps in the shrine.
+- **Speed vs mac-1.1.4** (M4 Pro, same route, 30 fps cap, judged by GPU / command-processor time and present gaps):
+  one run per build and mode:
+  - `CUSA02299`: GPU 16.7 to 16.0 ms a frame, command processor 9.3 to 8.1 ms; 8 GB mode GPU 17.8 to 16.6 ms,
+    command processor 10.6 to 8.6 ms.
+  - `CUSA08034`: unchanged (GPU 22.1 vs 22.3 ms, command processor 18.5 vs 18.6 ms); 8 GB mode command processor
+    21.5 to 18.3 ms, GPU 18.1 to 17.9 ms, 28.2 to 28.8 fps.
+- **Known limits:** 8 GB M2 runs can still fall into a slow state (about 11-13 fps) that comes from the macOS GPU
+  driver's wired-memory collector; not fixed in this release.
+  Both `CUSA02299` route runs on the 8 GB M2 of the release check were in that state (19.8 and 20.7 fps).
 
 ## mac-1.1.4 (2026-12-24)
 

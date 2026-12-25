@@ -408,8 +408,9 @@ These are single runs, not averages.
 title profile: a smaller GPU budget and texture cache, slightly softer large textures, evicted textures kept as purgeable
 memory, MetalFX output at the game's resolution instead of 4K; for `CUSA08034` the game's smaller render set made at
 1280x720, a 30 fps cap and the memory words of mac-1.1.4; for `CUSA02299` the compute tessellator once the mesh tessellator
-runs out of memory. Off by default; on a Mac with 8 GB or less `scripts/play.sh` prints a hint. Measured on a 24 GB Mac with
-a memory-limited simulator (mac-1.1.3) and on an 8 GB M2 (mac-1.1.4); see CHANGELOG.md for the numbers.
+runs out of memory, a 1280x720 dynamic-resolution floor and (mac-1.1.5) faster compute kernels on M1/M2; for both titles
+a faster permutation lookup. Off by default; on a Mac with 8 GB or less `scripts/play.sh` prints a hint. Measured on a 24 GB Mac with
+a memory-limited simulator (mac-1.1.3) and on an 8 GB M2 (mac-1.1.4, mac-1.1.5); see CHANGELOG.md for the numbers.
 
 ### Second title: CUSA02299
 
