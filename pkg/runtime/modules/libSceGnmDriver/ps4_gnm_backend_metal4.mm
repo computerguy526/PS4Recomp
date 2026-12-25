@@ -35,6 +35,8 @@ constexpr MTL4VisibilityOptions kGuestVisibility = MTL4VisibilityOptionDevice | 
 
 std::unique_ptr<GnmBackend> MakeMetal4Backend() { return std::make_unique<Metal4Backend>(); }
 
+static double HostSeconds() { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+
 static bool EnvOn(const char* name) {
     const char* v = getenv(name);
     return v && !strcmp(v, "1");
@@ -179,6 +181,19 @@ bool Metal4Backend::Init(id<MTLDevice> dev, std::string* why) {
     res_.SetSafe(!EnvOff("PS4_GNM_RES_SAFE"));
     res_.SetFrameBatch(!EnvOff("PS4_GNM_RES_FRAME_COMMIT"));
     res_.SetJournal(check_residency_);
+    if (!ParseResTrim(getenv("PS4_GNM_RES_TRIM"), &trim_frames_)) {
+        fprintf(stderr, "[gnm-draw] FATAL: PS4_GNM_RES_TRIM='%s': use 0 (off) or the idle frames before a trim, 2..36000\n",
+                getenv("PS4_GNM_RES_TRIM"));
+        abort();
+    }
+    if (trim_frames_) {
+        touch_cache_ = std::make_unique<ResTouchCache>();
+        res_.SetTrimClasses((1u << (int)GnmResidencyClass::Guest) | (1u << (int)GnmResidencyClass::Texture));
+        fprintf(stderr, "[gnm-restrim] on: guest windows and textures unused for %u frames leave their residency set "
+                        "(PS4_GNM_RES_TRIM)\n", trim_frames_);
+    }
+    res_watch_ = check_residency_ || trim_frames_;
+    trim_t0_ = HostSeconds();
     return true;
 }
 
@@ -341,6 +356,44 @@ void Metal4Backend::BeginPart(GnmCmdTarget t, NSString* label) {
     [x.cb beginCommandBufferWithAllocator:x.part.alloc];
     x.cb.label = label;
     x.work = false;
+    if (trim_frames_) TouchSlots(x, QueueOf(t));
+}
+
+// PS4_GNM_RES_TRIM: a table keeps its slots across parts, encoders and frames, and a dispatch whose
+// binds the renderer skipped as already made reads what a slot holds (TargetState::slot_tex): what the
+// target's tables hold counts as used by every part (group) they are open in.
+void Metal4Backend::TouchSlots(TargetState& x, int q) {
+    const uint32_t gen = submits_[q].load(std::memory_order_relaxed);
+    for (int st = 0; st < 3; ++st) {
+        for (const void* b : x.slot_buf[st])
+            if (b && !touch_cache_->Seen(b, open_seq())) res_.TouchKnown(b, frame_no_, q, gen);
+        for (id t : x.slot_tex[st])
+            if (t && !touch_cache_->Seen((__bridge const void*)t, open_seq()))
+                res_.Touch((id<MTLAllocation>)t, frame_no_, q, gen);
+    }
+}
+
+// PS4_GNM_RES_TRIM: every 4th frame, allocations idle for trim_frames_ whose groups were all
+// submitted leave their set once the last submitted seq completed (GnmResidency::Trim); every 10 s
+// a [gnm-restrim] line.
+void Metal4Backend::TrimFrame() {
+    if ((frame_no_ & 3) == 0) {
+        const uint32_t gen[2] = {submits_[0].load(std::memory_order_relaxed), submits_[1].load(std::memory_order_relaxed)};
+        if (res_.Trim(frame_no_, trim_frames_, gen, last_seq_)) touch_cache_->Invalidate();
+    }
+    const double now = HostSeconds();
+    if (now - trim_log_t_ < 10.0) return;
+    const double dt = trim_log_t_ ? now - trim_log_t_ : 0;
+    const GnmResidency::TrimStats ts = res_.TrimInfo();
+    if (dt > 0)
+        fprintf(stderr, "[gnm-restrim] t=%.0f trimmed %llu (%.0f MiB) resident %.0f MiB; per s: trims %.1f, put back %.1f; "
+                        "touch cache hit %.0f %%\n",
+                now - trim_t0_, (unsigned long long)ts.trimmed_now, ts.trimmed_bytes / 1048576.0,
+                res_.AllocatedSize() / 1048576.0, (ts.trims - trim_log_trims_) / dt, (ts.readds - trim_log_readds_) / dt,
+                100.0 * touch_cache_->hits / std::max<uint64_t>(1, touch_cache_->hits + touch_cache_->misses));
+    trim_log_t_ = now;
+    trim_log_trims_ = ts.trims;
+    trim_log_readds_ = ts.readds;
 }
 
 // encoder_status: Metal 4 has no per-encoder status (MTL4CommandBufferOptions holds only a log
@@ -498,6 +551,7 @@ void Metal4Backend::Submit(int q, bool final, uint64_t seq, bool with_main, GnmC
     if (!final) return;
     [queue signalEvent:(q ? async_timeline_ : timeline_) value:seq];
     last_seq_ = seq;
+    submits_[q].fetch_add(1, std::memory_order_relaxed); // the uses recorded for this group are now <= seq
     for (size_t at : g.busy_at) busy_[at - busy_popped_].second = seq;
     g.busy_at.clear();
     for (Chunk& c : g.chunks) {
@@ -671,6 +725,8 @@ void Metal4Backend::NoteFrameEnd() {
     frame_prev_n_ = frame_idx_;
     frame_idx_ = 0;
     res_.NoteFrame(); // due residency removals go with the next commit (PS4_GNM_RES_FRAME_COMMIT)
+    frame_no_++;
+    if (trim_frames_) TrimFrame();
     if (check_residency_ && frames % 600 == 0) {
         const uint64_t v = res_.JournalViolations();
         if (v) fprintf(stderr, "[gnm-draw] ASSERT residency: %llu commits removed and added one allocation\n", (unsigned long long)v);
@@ -730,7 +786,11 @@ void Metal4Backend::CheckResident(id<MTLResource> r, const char* what) {
     const void* key = base ? (__bridge const void*)base : (__bridge const void*)r;
     GnmResidency::RemovedInfo ri;
     char why[160];
-    if (res_.WasRemoved(key, &ri))
+    uint64_t idle_since = 0;
+    if (res_.TrimmedAt(key, &idle_since))
+        snprintf(why, sizeof(why), "trimmed (PS4_GNM_RES_TRIM; unused since frame %llu, now %llu) and not touched",
+                 (unsigned long long)idle_since, (unsigned long long)frame_no_);
+    else if (res_.WasRemoved(key, &ri))
         snprintf(why, sizeof(why), "removed (after seq %llu, retired at completed %llu)", (unsigned long long)ri.after_seq,
                  (unsigned long long)ri.completed_seq);
     else if (res_.Contains((id<MTLAllocation>)r))
@@ -754,14 +814,14 @@ void Metal4Backend::CheckResident(id<MTLResource> r, const char* what) {
 }
 
 bool Metal4Backend::BeginRender(const GnmPassDesc& d) {
-    if (check_residency_) {
+    if (res_watch_) {
         for (int i = 0; i < 8; ++i) {
-            CheckResident(d.color[i].tex, "attachment");
-            if (d.color[i].store == GnmStore::MultisampleResolve) CheckResident(d.color[i].resolve, "resolve attachment");
+            NoteUse(d.color[i].tex, "attachment");
+            if (d.color[i].store == GnmStore::MultisampleResolve) NoteUse(d.color[i].resolve, "resolve attachment");
         }
-        CheckResident(d.depth.tex, "attachment");
-        CheckResident(d.stencil.tex, "attachment");
-        if (d.visibility) CheckResident(d.visibility, "visibility result buffer");
+        NoteUse(d.depth.tex, "attachment");
+        NoteUse(d.stencil.tex, "attachment");
+        if (d.visibility) NoteUse(d.visibility, "visibility result buffer");
     }
     BeforeWork();
     TargetState& x = Cur();
@@ -1099,7 +1159,7 @@ void Metal4Backend::DispatchThreads(MTLSize threads, MTLSize tpt) {
 // DrawEncode / EncodeCs check for guest arguments); args must be resident.
 void Metal4Backend::DispatchIndirect(id<MTLBuffer> args, uint64_t off, MTLSize tpt) {
     BeforeCommand();
-    if (check_residency_) CheckResident(args, "indirect buffer");
+    if (res_watch_) NoteUse(args, "indirect buffer");
     TargetState& x = Cur();
     FlushDeferred(x); // never deferred (its arguments may be written by work before it)
     BeforeDispatch(x);
@@ -1137,7 +1197,7 @@ void Metal4Backend::Barrier(uint32_t after, uint32_t before, uint8_t) {
 // earlier work (BeforeCopy)
 void Metal4Backend::CopyTexture(id<MTLTexture> src, id<MTLTexture> dst) {
     BeforeCommand();
-    if (check_residency_) CheckResident(src, "copy source"), CheckResident(dst, "copy destination");
+    if (res_watch_) NoteUse(src, "copy source"), NoteUse(dst, "copy destination");
     TargetState& x = Cur();
     Keep(x, src);
     Keep(x, dst);
@@ -1148,7 +1208,7 @@ void Metal4Backend::CopyTexture(id<MTLTexture> src, id<MTLTexture> dst) {
 
 void Metal4Backend::CopyBuffer(id<MTLBuffer> src, uint64_t src_off, id<MTLBuffer> dst, uint64_t dst_off, uint64_t n) {
     BeforeCommand();
-    if (check_residency_) CheckResident(src, "copy source"), CheckResident(dst, "copy destination");
+    if (res_watch_) NoteUse(src, "copy source"), NoteUse(dst, "copy destination");
     TargetState& x = Cur();
     BeforeCopy(x);
     [x.cenc copyFromBuffer:src sourceOffset:src_off toBuffer:dst destinationOffset:dst_off size:n];
@@ -1157,7 +1217,7 @@ void Metal4Backend::CopyBuffer(id<MTLBuffer> src, uint64_t src_off, id<MTLBuffer
 
 void Metal4Backend::FillBuffer(id<MTLBuffer> dst, uint64_t off, uint64_t n, uint8_t value) {
     BeforeCommand();
-    if (check_residency_) CheckResident(dst, "copy destination");
+    if (res_watch_) NoteUse(dst, "copy destination");
     TargetState& x = Cur();
     BeforeCopy(x);
     [x.cenc fillBuffer:dst range:NSMakeRange(off, n) value:value];
@@ -1167,7 +1227,7 @@ void Metal4Backend::FillBuffer(id<MTLBuffer> dst, uint64_t off, uint64_t n, uint
 void Metal4Backend::CopyTextureSlices(id<MTLTexture> src, uint32_t src_slice, id<MTLTexture> dst,
                            uint32_t dst_level, uint32_t slices) {
     BeforeCommand();
-    if (check_residency_) CheckResident(src, "copy source"), CheckResident(dst, "copy destination");
+    if (res_watch_) NoteUse(src, "copy source"), NoteUse(dst, "copy destination");
     TargetState& x = Cur();
     Keep(x, src);
     Keep(x, dst);
@@ -1181,7 +1241,7 @@ void Metal4Backend::CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, ui
                                       MTLSize size, id<MTLTexture> dst, uint32_t dst_slice, uint32_t dst_level,
                                       MTLOrigin dst_origin) {
     BeforeCommand();
-    if (check_residency_) CheckResident(src, "copy source"), CheckResident(dst, "copy destination");
+    if (res_watch_) NoteUse(src, "copy source"), NoteUse(dst, "copy destination");
     TargetState& x = Cur();
     Keep(x, src);
     Keep(x, dst);
@@ -1194,7 +1254,7 @@ void Metal4Backend::CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, ui
 void Metal4Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
                                         uint64_t dst_off, uint32_t src_slice, MTLOrigin origin) {
     BeforeCommand();
-    if (check_residency_) CheckResident(src, "copy source"), CheckResident(dst, "copy destination");
+    if (res_watch_) NoteUse(src, "copy source"), NoteUse(dst, "copy destination");
     TargetState& x = Cur();
     Keep(x, src);
     BeforeCopy(x);
@@ -1207,7 +1267,7 @@ void Metal4Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTL
 bool Metal4Backend::CopyDepthPlane(bool to_texture, id<MTLBuffer> buf, uint64_t off, uint64_t row_bytes,
                                    uint64_t image_bytes, MTLSize size, id<MTLTexture> tex, uint32_t slice, bool stencil) {
     BeforeCommand();
-    if (check_residency_) CheckResident(buf, "depth plane buffer"), CheckResident(tex, "depth plane texture");
+    if (res_watch_) NoteUse(buf, "depth plane buffer"), NoteUse(tex, "depth plane texture");
     TargetState& x = Cur();
     Keep(x, tex);
     BeforeCopy(x);
@@ -1229,7 +1289,7 @@ bool Metal4Backend::CopyDepthPlane(bool to_texture, id<MTLBuffer> buf, uint64_t 
 void Metal4Backend::CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes,
                                         MTLSize size, id<MTLTexture> dst, uint32_t slice, uint32_t level, MTLOrigin origin) {
     BeforeCommand();
-    if (check_residency_) CheckResident(src, "copy source"), CheckResident(dst, "copy destination");
+    if (res_watch_) NoteUse(src, "copy source"), NoteUse(dst, "copy destination");
     TargetState& x = Cur();
     Keep(x, dst);
     BeforeCopy(x);
@@ -1249,10 +1309,10 @@ void Metal4Backend::SetVisibilityResultMode(MTLVisibilityResultMode mode, uint64
 // readable at index_offset; reads past it return 0). Every buffer must be resident.
 void Metal4Backend::Draw(const GnmDraw& d) {
     BeforeCommand();
-    if (check_residency_) {
-        if (d.kind == GnmDrawKind::Indexed || d.kind == GnmDrawKind::IndexedIndirect) CheckResident(d.index_buffer, "index buffer");
+    if (res_watch_) {
+        if (d.kind == GnmDrawKind::Indexed || d.kind == GnmDrawKind::IndexedIndirect) NoteUse(d.index_buffer, "index buffer");
         if (d.kind == GnmDrawKind::Indirect || d.kind == GnmDrawKind::IndexedIndirect)
-            CheckResident(d.indirect_buffer, "indirect buffer");
+            NoteUse(d.indirect_buffer, "indirect buffer");
     }
     TargetState& x = Cur();
     if (early_vertex_[(int)cur_].TakeWait())
@@ -1434,10 +1494,11 @@ void Metal4Backend::SetFixed(const GnmFixedState& f, uint32_t changed) {
 
 void Metal4Backend::OpBuffer(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLBuffer> buf, uint64_t off) {
     Metal4Backend* m = static_cast<Metal4Backend*>(b);
-    if (m->check_residency_) m->CheckResident(buf, "bind buffer");
+    if (m->res_watch_) m->NoteUse(buf, "bind buffer");
     TargetState& x = m->Cur();
     const uint64_t base = buf ? buf.gpuAddress : 0;
     x.base[(int)st][slot] = base;
+    x.slot_buf[(int)st][slot] = (__bridge const void*)buf;
     if (st == GnmStage::Compute) x.mirror.SetBuf((int)slot, base ? base + off : 0);
     [x.table[(int)st] setAddress:base ? base + off : 0 atIndex:slot];
 }
@@ -1456,13 +1517,14 @@ void Metal4Backend::OpBytes(GnmBackend* b, GnmStage st, uint32_t slot, const voi
     Metal4Backend* m = static_cast<Metal4Backend*>(b);
     TargetState& x = m->Cur();
     x.base[(int)st][slot] = 0;
+    x.slot_buf[(int)st][slot] = nullptr;
     const uint64_t a = m->BytesAddress(p, n);
     if (st == GnmStage::Compute) x.mirror.SetBuf((int)slot, a);
     [x.table[(int)st] setAddress:a atIndex:slot];
 }
 void Metal4Backend::OpTexture(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLTexture> t) {
     Metal4Backend* m = static_cast<Metal4Backend*>(b);
-    if (m->check_residency_) m->CheckResident(t, "bind texture");
+    if (m->res_watch_) m->NoteUse(t, "bind texture");
     const MTLResourceID none = {};
     TargetState& x = m->Cur();
     Keep(x, t); // the table holds only its gpuResourceID
@@ -1484,7 +1546,7 @@ void Metal4Backend::OpSampler(GnmBackend* b, GnmStage st, uint32_t slot, __unsaf
 // as a bound one is (GnmResidency). PS4_GNM_RESIDENCY_CHECK=1 checks that here.
 void Metal4Backend::OpUse(GnmBackend* b, GnmStage st, __unsafe_unretained id<MTLResource> buf, bool) {
     Metal4Backend* m = static_cast<Metal4Backend*>(b);
-    if (m->check_residency_) m->CheckResident(buf, "use");
+    if (m->res_watch_) m->NoteUse(buf, "use");
     if (![buf conformsToProtocol:@protocol(MTLTexture)]) return;
     Keep(m->Cur(), (id<MTLTexture>)buf);
     if (st == GnmStage::Vertex) m->NoteVertexTexture((id<MTLTexture>)buf);

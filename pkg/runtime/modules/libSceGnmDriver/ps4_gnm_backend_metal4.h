@@ -15,6 +15,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,6 +27,7 @@
 #include "ps4_gnm_gpu_opt.h"
 #include "ps4_gnm_pass_times.h"
 #include "ps4_gnm_residency.h"
+#include "ps4_gnm_restrim.h"
 
 namespace ps4gnm {
 
@@ -121,6 +123,7 @@ public:
     // that seq once it is committed, whichever is later (any thread)
     void Evict(id<MTLAllocation> a, uint64_t after_seq) override;
     bool IsResident(id<MTLAllocation> a) const override { return res_.Contains(a); }
+    void PinResident(id<MTLAllocation> a) override { res_.Pin(a); }
     GnmBackendStats Stats() const override;
     bool WaitGpuIdle(double timeout_ms) override;
     void NoteFrameEnd() override;
@@ -228,6 +231,8 @@ private:
         // the open part's keep, so the work recorded with it still finds it.
         id slot_tex[3][ps4gnm_batch::Slots::kTex] = {};
         uint64_t base[3][31] = {};           // gpuAddress bound at each buffer slot (BindBufferOffset)
+        // PS4_GNM_RES_TRIM: the buffer bound at each slot (unretained: only looked up, TouchKnown)
+        const void* slot_buf[3][31] = {};
         // dispatch batching: the compute pipeline last set, the compute table's contents (only kept
         // while batching is on) and the deferred dispatches of the open compute encoder
         id<MTLComputePipelineState> cpso = nil;
@@ -419,6 +424,24 @@ private:
     // PS4_GNM_RESIDENCY_CHECK=1 (read once in Init): every resource bound, used, drawn from, copied
     // or attached is looked up in the residency sets (CheckResident); off, the bind path is unchanged
     bool check_residency_ = false;
+    // PS4_GNM_RES_TRIM=N (ps4_gnm_restrim.h, read once in Init; 0 = off): allocations of the Guest and
+    // Texture sets unused for N frames leave their set (GnmResidency::Trim at NoteFrameEnd); every use
+    // the check above sees puts them back first (NoteUse). The holder of the encoder's state.
+    uint32_t trim_frames_ = 0;
+    double trim_t0_ = 0; // [gnm-restrim] line times (s since Init)
+    bool res_watch_ = false; // check_residency_ || trim_frames_: the bind path calls NoteUse
+    uint64_t frame_no_ = 0;  // NoteFrameEnd calls
+    std::atomic<uint32_t> submits_[2] = {}; // final submits per queue (the generation of a use)
+    std::unique_ptr<ResTouchCache> touch_cache_;
+    double trim_log_t_ = 0;
+    uint64_t trim_log_readds_ = 0, trim_log_trims_ = 0;
+    void NoteUse(id<MTLResource> r, const char* what) {
+        if (trim_frames_ && r && !touch_cache_->Seen((__bridge const void*)r, open_seq()))
+            res_.Touch(r, frame_no_, QueueOf(cur_), submits_[QueueOf(cur_)].load(std::memory_order_relaxed));
+        if (check_residency_) CheckResident(r, what);
+    }
+    void TouchSlots(TargetState& x, int q); // BeginPart: what the target's tables still hold
+    void TrimFrame();                // NoteFrameEnd
     std::unordered_set<const void*> reported_; // the holder of the encoder's state: resources reported once each
     std::atomic<uint64_t> residency_asserts_{0};
     void CheckResident(id<MTLResource> r, const char* what);

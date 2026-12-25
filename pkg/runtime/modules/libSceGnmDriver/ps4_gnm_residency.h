@@ -28,6 +28,7 @@
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -80,12 +81,52 @@ public:
     // the allocation that makes a resident (a texture view's root, a linear texture's buffer); nil: a
     static id<MTLAllocation> Base(id<MTLAllocation> a);
 
+    // ---- PS4_GNM_RES_TRIM (ps4_gnm_restrim.h; default off: class mask 0 trims nothing). A trimmed
+    // allocation is held (Count, a strong reference, its class) but in no set: it is not resident
+    // (Contains / ResidentFor false) until Touch or Add puts it back.
+    // Bit (1 << class): the classes Trim may take (never Builtin in the backend: built-ins are reached
+    // through addresses inside other buffers, which no bind names).
+    void SetTrimClasses(uint8_t mask);
+    // a is never trimmed (screen textures, the upload arena's chunks)
+    void Pin(id<MTLAllocation> a);
+    // A use of a (or of its Base) by work recorded now: frame = the backend's frame, q = the queue it
+    // is recorded for, gen = q's final submits so far (the use belongs to submit gen + 1). A trimmed
+    // allocation goes back into its set (true: put back; the next Commit applies it), a trim waiting
+    // for its seq is cancelled; a release (Remove) is never cancelled. Unknown allocations: ignored.
+    bool Touch(id<MTLAllocation> a, uint64_t frame, int q, uint32_t gen);
+    // The same for a pointer that may name a freed object (a table slot's buffer): looked up only,
+    // never dereferenced unless an entry (which holds the object) matches. No Base lookup.
+    bool TouchKnown(const void* a, uint64_t frame, int q, uint32_t gen);
+    // End of frame `frame`: every held allocation of a trimmable class, not pinned, not trimmed,
+    // unused since a frame <= frame - idle_frames, whose uses all belong to submitted groups (for each
+    // queue q: gen[q] >= the submit its last use belonged to), leaves its set at the first Retire with
+    // completed_seq >= after_seq (the last seq submitted: every such use has a seq <= it). Returns the
+    // number scheduled.
+    size_t Trim(uint64_t frame, uint32_t idle_frames, const uint32_t gen[2], uint64_t after_seq);
+    bool Trimmed(id<MTLAllocation> a) const;
+    // PS4_GNM_RESIDENCY_CHECK's line: a (an allocation key) is trimmed, idle since *last_frame
+    bool TrimmedAt(const void* a, uint64_t* last_frame) const;
+    struct TrimStats {
+        uint64_t trimmed_now = 0, trimmed_bytes = 0; // out of their sets now (bytes: allocatedSize at the trim)
+        uint64_t trims = 0, readds = 0;              // since start: trims that retired, put back by a use or Add
+    };
+    TrimStats TrimInfo() const;
+
 private:
     struct Entry {
         id<MTLAllocation> a;
         uint8_t cls;
         uint64_t remove_after; // 0: held; else the seq its removal waits for
+        // PS4_GNM_RES_TRIM
+        bool soft = false;     // the waiting removal is a trim (Retire keeps the entry, trimmed)
+        bool trimmed = false;  // out of its set, still held
+        bool pinned = false;
+        uint64_t last_frame = 0;
+        uint32_t use_gen[2] = {0, 0}; // per queue: the submit (gen + 1) of the last use; 0: none
+        uint64_t trimmed_bytes = 0;
     };
+    bool TouchLocked(std::unordered_map<const void*, Entry>::iterator it, uint64_t frame, int q, uint32_t gen);
+    void PutBackLocked(Entry& e);
     using Pending = std::pair<uint64_t, const void*>; // (after_seq, allocation)
     mutable std::mutex mu_;
     bool inited_ = false;
@@ -102,6 +143,9 @@ private:
     };
     static constexpr size_t kDoomedFlush = 1024;
     std::unordered_map<const void*, Doomed> doomed_;
+    // PS4_GNM_RES_TRIM with the safe order: trimmed entries whose set removal waits for the next Commit (a put-back
+    // before it cancels the removal, so one commit never removes and adds the same allocation)
+    std::unordered_set<const void*> trim_doomed_;
     bool safe_ = true, frame_batch_ = false, frame_due_ = false;
     uint64_t removal_commits_ = 0;
     // journal: per set, the allocations added / removed since its last commit
@@ -111,6 +155,9 @@ private:
     void JournalNote(int cls, const void* k, uint8_t bit);
     void CommitLocked(bool removals);
     std::unordered_map<const void*, RemovedInfo> removed_;
+    uint8_t trim_mask_ = 0;
+    uint64_t frame_ = 0; // the last frame Trim or Touch was given (Add's last_frame)
+    TrimStats trim_;
 };
 
 } // namespace ps4gnm

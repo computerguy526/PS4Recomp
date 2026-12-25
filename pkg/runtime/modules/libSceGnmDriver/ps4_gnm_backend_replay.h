@@ -402,6 +402,7 @@ public:
         p[1] = after_seq;
     }
     bool IsResident(id<MTLAllocation> a) const override { return inner_->IsResident(a); } // as far as replayed
+    void PinResident(id<MTLAllocation> a) override { if (direct_) inner_->PinResident(a); } // recorded runs: not pinned
 
     GnmBackendStats Stats() const override { return inner_->Stats(); }
     // any thread: what was recorded before reaches the backend (or is dropped there once quiesced), then its wait

@@ -70,9 +70,14 @@ void GnmResidency::Add(id<MTLAllocation> a, GnmResidencyClass c) {
     if (it != entries_.end()) {
         if (it->second.cls != (uint8_t)c) Fatal("Add with another class than the set that holds it", a);
         it->second.remove_after = 0; // a pending removal is cancelled (its pending_ record is skipped)
+        it->second.soft = false;
+        it->second.last_frame = std::max(it->second.last_frame, frame_);
+        if (it->second.trimmed) PutBackLocked(it->second);
         return;
     }
-    entries_.emplace(k, Entry{a, (uint8_t)c, 0});
+    Entry e{a, (uint8_t)c, 0};
+    e.last_frame = frame_;
+    entries_.emplace(k, e);
     if (track_removed_) removed_.erase(k);
     [sets_[(int)c] addAllocation:a];
     JournalNote((int)c, k, 1);
@@ -87,6 +92,7 @@ void GnmResidency::Remove(id<MTLAllocation> a, uint64_t after_seq) {
     if (it == entries_.end()) return;
     // the later seq of two removals wins: a use the earlier one did not cover may be in flight
     it->second.remove_after = std::max<uint64_t>({after_seq, it->second.remove_after, 1});
+    it->second.soft = false; // a release, not a trim: a later use does not cancel it
     pending_.emplace(it->second.remove_after, it->first);
 }
 
@@ -98,16 +104,39 @@ void GnmResidency::Retire(uint64_t completed_seq) {
         auto it = entries_.find(p.second);
         // skipped: re-added (remove_after 0) or removed again later (another record follows)
         if (it != entries_.end() && it->second.remove_after == p.first) {
+            Entry& e = it->second;
+            if (e.soft) { // a trim: out of the set, still held
+                e.soft = false;
+                e.remove_after = 0;
+                e.trimmed = true;
+                e.trimmed_bytes = e.a.allocatedSize;
+                if (safe_) {
+                    trim_doomed_.insert(it->first); // out of the set at the next Commit (a put-back first cancels it)
+                } else {
+                    [sets_[e.cls] removeAllocation:e.a];
+                    JournalNote(e.cls, it->first, 2);
+                    dirty_[e.cls] = true;
+                }
+                trim_.trims++;
+                trim_.trimmed_now++;
+                trim_.trimmed_bytes += e.trimmed_bytes;
+                continue;
+            }
             if (track_removed_) {
                 if (removed_.size() >= (1u << 16)) removed_.clear();
                 removed_[it->first] = RemovedInfo{p.first, completed_seq};
             }
-            if (safe_) {
-                doomed_.emplace(it->first, Doomed{it->second.a, it->second.cls}); // removed at the next Commit
-            } else {
-                [sets_[it->second.cls] removeAllocation:it->second.a];
-                JournalNote(it->second.cls, it->first, 2);
-                dirty_[it->second.cls] = true;
+            if (e.trimmed) { // already out of its set, or its trim removal not committed yet (trim_doomed_)
+                trim_.trimmed_now--;
+                trim_.trimmed_bytes -= e.trimmed_bytes;
+            }
+            const bool in_set = !e.trimmed || trim_doomed_.erase(it->first) != 0;
+            if (in_set && safe_) {
+                doomed_.emplace(it->first, Doomed{e.a, e.cls}); // removed at the next Commit
+            } else if (in_set) {
+                [sets_[e.cls] removeAllocation:e.a];
+                JournalNote(e.cls, it->first, 2);
+                dirty_[e.cls] = true;
             }
             entries_.erase(it);
         }
@@ -128,6 +157,14 @@ void GnmResidency::Commit() {
 }
 
 void GnmResidency::CommitLocked(bool removals) {
+    for (const void* k : trim_doomed_) { // trims (PS4_GNM_RES_TRIM, safe order): the entry still holds the allocation
+        auto it = entries_.find(k);
+        if (it == entries_.end() || !it->second.trimmed) continue;
+        [sets_[it->second.cls] removeAllocation:it->second.a];
+        JournalNote(it->second.cls, k, 2);
+        dirty_[it->second.cls] = true;
+    }
+    trim_doomed_.clear();
     if (removals) {
         for (auto& [k, d] : doomed_) {
             [sets_[d.cls] removeAllocation:d.a];
@@ -158,7 +195,7 @@ void GnmResidency::NoteFrame() {
 
 void GnmResidency::SetSafe(bool on) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!on && !doomed_.empty()) CommitLocked(true);
+    if (!on && (!doomed_.empty() || !trim_doomed_.empty())) CommitLocked(true);
     safe_ = on;
 }
 
@@ -225,7 +262,8 @@ bool GnmResidency::ResidentFor(id<MTLAllocation> a, uint64_t seq) const {
     // seq 0: any entry, held or waiting for its removal
     auto held = [&](id<MTLAllocation> x) {
         auto it = entries_.find((__bridge const void*)x);
-        return it != entries_.end() && (it->second.remove_after == 0 || it->second.remove_after >= seq);
+        return it != entries_.end() && !it->second.trimmed &&
+               (it->second.remove_after == 0 || it->second.remove_after >= seq);
     };
     return held(a) || (base && held(base)); // a itself (also a view made resident on its own), or its base
 }
@@ -254,6 +292,112 @@ uint64_t GnmResidency::AllocatedSize() const {
     uint64_t n = 0;
     for (int i = 0; i < kGnmResidencyClasses; ++i) n += sets_[i].allocatedSize;
     return n;
+}
+
+// ---- PS4_GNM_RES_TRIM
+
+void GnmResidency::SetTrimClasses(uint8_t mask) {
+    std::lock_guard<std::mutex> lk(mu_);
+    trim_mask_ = mask;
+}
+
+void GnmResidency::Pin(id<MTLAllocation> a) {
+    if (!a) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find((__bridge const void*)a);
+    if (it == entries_.end()) return;
+    it->second.pinned = true;
+    if (it->second.trimmed) PutBackLocked(it->second);
+    if (it->second.soft) { // a trim waiting for its seq: cancelled
+        it->second.soft = false;
+        it->second.remove_after = 0;
+    }
+}
+
+void GnmResidency::PutBackLocked(Entry& e) {
+    e.trimmed = false;
+    const void* k = (__bridge const void*)e.a;
+    if (trim_doomed_.erase(k) == 0) { // its trim removal was committed: back into the set
+        [sets_[e.cls] addAllocation:e.a];
+        JournalNote(e.cls, k, 1);
+        dirty_[e.cls] = true;
+    }
+    trim_.readds++;
+    trim_.trimmed_now--;
+    trim_.trimmed_bytes -= e.trimmed_bytes;
+    e.trimmed_bytes = 0;
+}
+
+bool GnmResidency::TouchLocked(std::unordered_map<const void*, Entry>::iterator it, uint64_t frame, int q, uint32_t gen) {
+    Entry& e = it->second;
+    frame_ = std::max(frame_, frame);
+    e.last_frame = std::max(e.last_frame, frame);
+    const uint32_t u = gen + 1;
+    if (q >= 0 && q < 2 && u > e.use_gen[q]) e.use_gen[q] = u;
+    if (e.soft) { // a trim waiting for its seq: cancelled (its pending_ record is skipped)
+        e.soft = false;
+        e.remove_after = 0;
+    }
+    if (!e.trimmed) return false;
+    PutBackLocked(e);
+    return true;
+}
+
+bool GnmResidency::Touch(id<MTLAllocation> a, uint64_t frame, int q, uint32_t gen) {
+    if (!a) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = entries_.find((__bridge const void*)a);
+        if (it != entries_.end()) return TouchLocked(it, frame, q, gen);
+    }
+    const id<MTLAllocation> base = BaseOf(a); // a view or a linear texture: its root allocation
+    if (!base) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find((__bridge const void*)base);
+    return it != entries_.end() && TouchLocked(it, frame, q, gen);
+}
+
+bool GnmResidency::TouchKnown(const void* a, uint64_t frame, int q, uint32_t gen) {
+    if (!a) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(a);
+    return it != entries_.end() && TouchLocked(it, frame, q, gen);
+}
+
+size_t GnmResidency::Trim(uint64_t frame, uint32_t idle_frames, const uint32_t gen[2], uint64_t after_seq) {
+    std::lock_guard<std::mutex> lk(mu_);
+    frame_ = std::max(frame_, frame);
+    if (!trim_mask_ || !idle_frames || frame < idle_frames) return 0;
+    const uint64_t idle_before = frame - idle_frames; // last use at or before this frame
+    const uint64_t seq = std::max<uint64_t>(after_seq, 1);
+    size_t n = 0;
+    for (auto& [k, e] : entries_) {
+        if (!(trim_mask_ & (1u << e.cls)) || e.pinned || e.trimmed || e.remove_after) continue;
+        if (e.last_frame > idle_before) continue;
+        if (e.use_gen[0] > gen[0] || e.use_gen[1] > gen[1]) continue; // a group that used it is still open
+        e.soft = true;
+        e.remove_after = seq;
+        pending_.emplace(seq, k);
+        n++;
+    }
+    return n;
+}
+
+bool GnmResidency::Trimmed(id<MTLAllocation> a) const {
+    return a && TrimmedAt((__bridge const void*)a, nullptr);
+}
+
+bool GnmResidency::TrimmedAt(const void* a, uint64_t* last_frame) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(a);
+    if (it == entries_.end() || !it->second.trimmed) return false;
+    if (last_frame) *last_frame = it->second.last_frame;
+    return true;
+}
+
+GnmResidency::TrimStats GnmResidency::TrimInfo() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return trim_;
 }
 
 void GnmResidency::Probe(GnmResidencyProbe* out, bool top) const {

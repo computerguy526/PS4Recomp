@@ -451,6 +451,9 @@ public:
     // of the open command buffer: committed + 1)
     virtual void Evict(id<MTLAllocation> a, uint64_t after_seq) = 0;
     virtual bool IsResident(id<MTLAllocation> a) const = 0;
+    // PS4_GNM_RES_TRIM (Metal 4): a, already made resident, is never trimmed out of its set (reached
+    // where no bind names it: the screen's own queue, addresses inside other buffers). Others: nothing.
+    virtual void PinResident(id<MTLAllocation> a) { (void)a; }
 
     virtual GnmBackendStats Stats() const = 0; // any thread
     // PS4_GNM_OOM_PROBE (any thread); false: the backend has no residency sets. top: also the largest allocations.

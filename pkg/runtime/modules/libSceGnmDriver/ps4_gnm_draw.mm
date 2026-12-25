@@ -15377,8 +15377,10 @@ void ReleasedTexture(void*, id<MTLTexture> t) {
     if (S.be) S.be->Evict(t, OpenSeqMax());
 }
 void ScreenTextureCreated(void*, void* t) {
-    if (GnmBackend* be = g_hook_be.load(std::memory_order_acquire))
+    if (GnmBackend* be = g_hook_be.load(std::memory_order_acquire)) {
         be->MakeResident((__bridge id<MTLTexture>)t, GnmResidencyClass::Texture);
+        be->PinResident((__bridge id<MTLTexture>)t); // the screen reads it on its own queue (PS4_GNM_RES_TRIM)
+    }
 }
 void ScreenTextureReleased(void*, void* t) {
     GnmBackend* be = g_hook_be.load(std::memory_order_acquire);
@@ -15584,7 +15586,12 @@ bool Init(GuestContext* ctx) {
             // before S and this file's globals are destroyed (see ReleaseBackend)
             atexit(ReleaseBackend);
             // the upload arena's chunks are resident from creation until their release
-            S.arena.on_new = [](id<MTLBuffer> b) { if (S.be) S.be->MakeResident(b, GnmResidencyClass::Guest); };
+            // (pinned: PS4_GNM_RES_TRIM never trims them; their addresses travel inside tables and records)
+            S.arena.on_new = [](id<MTLBuffer> b) {
+                if (!S.be) return;
+                S.be->MakeResident(b, GnmResidencyClass::Guest);
+                S.be->PinResident(b);
+            };
             S.arena.on_drop = [](id<MTLBuffer> b) { if (S.be) S.be->Evict(b, OpenSeqMax()); };
             // from CommitDoneFn (a Metal completion thread): through g_hook_be, not S.be
             S.arena.on_retired = [](id<MTLBuffer> b, uint64_t seq) {
