@@ -3,10 +3,13 @@
 #
 # Start a built game with the settings of its title profile.
 #
-# Usage: scripts/play.sh <TITLE_ID> <build-dir> [--dry-run]
+# Usage: scripts/play.sh <TITLE_ID> <build-dir> [--dry-run | --prepare-state | --prepare-only]
 #   <build-dir> is the -o folder of `ps4-recomp build` (it holds ps4_app).
 #   profiles/<TITLE_ID>.env is read; a variable already set in your shell wins.
 #   --dry-run prints the settings and starts nothing.
+#   --prepare-state prints what the first-start step below would do now: needed (never done), changed (done
+#   with another tool, profile, rules or list: done again), current (nothing) or off; starts nothing.
+#   --prepare-only does that step if it is due and starts nothing (timed test runs: keep its minutes out of them).
 #   PS4_8GB=1 adds the experimental 8 GB mode of the title (profiles/8gb/<TITLE_ID>.env), off by default.
 #
 # First start of a title (on by default): bin/gnm-extract, built by scripts/build.sh, reads the title's shaders out of
@@ -142,7 +145,16 @@ sed "/^# --- the game's own 60 fps mode/,\$d" "$PROFILE" >"$PROFILE_PREP"
 # done once per stamp: prepare.stamp is written when the shaders of this tool, profile, rules and list are in the cache
 STALE=0
 { [ -e "$CACHE/prepare.pack" ] || [ -e "$CACHE/prepare.stamp" ]; } && [ "$(cat "$CACHE/prepare.stamp" 2>/dev/null)" != "$STAMP" ] && STALE=1
-if [ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1 ] && { [ ! -e "$CACHE/prepare.stamp" ] || [ "$STALE" = 1 ]; }; then
+DUE=0
+[ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1 ] && { [ ! -e "$CACHE/prepare.stamp" ] || [ "$STALE" = 1 ]; } && DUE=1
+if [ "$DRY" = "--prepare-state" ]; then
+    rm -f "$PROFILE_PREP"
+    if [ "$DUE" = 0 ]; then { [ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1 ]; } && echo current || echo off
+    elif [ "$STALE" = 1 ]; then echo changed
+    else echo needed; fi
+    exit 0
+fi
+if [ "$DUE" = 1 ]; then
     if [ "$STALE" = 1 ]; then
         echo "The shader preparation changed since your last start: the game prepares its shaders again (a few minutes)." >&2
     else
@@ -172,5 +184,6 @@ if [ -x "$EXTRACT" ] && [ -d "$GAME" ] && [ "${PS4_NO_FIRST_RUN_EXTRACT:-}" != 1
     rm -rf "$TMP"
 fi
 rm -f "$PROFILE_PREP"
+[ "$DRY" = "--prepare-only" ] && exit 0
 cd "$BUILD"
 exec "$BIN"

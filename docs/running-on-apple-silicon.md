@@ -30,6 +30,11 @@ cd PS4Recomp
 ```
 
 - `./scripts/play.sh <TITLE_ID> <build-dir> --dry-run` prints the settings it would use and starts nothing.
+- `--prepare-state` prints whether the first-start shader preparation is due (`needed`, `changed` after a new build or
+  profile, `current`, `off`); `--prepare-only` does it if due and starts nothing. Timed test runs call it first, so the
+  minutes of the preparation do not count against the run's time limit.
+- If no frame comes for 10 s, the game prints one `[stall]` report: the waits each stuck thread is in (`waits over 1 s:
+  <thread> in <wait> ...`) and every thread's stack. `PS4_STALL_WATCHDOG=<ms>` sets the time, `0` turns it off.
 - `scripts/play.sh` reads `profiles/<TITLE_ID>.env`. A variable you set yourself wins over the file.
 - Quit with the close button or Cmd+Q. The game then finishes a save that is being written, and the shader caches are
   written to disk. SIGTERM takes the same path.
