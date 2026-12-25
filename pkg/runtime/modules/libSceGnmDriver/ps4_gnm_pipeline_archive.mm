@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "../../kernel/threading/ps4_wait_note.h" // long waits named for the stall watchdog
 
 namespace ps4gnm_pso_archive {
 namespace {
@@ -680,10 +681,12 @@ void BuildClosed(uint64_t key, MTLRenderPipelineDescriptor* d, void (^done)(id<M
 
 void WritePrepared() {
     if (!A.q) return;
+    const int wn = ps4_wait_begin("gnm pipeline archive queue (WritePrepared)", 0);
     dispatch_sync(A.q, ^{
         A.next_file = A.next_prepared;
         A.path = FilePath(A.next_file++);
     });
+    ps4_wait_end(wn);
 }
 
 Stats GetStats() {

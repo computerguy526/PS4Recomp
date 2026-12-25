@@ -161,6 +161,7 @@ void recomp_install_crash_handler(void);
 void ps4_host_settings_init(void);
 void ps4_stall_watchdog_note_present(void); // frame stall diagnostics (PS4_STALL_WATCHDOG)
 void ps4_stall_watchdog_arm(void);          // starts it at sceVideoOutOpen: the stall counts from the open
+void ps4_stall_watchdog_note_progress(void); // work with a progress card (shader preparation) is no stall
 int ps4_host_setting_pro_mode(void);
 // Presentation options: they change while the game runs, read them every frame.
 int ps4_host_setting_upscale(void);

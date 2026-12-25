@@ -33,6 +33,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../threading/ps4_wait_note.h" // names this file's long waits for the stall watchdog
 
 #define HRTIMER_SPIN_NS 1200000ull // shadPS4 HrTimerSpinlockThresholdNs
 #define IO_POLL_NS 10000000ull     // waits with I/O events re-check them this often
@@ -441,7 +442,9 @@ static int wait_events(Equeue *q, OrbisKernelEvent *out, int num, const uint32_t
             sched_yield();
             pthread_mutex_lock(&q->mx);
         } else if (wake == UINT64_MAX) {
+            const int wn = ps4_wait_begin("guest equeue", (uint64_t)(uintptr_t)q);
             pthread_cond_wait(&q->cv, &q->mx);
+            ps4_wait_end(wn);
         } else {
             ps4_cond_wait_until(&q->cv, &q->mx, wake);
         }

@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../threading/ps4_wait_note.h" // names this file's long waits for the stall watchdog
 
 #define MAX_EVENT_FLAGS 0xFFFFu
 #define EVF_NAME_MAX 32
@@ -270,9 +271,11 @@ static int32_t evf_wait_locked(EventFlag *f, uint64_t bits, bool wait_or, EvfCle
     pthread_cond_init(&w.cond, NULL);
     add_waiter(f, &w);
     if (!timeout) {
+        const int wn = ps4_wait_begin("guest event flag", (uint64_t)(uintptr_t)f);
         while (w.state == EVF_WAITING) {
             pthread_cond_wait(&w.cond, &f->mutex);
         }
+        ps4_wait_end(wn);
     } else {
         const uint64_t deadline = ps4_mono_ns() + (uint64_t)*timeout * 1000u;
         while (w.state == EVF_WAITING && ps4_cond_wait_until(&w.cond, &f->mutex, deadline)) {

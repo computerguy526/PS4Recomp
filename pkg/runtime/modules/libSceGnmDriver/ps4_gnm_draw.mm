@@ -135,6 +135,7 @@
 #include "ps4_metal_screen.h"
 #include "ps4_hitch.h"
 #include "ps4_frame_timeline.h"
+#include "../../kernel/threading/ps4_wait_note.h" // long waits named for the stall watchdog
 
 // PS4_GNM_WATCH=<addr>,...: change log of the bindings of those surfaces (ps4_gnm_watch.h)
 static ps4gnm_watch::Watch& GnmWatch() {
@@ -418,9 +419,20 @@ constexpr size_t kMaxQueued = 16384;
 // a wait that may need a re-run to end (WaitAll, the command buffer throttle).
 std::mutex state_mu;
 thread_local int t_depth = 0;
+std::atomic<uint64_t> g_state_owner{0}; // host thread id holding state_mu (named in the stall watchdog's wait note)
 struct Locked {
     Locked() {
-        if (t_depth++ == 0) state_mu.lock();
+        if (t_depth++ == 0) {
+            if (!state_mu.try_lock()) {
+                const int wn = ps4_wait_begin("gnm state lock (arg: holder's thread id)",
+                                              g_state_owner.load(std::memory_order_relaxed));
+                state_mu.lock();
+                ps4_wait_end(wn);
+            }
+            uint64_t tid = 0;
+            pthread_threadid_np(nullptr, &tid);
+            g_state_owner.store(tid, std::memory_order_relaxed);
+        }
     }
     ~Locked() {
         if (--t_depth == 0) state_mu.unlock();
@@ -588,7 +600,11 @@ void DeferDraw(std::function<void()> f, DrawRec* draw, JobKind kind = JobKind::B
     bool wake;
     {
         std::unique_lock<std::mutex> lk(mu);
-        if (q.size() >= kMaxQueued) cv_idle.wait(lk, [] { return q.size() < kMaxQueued; });
+        if (q.size() >= kMaxQueued) {
+            const int wn = ps4_wait_begin("gnm encoder queue full", q.size());
+            cv_idle.wait(lk, [] { return q.size() < kMaxQueued; });
+            ps4_wait_end(wn);
+        }
         q.push_back(Job{std::move(f), draw, k});
         pushed.fetch_add(1, std::memory_order_relaxed);
         wake = sleeping;
@@ -605,7 +621,9 @@ void Sync() {
     const uint64_t t0 = ps4_hitch_now_ns();
     {
         std::unique_lock<std::mutex> lk(mu);
+        const int wn = ps4_wait_begin("gnm encoder sync (arg: jobs queued)", q.size());
         cv_idle.wait(lk, [] { return q.empty() && !busy; });
+        ps4_wait_end(wn);
     }
     ps4_hitch_add_ns(PS4_HITCH_CP_WAIT, ps4_hitch_now_ns() - t0);
 }
@@ -4422,6 +4440,10 @@ void WaitAll() {
         std::lock_guard<std::mutex> lk(S.fence_mu);
         return S.committed_seq;
     };
+    struct WaitNote { // named while it waits (its own watchdog gives the GPU up after PS4_GNM_GPU_TIMEOUT)
+        int w;
+        ~WaitNote() { ps4_wait_end(w); }
+    } note{ps4_wait_begin("gnm WaitAll (arg: committed seq)", committed())};
     while (!S.hung) {
         GmService();
         const uint64_t target = committed();
@@ -4565,8 +4587,10 @@ struct PrepareWork {
 PrepareWork& g_prep = *new PrepareWork;
 
 // The card and, every 10 s and at the end, the terminal.
+extern "C" void ps4_stall_watchdog_note_progress(void) __attribute__((weak)); // (host tests without the runtime)
 void ShowPrepare(bool last) {
     static double next_line = 0;
+    if (ps4_stall_watchdog_note_progress) ps4_stall_watchdog_note_progress(); // the card moves: not a stall
     const size_t done = g_plan.Done(), total = g_plan.Total();
     ps4gnm_compile::g_status.warm_done.store((uint32_t)done, std::memory_order_relaxed);
     const double now = CFAbsoluteTimeGetCurrent();

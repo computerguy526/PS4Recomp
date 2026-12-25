@@ -42,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "../threading/ps4_wait_note.h" // names this file's long waits for the stall watchdog
 
 #define ORBIS_KERNEL_ERROR_UNKNOWN 0x80020000u
 #define ORBIS_KERNEL_ERROR_ESRCH ((int32_t)0x80020003)
@@ -180,6 +181,7 @@ static int posix_sem_wait_impl(PosixSem *s, PosixWaitKind kind, const int64_t *a
             continue;
         }
         bool woke = true;
+        const int wn = ps4_wait_begin("guest posix sema", (uint64_t)(uintptr_t)s);
         if (kind == WAIT_RELATIVE) {
             if (first_sleep) {
                 reltime_deadline = ps4_mono_ns() + (uint64_t)usec * 1000u;
@@ -198,6 +200,7 @@ static int posix_sem_wait_impl(PosixSem *s, PosixWaitKind kind, const int64_t *a
         } else {
             pthread_cond_wait(&s->cond, &s->mutex);
         }
+        ps4_wait_end(wn);
         ps4_thread_cancel_wait_end(self);
         // A post racing the timeout (or a cancel) wins if its token is still available.
         if (!s->destroyed && posix_sem_try_acquire(s)) {
@@ -539,9 +542,11 @@ static int sema_wait_locked(KernelSema *s, bool can_block, int32_t need_count, u
     pthread_cond_init(&w.cond, NULL);
     sema_add_waiter(s, &w);
     if (!timeout) {
+        const int wn = ps4_wait_begin("guest sema", (uint64_t)(uintptr_t)s);
         while (w.state == SEMA_WAITING) {
             pthread_cond_wait(&w.cond, &s->mutex);
         }
+        ps4_wait_end(wn);
     } else {
         const uint64_t start = ps4_mono_ns();
         const uint64_t deadline = start + (uint64_t)*timeout * 1000u;

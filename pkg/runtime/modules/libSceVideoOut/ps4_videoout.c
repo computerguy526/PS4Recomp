@@ -24,6 +24,7 @@ void ps4_gnm_metal_flip_label_released(void) __attribute__((weak));
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #endif
+#include "../../kernel/threading/ps4_wait_note.h" // names this file's long waits for the stall watchdog
 
 #define MAX_VIDEO_HANDLES 8
 #define MAX_FRAME_BUFFERS PS4_VIDEO_OUT_MAX_BUFFERS
@@ -1005,9 +1006,11 @@ int32_t sceVideoOutWaitVblank(int32_t handle) {
     pthread_mutex_unlock(&g_video_table_mutex);
 
     uint64_t cur_count = vh->vblankStatus.count;
+    const int wn = ps4_wait_begin("videoout vblank", cur_count);
     while (vh->in_use && vh->vblankStatus.count == cur_count) {
         pthread_cond_wait(&vh->vblankCond, &vh->mutex);
     }
+    ps4_wait_end(wn);
     pthread_mutex_unlock(&vh->mutex);
     return 0;
 }

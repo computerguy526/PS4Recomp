@@ -25,6 +25,7 @@
 #include "recomp_runtime.h"
 #include "ps4_threading.h"
 #include "ps4_guest_qos.h"
+#include "ps4_wait_note.h" // long waits named for the stall watchdog
 #include <inttypes.h>
 #include <errno.h>
 #include <sched.h>
@@ -743,8 +744,10 @@ static int join_thread(uint64_t handle, uint64_t *thread_return, const struct ti
       pthread_mutex_lock(&t->join_wait_mutex);
       continue;
     }
+    const int wn = ps4_wait_begin("guest join", (uint64_t)t->thread_id);
     const int r = abs ? pthread_cond_timedwait(&t->join_wait_cv, &t->join_wait_mutex, abs)
                       : pthread_cond_wait(&t->join_wait_cv, &t->join_wait_mutex);
+    ps4_wait_end(wn);
     ps4_thread_cancel_wait_end(cur);
     if (r == ETIMEDOUT && atomic_load_explicit(&t->tid, memory_order_acquire) != TID_TERMINATED) {
       ret = ETIMEDOUT;
@@ -1567,31 +1570,106 @@ static _Atomic uint64_t g_last_present_ns;
 
 static uint64_t stall_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
+static int stall_read_mem(uint64_t addr, void *out, size_t n) {
+  mach_vm_size_t got = 0;
+  return mach_vm_read_overwrite(mach_task_self(), addr, n, (mach_vm_address_t)(uintptr_t)out, &got) == KERN_SUCCESS &&
+                 got == n
+             ? 0
+             : -1;
+}
+
+#define STALL_DUMP_THREADS 96
+#define STALL_DUMP_DEPTH 12
+static uint64_t g_dump_pcs[STALL_DUMP_THREADS][STALL_DUMP_DEPTH];
+static int g_dump_np[STALL_DUMP_THREADS];
+static char g_dump_name[STALL_DUMP_THREADS][64];
+static double g_dump_cpu_s[STALL_DUMP_THREADS];
+static int g_dump_run[STALL_DUMP_THREADS];
+
+// Default on (PS4_STALL_WATCHDOG, 10 s): once per stall, the waits that name themselves (ps4_wait_note.h), the
+// guest threads' last shim and the host stack of every thread of the process. Built to work while the rest of
+// the process is stuck: the wait table and the thread walk take no lock; the guest thread list is only read
+// when its lock is free (trylock); threads are suspended one at a time and resumed before anything is printed
+// or symbolized (a suspended thread may hold the malloc or stdio lock).
 static void stall_dump_threads(double stalled_ms) {
-  fprintf(stderr, "[stall] no frame for %.0f ms; guest threads:\n", stalled_ms);
-  pthread_mutex_lock(&g_threads_mutex);
-  for (RecompThread *t = g_threads; t; t = t->next) {
-    if (t->finished || !t->ctx) continue;
-    const char *sym = "?";
-    uint64_t pc = 0;
-    mach_port_t port = pthread_mach_thread_np(t->host_thread);
-    arm_thread_state64_t st;
-    mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
-    if (port != MACH_PORT_NULL &&
-        thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
-      pc = (uint64_t)arm_thread_state64_get_pc(st);
-      Dl_info di;
-      if (dladdr((void *)pc, &di) && di.dli_sname) sym = di.dli_sname;
+  static char waits[2048];
+  const size_t nw = ps4_wait_report(waits, sizeof(waits), ps4_wait_now_ns(), 1000000000ull, 16);
+  fprintf(stderr, "[stall] no frame for %.0f ms; waits over 1 s: %s\n", stalled_ms,
+          nw ? waits : "none named (see the host stacks below)");
+  // the guest threads: their last shim (the guest call site of the wait)
+  int locked = 0;
+  for (int i = 0; i < 200 && !(locked = pthread_mutex_trylock(&g_threads_mutex) == 0); i++) usleep(10000);
+  if (!locked) {
+    fprintf(stderr, "[stall] guest thread list locked for 2 s (its holder is stuck too): guest threads skipped\n");
+  } else {
+    for (RecompThread *t = g_threads; t; t = t->next) {
+      if (t->finished || !t->ctx) continue;
+      const GuestContext *run = t->ctx;
+      if (t->ctx->mem_base && t->ctx->fs_base) {
+        const uint64_t slot = *(const uint64_t *)(t->ctx->mem_base + t->ctx->fs_base + RECOMP_TCB_CTX_SLOT);
+        if (slot) run = (const GuestContext *)(uintptr_t)slot;
+      }
+      fprintf(stderr, "[stall]   guest %-28s last shim 0x%llx  mxcsr 0x%x%s\n", t->name[0] ? t->name : "unnamed",
+              (unsigned long long)run->rip, run->mxcsr, run != t->ctx ? " (fiber)" : "");
     }
-    const GuestContext *run = t->ctx;
-    if (t->ctx->mem_base && t->ctx->fs_base) {
-      const uint64_t slot = *(const uint64_t *)(t->ctx->mem_base + t->ctx->fs_base + RECOMP_TCB_CTX_SLOT);
-      if (slot) run = (const GuestContext *)(uintptr_t)slot;
-    }
-    fprintf(stderr, "[stall]   %-28s last shim 0x%llx  mxcsr 0x%x%s  host %s\n", t->name[0] ? t->name : "unnamed",
-            (unsigned long long)run->rip, run->mxcsr, run != t->ctx ? " (fiber)" : "", sym);
+    pthread_mutex_unlock(&g_threads_mutex);
   }
-  pthread_mutex_unlock(&g_threads_mutex);
+  // every host thread: suspend, read its frame chain, resume; print after all are running again
+  thread_act_array_t list = NULL;
+  mach_msg_type_number_t count = 0;
+  if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return;
+  const mach_port_t self = mach_thread_self();
+  int n = 0;
+  for (mach_msg_type_number_t i = 0; i < count && n < STALL_DUMP_THREADS; i++) {
+    if (list[i] == self) continue;
+    thread_extended_info_data_t xi;
+    mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
+    g_dump_name[n][0] = 0;
+    g_dump_cpu_s[n] = 0;
+    g_dump_run[n] = 0;
+    if (thread_info(list[i], THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) == KERN_SUCCESS) {
+      snprintf(g_dump_name[n], sizeof(g_dump_name[n]), "%s", xi.pth_name);
+      g_dump_cpu_s[n] = (double)(xi.pth_user_time + xi.pth_system_time) / 1e9;
+      g_dump_run[n] = xi.pth_run_state;
+    }
+    g_dump_np[n] = 0;
+    if (thread_suspend(list[i]) == KERN_SUCCESS) {
+      arm_thread_state64_t st;
+      mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+      if (thread_get_state(list[i], ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
+        const uint64_t pc = (uint64_t)arm_thread_state64_get_pc(st);
+        const int guest = recomp_pc_in_guest_code(pc);
+        g_dump_np[n] = ps4_stack_walk(pc, guest ? 0 : (uint64_t)arm_thread_state64_get_lr(st),
+                                      guest ? 0 : (uint64_t)arm_thread_state64_get_fp(st), stall_read_mem, g_dump_pcs[n],
+                                      STALL_DUMP_DEPTH);
+      }
+      thread_resume(list[i]);
+    }
+    n++;
+  }
+  for (mach_msg_type_number_t i = 0; i < count; i++) mach_port_deallocate(mach_task_self(), list[i]);
+  mach_port_deallocate(mach_task_self(), self);
+  vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(*list));
+  for (int k = 0; k < n; k++) {
+    char line[1536];
+    size_t used = (size_t)snprintf(line, sizeof(line), "[stall]   host %-24s %s cpu %.2f s:", g_dump_name[k][0] ? g_dump_name[k] : "unnamed",
+                                   g_dump_run[k] == TH_STATE_RUNNING ? "running" : "waiting", g_dump_cpu_s[k]);
+    for (int j = 0; j < g_dump_np[k] && used + 1 < sizeof(line); j++) {
+      const uint64_t pc = g_dump_pcs[k][j];
+      Dl_info di;
+      int w;
+      if (recomp_pc_in_guest_code(pc))
+        w = snprintf(line + used, sizeof(line) - used, "%s guest 0x%llx", j ? " <-" : "", (unsigned long long)pc);
+      else if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_sname)
+        w = snprintf(line + used, sizeof(line) - used, "%s %s+%llu", j ? " <-" : "", di.dli_sname,
+                     (unsigned long long)(pc - (uint64_t)(uintptr_t)di.dli_saddr));
+      else
+        w = snprintf(line + used, sizeof(line) - used, "%s 0x%llx", j ? " <-" : "", (unsigned long long)pc);
+      if (w < 0) break;
+      used += (size_t)w;
+    }
+    fprintf(stderr, "%s\n", line);
+  }
 }
 
 static long g_stall_dump_ms, g_stall_prof_ms;
@@ -1603,7 +1681,7 @@ static void *stall_watchdog_main(void *arg) {
   const uint64_t prof_ns = (uint64_t)g_stall_prof_ms * 1000000ull;
   uint64_t reported_for = 0;
   uint64_t prev_wake = 0, max_gap = 0;
-  const uint64_t period_ns = prof_ns ? 1000000ull : 5000000ull;
+  const uint64_t period_ns = prof_ns ? 1000000ull : 250000000ull; // the dump alone needs no precision
   uint64_t deadline = stall_now_ns();
   for (;;) {
     deadline += period_ns;
@@ -1617,7 +1695,7 @@ static void *stall_watchdog_main(void *arg) {
     const uint64_t now = stall_now_ns();
     if (g_prof_for && prev_wake && now - prev_wake > max_gap) max_gap = now - prev_wake;
     prev_wake = now;
-    if (dump_ns && now - last > dump_ns && reported_for != last) {
+    if (ps4_stall_dump_due(now, last, dump_ns, reported_for)) {
       reported_for = last;
       stall_dump_threads((double)(now - last) / 1e6);
     }
@@ -1645,7 +1723,7 @@ static pthread_once_t g_stall_once = PTHREAD_ONCE_INIT;
 static void stall_watchdog_start_once(void) {
   const char *e = getenv("PS4_STALL_WATCHDOG");
   const char *p = getenv("PS4_STALL_PROFILE");
-  g_stall_dump_ms = e ? atol(e) : 0;
+  g_stall_dump_ms = ps4_stall_watchdog_ms(e); // default 10 s; PS4_STALL_WATCHDOG=0 turns it off
   g_stall_prof_ms = p ? atol(p) : 0;
   if (g_stall_dump_ms < 0) g_stall_dump_ms = 0;
   if (g_stall_prof_ms < 0) g_stall_prof_ms = 0;
@@ -1668,7 +1746,12 @@ void ps4_stall_watchdog_note_present(void) {
   pthread_once(&g_stall_once, stall_watchdog_start_once);
   g_last_present_ns = stall_now_ns();
 }
+
+void ps4_stall_watchdog_note_progress(void) {
+  if (atomic_load_explicit(&g_last_present_ns, memory_order_relaxed)) g_last_present_ns = stall_now_ns();
+}
 #else
 void ps4_stall_watchdog_arm(void) {}
 void ps4_stall_watchdog_note_present(void) {}
+void ps4_stall_watchdog_note_progress(void) {}
 #endif

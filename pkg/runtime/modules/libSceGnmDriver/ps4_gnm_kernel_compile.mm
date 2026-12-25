@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include "../../kernel/threading/ps4_wait_note.h" // long waits named for the stall watchdog
 
 namespace ps4gnm_kernels {
 
@@ -19,7 +20,9 @@ id<MTLFunction> Job::Wait(double* waited_ms) {
     }
     const double t0 = CFAbsoluteTimeGetCurrent();
     std::unique_lock<std::mutex> lk(mu_);
+    const int wn = ps4_wait_begin("gnm compute kernel compile", (uint64_t)(uintptr_t)this);
     cv_.wait(lk, [this] { return done_.load(std::memory_order_relaxed); });
+    ps4_wait_end(wn);
     if (waited_ms) *waited_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     return fn_;
 }

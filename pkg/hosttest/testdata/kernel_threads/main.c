@@ -1147,6 +1147,55 @@ static void test_signals(void) {
     puts("PASS signals");
 }
 
+
+// The stall watchdog (default on; PS4_STALL_WATCHDOG=<ms>): with no frame past the threshold it prints, once,
+// the waits that name themselves (ps4_wait_note.h) and every host thread's stack. A host thread parked in a
+// noted wait for 1.2 s before the last "frame" must be named, with its stack.
+#include "ps4_wait_note.h"
+static _Atomic int g_stuck_go;
+static void *stuck_thread(void *arg) {
+    (void)arg;
+    pthread_setname_np("stuckone");
+    const int w = ps4_wait_begin("test wait", 0x77);
+    while (!atomic_load(&g_stuck_go)) usleep(1000);
+    ps4_wait_end(w);
+    return NULL;
+}
+
+static void test_stallwatch(void) {
+    CHECK(setenv("PS4_STALL_WATCHDOG", "300", 1) == 0);
+    char path[] = "/tmp/stallwatch.XXXXXX";
+    const int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, stuck_thread, NULL) == 0);
+    usleep(1200000);
+    fflush(stderr);
+    const int saved = dup(2);
+    CHECK(dup2(fd, 2) == 2);
+    ps4_stall_watchdog_arm();
+    ps4_stall_watchdog_note_present(); // the last frame; nothing follows
+    usleep(900000);
+    fflush(stderr);
+    CHECK(dup2(saved, 2) == 2);
+    atomic_store(&g_stuck_go, 1);
+    pthread_join(th, NULL);
+    char buf[65536] = {0};
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    unlink(path);
+    CHECK(n > 0);
+    fputs(buf, stdout);
+    CHECK(strstr(buf, "[stall] no frame for") != NULL);
+    CHECK(strstr(buf, "waits over 1 s: stuckone in test wait 0x77 for ") != NULL);
+    CHECK(strstr(buf, "[stall]   host stuckone") != NULL);
+    // once per stall
+    const char *first = strstr(buf, "[stall] no frame for");
+    CHECK(strstr(first + 1, "[stall] no frame for") == NULL);
+    printf("PASS stallwatch\n");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     mem = mmap(NULL, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
@@ -1169,6 +1218,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "once")) test_once();
     else if (!strcmp(c, "suspend")) test_suspend();
     else if (!strcmp(c, "signals")) test_signals();
+    else if (!strcmp(c, "stallwatch")) test_stallwatch();
     else return 2;
     return 0;
 }

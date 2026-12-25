@@ -62,6 +62,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "../../kernel/threading/ps4_wait_note.h" // long waits named for the stall watchdog
 
 
 namespace ps4gnm_shader_cache {
@@ -276,7 +277,9 @@ void LoadBucket(uint64_t bucket) {
         std::unique_lock<std::mutex> lk(C.mu);
         auto it = C.buckets.find(bucket);
         if (it == C.buckets.end()) return;
+        const int wn = ps4_wait_begin("gnm GCN cache bucket load", bucket);
         C.loaded_cv.wait(lk, [&] { return !C.buckets[bucket].loading; });
+        ps4_wait_end(wn);
         Bucket& b = C.buckets[bucket];
         if (b.files.empty()) return;
         files.swap(b.files);

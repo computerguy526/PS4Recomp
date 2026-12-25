@@ -23,6 +23,7 @@
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 #include <time.h>
+#include "../threading/ps4_wait_note.h" // names this file's long waits for the stall watchdog
 
 // shadPS4 ORBIS(): a nonzero POSIX result becomes 0x80020000 + errno.
 static inline uint64_t orbis_err(int e) { return e ? (uint64_t)(0x80020000u + (uint32_t)e) : 0; }
@@ -467,8 +468,10 @@ static int gm_acquire_locked(GuestMutex *m, uint64_t me, const struct timespec *
       const uint64_t ts = mach_absolute_time();
       int r = 0;
       atomic_fetch_add_explicit(&m->waiters, 1, memory_order_relaxed);
+      const int wn = ps4_wait_begin("guest mutex", (uint64_t)(uintptr_t)m);
       if (abs) r = pthread_cond_timedwait(&m->cv, &m->lk, abs);
       else pthread_cond_wait(&m->cv, &m->lk);
+      ps4_wait_end(wn);
       atomic_fetch_sub_explicit(&m->waiters, 1, memory_order_relaxed);
       MSTAT_ADD(s, sleeps, 1);
       now = mach_absolute_time();
@@ -534,8 +537,10 @@ static int gm_sleep(GuestMutex *m, uint64_t me, const struct timespec *abs, MSta
   while (!(got = gm_cas(m, me, memory_order_seq_cst))) {
     if (r == ETIMEDOUT) break;
     const uint64_t ts = mach_absolute_time();
+    const int wn = ps4_wait_begin("guest mutex", (uint64_t)(uintptr_t)m);
     if (abs) r = pthread_cond_timedwait(&m->cv, &m->lk, abs);
     else pthread_cond_wait(&m->cv, &m->lk);
+    ps4_wait_end(wn);
     MSTAT_ADD(s, sleeps, 1);
     if (GM_OWNER(m) != 0) {
       MSTAT_ADD(s, futile, 1);
@@ -1261,7 +1266,9 @@ static int gm_cond_wait(GuestMutex *m, CondNode *cn, uint64_t me, const struct t
       pthread_cond_signal(&m->cv);
     }
   }
+  const int wn = ps4_wait_begin("guest cond", (uint64_t)(uintptr_t)cn);
   int r = abs ? pthread_cond_timedwait(&cn->host_cond, &m->lk, abs) : pthread_cond_wait(&cn->host_cond, &m->lk);
+  ps4_wait_end(wn);
   ps4_thread_cancel_wait_end(self);
   atomic_fetch_add_explicit(&m->waiters, 1, memory_order_seq_cst);
   if (g_mutex_legacy) {
@@ -1537,8 +1544,10 @@ static int guest_rwlock_read(RwlockNode *rw, int try_only, const struct timespec
     // Acquiring a rwlock is not a (host) cancellation point.
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     do {
+      const int wn = ps4_wait_begin("guest rwlock read", (uint64_t)(uintptr_t)rw);
       const int r = abs ? pthread_cond_timedwait(&rw->available, &rw->mutex, abs)
                         : pthread_cond_wait(&rw->available, &rw->mutex);
+      ps4_wait_end(wn);
       if (r == ETIMEDOUT && guest_rwlock_read_blocked(rw)) {
         ret = ETIMEDOUT;
         break;
@@ -1571,8 +1580,10 @@ static int guest_rwlock_write(RwlockNode *rw, int try_only, const struct timespe
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     ++rw->waiting_writers;
     while (rw->writer || rw->readers) {
+      const int wn = ps4_wait_begin("guest rwlock write", (uint64_t)(uintptr_t)rw);
       const int r = abs ? pthread_cond_timedwait(&rw->available, &rw->mutex, abs)
                         : pthread_cond_wait(&rw->available, &rw->mutex);
+      ps4_wait_end(wn);
       if (r == ETIMEDOUT && (rw->writer || rw->readers)) {
         ret = ETIMEDOUT;
         break;
@@ -1890,7 +1901,9 @@ static int once(GuestContext *ctx) {
       return EINVAL;
     }
     __atomic_store_n(ctrl, ONCE_WAIT, __ATOMIC_RELAXED);
+    const int wn = ps4_wait_begin("guest pthread_once", (uint64_t)(uintptr_t)ctrl);
     pthread_cond_wait(&g_once_cond, &g_once_mutex);
+    ps4_wait_end(wn);
   }
   __atomic_store_n(ctrl, ONCE_IN_PROGRESS, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&g_once_mutex);
@@ -2031,7 +2044,9 @@ void shim_cxa_guard_acquire(GuestContext *ctx) {
         SHIM_RETURN();
       }
       // Held by another thread: wait for release/abort
+      const int wn = ps4_wait_begin("guest static init guard", (uint64_t)(uintptr_t)guard);
       pthread_cond_wait(&g_cxa_guard_cond, &g_cxa_guard_mutex);
+      ps4_wait_end(wn);
       continue;
     }
 

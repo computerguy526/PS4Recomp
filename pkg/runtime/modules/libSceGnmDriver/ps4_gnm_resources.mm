@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <memory>
+#include "../../kernel/threading/ps4_wait_note.h" // long waits named for the stall watchdog
 
 namespace ps4gnm {
 
@@ -2022,7 +2023,7 @@ fragment float4 probe_fs(V v [[stage_in]], texture2d<float> t [[texture(0)]], sa
         [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [re endEncoding];
         [cb commit];
-        [cb waitUntilCompleted];
+        { const int wn_ = ps4_wait_begin("gnm texture cache GPU wait", __LINE__); [cb waitUntilCompleted]; ps4_wait_end(wn_); }
         if (cb.status != MTLCommandBufferStatusCompleted) return false;
         uint8_t px[4];
         [rt getBytes:px bytesPerRow:8 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0];
@@ -3617,7 +3618,7 @@ void TextureCache::DrainQueueLocked() {
     if (!queue_) return;
     id<MTLCommandBuffer> cb = [queue_ commandBuffer];
     [cb commit];
-    [cb waitUntilCompleted];
+    { const int wn_ = ps4_wait_begin("gnm texture cache GPU wait", __LINE__); [cb waitUntilCompleted]; ps4_wait_end(wn_); }
 }
 
 static MTLStorageMode SharedOrManaged(id<MTLDevice>) {
@@ -5488,7 +5489,7 @@ bool RawBlit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> tex, id<MT
     }
     [bl endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    { const int wn_ = ps4_wait_begin("gnm texture cache GPU wait", __LINE__); [cb waitUntilCompleted]; ps4_wait_end(wn_); }
     (void)dev;
     return cb.status == MTLCommandBufferStatusCompleted && off == buf.length;
 }
@@ -5860,7 +5861,7 @@ static bool ReadTextureBytes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTex
         destinationBytesPerImage:(NSUInteger)*row_bytes * h];
     [bl endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    { const int wn_ = ps4_wait_begin("gnm texture cache GPU wait", __LINE__); [cb waitUntilCompleted]; ps4_wait_end(wn_); }
     memcpy(out->data(), buf.contents, out->size());
     return true;
 }

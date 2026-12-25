@@ -22,6 +22,7 @@
 #include "ps4_gnm_pipeline_state.h"
 #include "ps4_gnm_prepare_threads.h"
 #include "ps4_gnm_rectlist.h"
+#include "../../kernel/threading/ps4_wait_note.h" // long waits named for the stall watchdog
 
 namespace ps4gnm_prepare {
 
@@ -383,7 +384,9 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
                     const uint64_t bytes = ar::ClosedFileBytes(groups[g].first);
                     {
                         std::unique_lock<std::mutex> lk(gm);
+                        const int wn = ps4_wait_begin("gnm prepare archive bytes", open_bytes);
                         gcv.wait(lk, [&] { return open_bytes == 0 || open_bytes + bytes <= cap; });
+                        ps4_wait_end(wn);
                         open_bytes += bytes;
                     }
                     @autoreleasepool {
