@@ -5,7 +5,11 @@ import (
 	"strings"
 	"testing"
 
+	"ps4-recomp/pkg/disasm"
 	"ps4-recomp/pkg/elfloader"
+	"ps4-recomp/pkg/lifter"
+
+	"golang.org/x/arch/x86/x86asm"
 )
 
 // synthetic sites: instructions written by the test itself
@@ -101,7 +105,7 @@ func TestBuiltinGatedPatches(t *testing.T) {
 	}
 	defer f.Close()
 	sites, err := ParseGatedPatches(f)
-	if err != nil || len(sites) != 6 {
+	if err != nil || len(sites) != 7 {
 		t.Fatalf("%d sites, %v", len(sites), err)
 	}
 	e := &AsmEmitter{elf: &elfloader.LoadedELF{MemoryImage: make([]byte, 0x2000000)}}
@@ -141,5 +145,42 @@ func TestGateTableAndUse(t *testing.T) {
 	(&AsmEmitter{}).writeGateTable(&b)
 	if !strings.Contains(b.String(), "recomp_gate_table[] = {\n    {0, 0, 0},\n};") {
 		t.Fatalf("empty table:\n%s", b.String())
+	}
+}
+
+// The drs720 width-threshold site rewrites only the imm32 of a 6-byte CMP r32, imm32 (to 0x400), and that
+// same-shape pair passes the lifter's gate check (synthetic encoding, no game bytes).
+func TestBuiltinDrs720ThresholdSite(t *testing.T) {
+	f := BuiltinGatedPatches("CUSA02299")
+	if f == nil {
+		t.Fatal("no shipped sites")
+	}
+	defer f.Close()
+	sites, err := ParseGatedPatches(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s *GatedSite
+	for _, x := range sites {
+		if x.Addr == 0x1357de1 {
+			s = x
+		}
+	}
+	if s == nil || s.Name != "drs720" || s.Len != 6 || s.Off != 2 || !bytes.Equal(s.New, []byte{0, 4, 0, 0}) {
+		t.Fatalf("threshold site %+v", s)
+	}
+	orig := []byte{0x81, 0xfb, 0x00, 0x01, 0x00, 0x00} // cmp ebx, 0x100
+	repl := append([]byte(nil), orig...)
+	copy(repl[s.Off:], s.New)
+	o, err1 := disasm.Decode(orig)
+	r, err2 := disasm.Decode(repl)
+	if err1 != nil || err2 != nil || o.Len != 6 || r.Len != 6 {
+		t.Fatalf("decode %v %v", err1, err2)
+	}
+	if err := lifter.CheckGatedPair(o, r); err != nil {
+		t.Fatal(err)
+	}
+	if imm, ok := r.Args[1].(x86asm.Imm); !ok || imm != 0x400 {
+		t.Fatalf("replacement immediate %v", r.Args[1])
 	}
 }

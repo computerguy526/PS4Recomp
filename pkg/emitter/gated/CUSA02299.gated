@@ -2,6 +2,9 @@
 # CUSA02299: sites of the gated patches, without game bytes (format: ../gated.go).
 #
 # drs720 (PS4_GUEST_PATCH=drs720): the reduced level of the game's dynamic resolution is 1280x720 instead of 1664x936.
+# The last site lowers the game's width threshold for "temporal upsample to the output size" from 1600 to 1024 (render
+# target setup per view config). Below it the game composites at the reduced size and upscales in a second pass,
+# a path the stock floor never takes; its colours come out red/blue swapped (spm8g "ps4drs720b").
 # name  address  length  hash of the original  offset:new value
 drs720 0x137405a 7 d19ef5b9f9605f97 3:80fdffff
 drs720 0x137407f 7 ddf8433a18c41a02 3:98feffff
@@ -9,3 +12,4 @@ drs720 0x13575fa 7 a7b90b68e710de00 3:80fdffff
 drs720 0x1357610 7 ddf8433a18c41a02 3:98feffff
 drs720 0x135762c 10 814e5102c6c24b30 2:0000000080fdffff
 drs720 0x1357650 10 71af352b32417928 2:0000000098feffff
+drs720 0x1357de1 6 73c079537ccf2117 2:00040000   # width threshold 0x640 -> 0x400
