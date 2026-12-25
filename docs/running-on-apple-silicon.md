@@ -126,6 +126,29 @@ On the 24 GB laptop a short warm session ended at 6.7 to 7.8 GB footprint (two r
 8.2 GB. Before the memory work described on the [GNM lessons page](gnm-on-metal-lessons.md), a long session reached 19.6 GB and the machine swapped. Plan
 for up to about 13 GB in long sessions. That figure is an estimate from the memory breakdown, not a measured long session.
 
+### 8 GB Macs and the GPU driver's wired limit
+
+On an 8 GB M2 the macOS GPU driver wires at most about two thirds of RAM (5461 MiB) for the GPU. Runs that reached that
+limit got command buffers failed out of memory, and 3 of 59 such runs ended in a kernel panic of the GPU driver (none of
+the runs without out-of-memory failures did). A user process should not be able to cause that, but the renderer now stays
+clear of the pattern that triggered it. In low-memory mode (`PS4_LOW_MEMORY`, on in the 8 GB profiles), by default:
+
+- `PS4_GNM_HARD_CAP_MB`: a hard cap at 80 % of the GPU working-set limit (or of `iogpu.wired_limit_mb` when lower). Above it
+  large new GPU buffers are refused, caches are purged every 2 s and kept guest windows are released. `0` turns it off.
+- `PS4_GNM_OOM_GUARD`: the out-of-memory guard (purge and hold after a failed command buffer) is on; `0` turns it off.
+- `PS4_GNM_OOM_BACKOFF_MS` (10000): after a failed command buffer, a new one first waits (up to 50 ms) for the ones in
+  flight instead of queueing more work at the limit. `0` turns it off.
+- `PS4_GNM_WINDOW_REUSE` (10 s): a guest memory window made again soon after its release is kept while in use instead of
+  being released and re-made every second. `0` turns it off.
+
+Always, on every Mac:
+
+- Residency sets are changed in the order the driver expects (`PS4_GNM_RES_SAFE`): an allocation leaves its set in the
+  commit before it is let go, and one commit never removes and adds the same allocation; removals are applied once per
+  frame (`PS4_GNM_RES_FRAME_COMMIT`). `0` restores the old order (for comparisons only).
+- On quit and after a crash no more GPU work is committed and the process waits up to 3 s for the work in flight before it
+  ends (`PS4_GNM_EXIT_QUIESCE`, `PS4_GNM_EXIT_QUIESCE_MS`).
+
 ## Troubleshooting
 
 | You see | Cause and fix |
