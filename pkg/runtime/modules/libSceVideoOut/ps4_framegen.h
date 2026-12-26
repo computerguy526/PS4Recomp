@@ -7,8 +7,11 @@
 //
 // Pacing on a display of refresh v: a real frame that took k refreshes (k from its flip interval) is
 // shown as generated(N-1, N) after floor(k/2) v and then N after the rest (ceil(k/2) v), so the
-// display gets two pictures per slow frame and the game's frame time is unchanged. Frames faster
-// than PS4_FRAMEGEN_MIN_MS (default 45 ms = below ~22 fps) are shown as they are.
+// display gets two pictures per slow frame and the game's frame time is unchanged. Generation starts
+// at the first real frame of PS4_FRAMEGEN_MIN_MS (default 45 ms = below ~22 fps) and stays on until
+// the frames have been faster than that for 2 s: MetalFX frame interpolation keeps its own history,
+// so an evaluation after a frame it did not see makes a wrong picture (probe 12-26); while on, every
+// frame of 2+ refreshes gets its generated frame, a skipped one starts a new history (+ warm-up).
 //
 // Words (read once):
 //   PS4_FRAMEGEN=0|1               off (default) | on
@@ -36,7 +39,8 @@ typedef struct ps4_fg_words {
 
 #define PS4_FG_LINES_DEFAULT 720
 #define PS4_FG_MIN_MS_DEFAULT 45.0
-#define PS4_FG_WARMUP 3      // MetalFX returns the current frame for its first evaluations after a reset
+#define PS4_FG_WARMUP 3      // MetalFX gives the current frame or a wrong one for 2-3 evaluations after a reset (probe 12-26)
+#define PS4_FG_HOLD_S 2.0    // generation stays on until the frames have been fast this long
 #define PS4_FG_CUT_MS 250.0  // a longer gap (load, pause, menu stall) starts a new history
 #define PS4_FG_MAX_K 8       // above 8 refreshes per frame nothing is generated (loading screens)
 
@@ -78,7 +82,7 @@ static inline int ps4_fg_size(unsigned sw, unsigned sh, int lines, unsigned *w, 
 #ifndef PS4_FG_MEDIAN_FINEST
 #define PS4_FG_MEDIAN_FINEST 1 // 3 x 3 median of the finest level's vectors too
 #endif
-#define PS4_FG_FINEST_DEFAULT 1 // PS4_FRAMEGEN_FINEST=1|2 (test word): the finest level searched
+#define PS4_FG_FINEST_DEFAULT 2 // PS4_FRAMEGEN_FINEST=1|2 (test word): the finest level searched
 static inline void ps4_fg_level_size(unsigned w, unsigned h, int level, unsigned *lw, unsigned *lh) {
     unsigned x = w, y = h;
     for (int i = 0; i < level; i++) {
@@ -101,6 +105,31 @@ static inline void ps4_fg_level_search(int level, int *radius, int *window) {
     }
 }
 
+// On/off of generation with a hold (ps4_fg_words.min_ms starts it, PS4_FG_HOLD_S of fast frames ends it).
+typedef struct ps4_fg_mode {
+    int active;
+    double fast_s; // time of fast frames in a row while active
+} ps4_fg_mode;
+
+static inline int ps4_fg_mode_frame(ps4_fg_mode *m, const ps4_fg_words *w, double interval_s) {
+    if (!w->on || interval_s <= 0 || interval_s * 1000.0 > PS4_FG_CUT_MS) {
+        m->active = 0;
+        m->fast_s = 0;
+        return 0;
+    }
+    if (interval_s * 1000.0 + 0.5 >= w->min_ms) {
+        m->active = 1;
+        m->fast_s = 0;
+    } else if (m->active) {
+        m->fast_s += interval_s;
+        if (m->fast_s >= PS4_FG_HOLD_S) {
+            m->active = 0;
+            m->fast_s = 0;
+        }
+    }
+    return m->active;
+}
+
 // The presentation plan of one real frame.
 typedef struct ps4_fg_plan {
     int generate;       // 1: show a generated frame before this one
@@ -111,10 +140,9 @@ typedef struct ps4_fg_plan {
 } ps4_fg_plan;
 
 // interval_s: this frame's flip interval (render stamp minus the previous one; <= 0 = unknown/first);
-// refresh_s: the display's refresh interval (0 = 1/60); paced_min_s: what the presenter's pacing
-// would give the frame without frame generation.
-static inline ps4_fg_plan ps4_fg_plan_frame(const ps4_fg_words *w, double interval_s, double refresh_s,
-                                            double paced_min_s) {
+// refresh_s: the display's refresh interval (0 = 1/60); active: ps4_fg_mode_frame; paced_min_s: what
+// the presenter's pacing would give the frame without frame generation.
+static inline ps4_fg_plan ps4_fg_plan_frame(int active, double interval_s, double refresh_s, double paced_min_s) {
     ps4_fg_plan p = {0, 0, 0.0, paced_min_s, 0};
     if (refresh_s <= 0) refresh_s = 1.0 / 60.0;
     if (interval_s <= 0 || interval_s * 1000.0 > PS4_FG_CUT_MS) {
@@ -124,7 +152,7 @@ static inline ps4_fg_plan ps4_fg_plan_frame(const ps4_fg_words *w, double interv
     int k = (int)llround(interval_s / refresh_s);
     if (k < 1) k = 1;
     p.k = k;
-    if (!w->on || interval_s * 1000.0 + 0.5 < w->min_ms || k < 2 || k > PS4_FG_MAX_K) return p;
+    if (!active || k < 2 || k > PS4_FG_MAX_K) return p;
     p.generate = 1;
     const int first = k / 2, second = k - first;
     p.gen_min_s = first * refresh_s;
@@ -139,22 +167,29 @@ static inline ps4_fg_plan ps4_fg_plan_frame(const ps4_fg_words *w, double interv
 typedef struct ps4_fg_history {
     int frames;  // real frames in the ring since the last reset (0..2)
     int evals;   // evaluations since the last reset
+    int last;    // the previous frame was evaluated
 } ps4_fg_history;
 
 // A new real frame enters the ring (cut: a new history first). Returns 1 when the frame is to be
 // interpolated with the previous one: there is one and `want` (the plan generates). *reset tells the
-// interpolator to drop its history for this evaluation (its first since the cut). A frame that is
-// not interpolated keeps the ring and the interpolator's history as they are.
+// interpolator to drop its history: its first evaluation since the cut, or after a frame it did not
+// evaluate (its own history would be one frame behind).
 static inline int ps4_fg_history_frame(ps4_fg_history *h, int cut, int want, int *reset) {
     *reset = 0;
     if (cut) {
         h->frames = 0;
         h->evals = 0;
+        h->last = 0;
     }
     if (h->frames < 2) h->frames++;
-    if (h->frames < 2 || !want) return 0;
+    if (h->frames < 2 || !want) {
+        h->last = 0;
+        return 0;
+    }
+    if (!h->last) h->evals = 0;
     if (h->evals == 0) *reset = 1;
     h->evals++;
+    h->last = 1;
     return 1;
 }
 

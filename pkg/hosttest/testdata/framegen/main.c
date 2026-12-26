@@ -52,57 +52,69 @@ static void size(void) {
 }
 
 static void plan60(void) {
-    ps4_fg_words w = ps4_fg_parse("1", NULL, NULL, NULL);
     // 20 fps on 60 Hz: k = 3 -> generated after 1 refresh, real after 2 more
-    ps4_fg_plan p = ps4_fg_plan_frame(&w, 0.050, V60, 2 * V60);
+    ps4_fg_plan p = ps4_fg_plan_frame(1, 0.050, V60, 2 * V60);
     CHECK(p.generate && p.k == 3 && NEAR(p.gen_min_s, V60) && NEAR(p.real_min_s, 2 * V60) && !p.cut);
     // 15 fps: k = 4 -> 2 + 2 (30 shown, even)
-    p = ps4_fg_plan_frame(&w, 0.0667, V60, 2 * V60);
+    p = ps4_fg_plan_frame(1, 0.0667, V60, 2 * V60);
     CHECK(p.generate && p.k == 4 && NEAR(p.gen_min_s, 2 * V60) && NEAR(p.real_min_s, 2 * V60));
-    // jittered 20 fps (48 ms) still k = 3
-    p = ps4_fg_plan_frame(&w, 0.048, V60, 0);
-    CHECK(p.generate && p.k == 3);
-    // 30 fps: k = 2, under 45 ms -> shown as it is, the pacing's duration kept
-    p = ps4_fg_plan_frame(&w, 0.0333, V60, 2 * V60);
-    CHECK(!p.generate && p.k == 2 && NEAR(p.real_min_s, 2 * V60));
-    // off: never
-    ps4_fg_words off = ps4_fg_parse("0", NULL, NULL, NULL);
-    p = ps4_fg_plan_frame(&off, 0.050, V60, 2 * V60);
+    // 30 fps while active: k = 2 -> 1 + 1
+    p = ps4_fg_plan_frame(1, 0.0333, V60, 2 * V60);
+    CHECK(p.generate && p.k == 2 && NEAR(p.gen_min_s, V60) && NEAR(p.real_min_s, V60));
+    // a 60 fps frame: nothing between two refreshes
+    p = ps4_fg_plan_frame(1, 0.0167, V60, 0);
+    CHECK(!p.generate && p.k == 1);
+    // inactive: never, the pacing's duration kept
+    p = ps4_fg_plan_frame(0, 0.050, V60, 2 * V60);
     CHECK(!p.generate && NEAR(p.real_min_s, 2 * V60));
     // unknown refresh = 60 Hz
-    p = ps4_fg_plan_frame(&w, 0.050, 0, 0);
+    p = ps4_fg_plan_frame(1, 0.050, 0, 0);
     CHECK(p.generate && p.k == 3 && NEAR(p.gen_min_s, V60));
     // a 4-refresh flip-rate floor on a 3-refresh frame: the real frame waits for the rest
-    p = ps4_fg_plan_frame(&w, 0.050, V60, 4 * V60);
+    p = ps4_fg_plan_frame(1, 0.050, V60, 4 * V60);
     CHECK(p.generate && NEAR(p.gen_min_s + p.real_min_s, 4 * V60));
-    // min_ms lowered to 30: 30 fps frames are doubled to 60
-    ps4_fg_words w30 = ps4_fg_parse("1", NULL, "30", NULL);
-    p = ps4_fg_plan_frame(&w30, 0.0333, V60, 2 * V60);
-    CHECK(p.generate && p.k == 2 && NEAR(p.gen_min_s, V60) && NEAR(p.real_min_s, V60));
 }
 
 static void plan120(void) {
-    ps4_fg_words w = ps4_fg_parse("1", NULL, NULL, NULL);
     // 20 fps on ProMotion 120: k = 6 -> 3 + 3 (40 shown, even)
-    ps4_fg_plan p = ps4_fg_plan_frame(&w, 0.050, V120, 0);
+    ps4_fg_plan p = ps4_fg_plan_frame(1, 0.050, V120, 0);
     CHECK(p.generate && p.k == 6 && NEAR(p.gen_min_s, 3 * V120) && NEAR(p.real_min_s, 3 * V120));
     // 22 fps (45.5 ms): k = 5 -> 2 + 3
-    p = ps4_fg_plan_frame(&w, 0.0455, V120, 0);
+    p = ps4_fg_plan_frame(1, 0.0455, V120, 0);
     CHECK(p.generate && p.k == 5 && NEAR(p.gen_min_s, 2 * V120) && NEAR(p.real_min_s, 3 * V120));
 }
 
 static void cuts(void) {
-    ps4_fg_words w = ps4_fg_parse("1", NULL, NULL, NULL);
-    ps4_fg_plan p = ps4_fg_plan_frame(&w, 0, V60, V60); // first frame
+    ps4_fg_plan p = ps4_fg_plan_frame(1, 0, V60, V60); // first frame
     CHECK(p.cut && !p.generate && NEAR(p.real_min_s, V60));
-    p = ps4_fg_plan_frame(&w, 0.300, V60, 0); // a load stall
+    p = ps4_fg_plan_frame(1, 0.300, V60, 0); // a load stall
     CHECK(p.cut && !p.generate);
-    p = ps4_fg_plan_frame(&w, 0.200, V60, 0); // 12 refreshes: no cut, but nothing generated
+    p = ps4_fg_plan_frame(1, 0.200, V60, 0); // 12 refreshes: no cut, but nothing generated
     CHECK(!p.cut && !p.generate && p.k == 12);
 }
 
+static void mode(void) {
+    ps4_fg_words w = ps4_fg_parse("1", NULL, NULL, NULL);
+    ps4_fg_mode m = {0, 0};
+    CHECK(!ps4_fg_mode_frame(&m, &w, 0.0333)); // 30 fps: not needed
+    CHECK(ps4_fg_mode_frame(&m, &w, 0.050));   // a slow frame starts it
+    for (int i = 0; i < 59; i++) CHECK(ps4_fg_mode_frame(&m, &w, 0.0333)); // held through < 2 s of fast frames
+    CHECK(ps4_fg_mode_frame(&m, &w, 0.0333));  // 1.998 s
+    CHECK(!ps4_fg_mode_frame(&m, &w, 0.0333)); // 2 s of fast frames end it
+    CHECK(ps4_fg_mode_frame(&m, &w, 0.0455));  // 45.5 ms >= 45
+    CHECK(!ps4_fg_mode_frame(&m, &w, 0.300));  // a stall ends it at once
+    CHECK(ps4_fg_mode_frame(&m, &w, 0.060));
+    CHECK(!ps4_fg_mode_frame(&m, &w, 0));      // unknown interval (first frame) too
+    ps4_fg_words off = ps4_fg_parse("0", NULL, NULL, NULL);
+    ps4_fg_mode m2 = {0, 0};
+    CHECK(!ps4_fg_mode_frame(&m2, &off, 0.080));
+    ps4_fg_words w30 = ps4_fg_parse("1", NULL, "30", NULL);
+    ps4_fg_mode m3 = {0, 0};
+    CHECK(ps4_fg_mode_frame(&m3, &w30, 0.0333)); // MIN_MS=30: 30 fps frames start it
+}
+
 static void history(void) {
-    ps4_fg_history h = {0, 0};
+    ps4_fg_history h = {0, 0, 0};
     int reset;
     CHECK(!ps4_fg_history_frame(&h, 1, 1, &reset) && !reset); // first frame: nothing before it
     CHECK(ps4_fg_history_frame(&h, 0, 1, &reset) && reset);   // first evaluation resets the interpolator
@@ -110,14 +122,19 @@ static void history(void) {
     CHECK(ps4_fg_history_frame(&h, 0, 1, &reset) && !reset);
     CHECK(ps4_fg_history_frame(&h, 0, 1, &reset) && !reset);
     CHECK(!ps4_fg_history_showable(&h)); // 3 warm-up evaluations
-    CHECK(!ps4_fg_history_frame(&h, 0, 0, &reset) && !reset); // a fast frame: ring only, history kept
     CHECK(ps4_fg_history_frame(&h, 0, 1, &reset) && !reset);
     CHECK(ps4_fg_history_showable(&h));
+    // a frame not evaluated: the next evaluation resets (MetalFX's own history would be a frame behind)
+    CHECK(!ps4_fg_history_frame(&h, 0, 0, &reset) && !reset);
+    CHECK(ps4_fg_history_frame(&h, 0, 1, &reset) && reset && !ps4_fg_history_showable(&h));
+    CHECK(ps4_fg_history_frame(&h, 0, 1, &reset) && !reset && !ps4_fg_history_showable(&h));
+    CHECK(ps4_fg_history_frame(&h, 0, 1, &reset) && !reset && !ps4_fg_history_showable(&h));
+    CHECK(ps4_fg_history_frame(&h, 0, 1, &reset) && !reset && ps4_fg_history_showable(&h));
     // a cut starts over: no previous frame, then a reset and the warm-up again
     CHECK(!ps4_fg_history_frame(&h, 1, 1, &reset));
     CHECK(ps4_fg_history_frame(&h, 0, 1, &reset) && reset && !ps4_fg_history_showable(&h));
     // fast frames only after a cut: never an evaluation, never a reset
-    ps4_fg_history f = {0, 0};
+    ps4_fg_history f = {0, 0, 0};
     for (int i = 0; i < 5; i++) CHECK(!ps4_fg_history_frame(&f, i == 0, 0, &reset) && !reset);
     CHECK(f.evals == 0 && f.frames == 2);
 }
@@ -163,6 +180,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "plan-60hz")) plan60();
     else if (!strcmp(c, "plan-120hz")) plan120();
     else if (!strcmp(c, "cuts")) cuts();
+    else if (!strcmp(c, "mode")) mode();
     else if (!strcmp(c, "history")) history();
     else if (!strcmp(c, "line")) line();
     else if (!strcmp(c, "dump")) dump();

@@ -150,6 +150,33 @@ static void pan_case(PS4FrameGen *g, float dx, float dy, bool check_quality) {
     free(M);
 }
 
+
+// MetalFX keeps its own history: after a frame it did not evaluate, an evaluation without a reset makes a
+// wrong picture (probe 12-26). With ps4_fg_history (reset after a skip, 2 warm-up evaluations hidden) every
+// picture that would be shown is close to the true middle frame.
+static void skip_case(void) {
+    PS4FrameGen *g = [PS4FrameGen frameGenWithDevice:dev lines:720 why:NULL];
+    PS4FrameGen *tg = [PS4FrameGen frameGenWithDevice:dev lines:720 why:NULL];
+    const char *pat = "11111011011111";
+    ps4_fg_history h = {0, 0, 0};
+    int shown = 0;
+    for (int i = 0; pat[i]; i++) {
+        int reset = 0;
+        const int ev = ps4_fg_history_frame(&h, i == 0, pat[i] == '1', &reset);
+        id<MTLTexture> gen = step(g, upload(1920, 1080, 12.0f * i, 0), i == 0, ev, reset);
+        if (!gen || !ps4_fg_history_showable(&h)) continue;
+        step(tg, upload(1920, 1080, 12.0f * i - 6.0f, 0), true, true, false);
+        uint8_t *G = download(gen, 4), *T = download(tg.current, 4);
+        const double p = psnr(G, T, 1280, 720);
+        printf("skip pattern frame %d: generated vs middle %.1f dB\n", i, p);
+        CHECK(p > 35.0);
+        shown++;
+        free(G);
+        free(T);
+    }
+    CHECK(shown == 3); // frames 4 | 12 13 (each reset: 3 warm-up evaluations hidden)
+}
+
 int main(void) {
     @autoreleasepool {
         dev = MTLCreateSystemDefaultDevice();
@@ -168,6 +195,7 @@ int main(void) {
         pan_case(g, 18, 9, true);
         pan_case(g, 40, 0, false); // larger than the finer levels' reach: found by the coarse level
         pan_case(g, 0, 0, false);  // a still picture: zero motion
+        skip_case();
         // interpolate:false: ring only (the frame becomes the previous one), nothing generated
         id<MTLTexture> b = upload(1920, 1080, 6, 0);
         CHECK(step(g, b, false, false, false) == nil);

@@ -1724,6 +1724,7 @@ static struct {
     ps4_fg_words w;
     PS4FrameGen *gen;
     ps4_fg_history hist;
+    ps4_fg_mode mode;
     uint64_t last_render_ns;
     pthread_mutex_t mu; // iv: GPU samples arrive on Metal's completion threads
     ps4_fg_interval iv;
@@ -1753,8 +1754,8 @@ static bool fg_active(void) {
         g_fg.dump_on = ps4_fg_dump_parse(getenv("PS4_FRAMEGEN_DUMP"), g_fg.dump_dir, sizeof g_fg.dump_dir,
                                          &g_fg.dump_skip, &g_fg.dump_left);
         fprintf(stderr,
-                "[framegen] on: %d lines, real frames of %.0f ms and more get one generated frame before them (MetalFX "
-                "frame interpolation, estimated motion, flat depth)%s\n",
+                "[framegen] on: %d lines; from the first real frame of %.0f ms (until 2 s of faster ones) every frame "
+                "gets one generated frame before it (MetalFX frame interpolation, estimated motion, flat depth)%s\n",
                 g_fg.w.lines, g_fg.w.min_ms, g_fg.dump_on ? "; dumps on" : "");
     });
     return g_fg.gen != nil;
@@ -1818,7 +1819,8 @@ static void present_slot_fg(int s, id<CAMetalDrawable> drawable, id<MTLCommandBu
     const double interval = (g_fg.last_render_ns && rn > g_fg.last_render_ns) ? (double)(rn - g_fg.last_render_ns) / 1e9 : 0;
     g_fg.last_render_ns = rn;
     const uint64_t hz = atomic_load(&g_pr.display_hz);
-    const ps4_fg_plan plan = ps4_fg_plan_frame(&g_fg.w, interval, hz ? 1.0 / (double)hz : 0, min_duration);
+    const int active = ps4_fg_mode_frame(&g_fg.mode, &g_fg.w, interval);
+    const ps4_fg_plan plan = ps4_fg_plan_frame(active, interval, hz ? 1.0 / (double)hz : 0, min_duration);
     int reset = 0;
     const int eval = ps4_fg_history_frame(&g_fg.hist, plan.cut, plan.generate, &reset);
     id<MTLTexture> gen = [g_fg.gen encode:cb
