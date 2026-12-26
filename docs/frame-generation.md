@@ -33,6 +33,16 @@ What it costs: one extra picture's latency for a slow frame (the real frame wait
 refreshes behind the generated one), the GPU time of the motion search and the interpolation per real
 frame while on, and about 55 MiB of GPU memory at 720 lines (33 MiB at 540).
 
+## Measured (M2 8 GB, 8 GB mode, 60 Hz display, 170 s route runs, 12-26)
+
+| title | real fps in play, off -> on | shown/s on | GPU ms per generated frame (720 / 540 lines) |
+|---|---|---|---|
+| Spider-Man | 18-27 -> 17-28 (no loss) | 42-54 | 8.5-8.9 / 5.1-5.8 |
+| Shadow of the Colossus | 18.2 -> 17.0 (720) / 17.4 (540) | 34-35 | 6.4-6.6 / 4.1 |
+
+The GPU time is measured on the presenter's queue next to the game's work, so it is longer than the
+idle-GPU cost (M2: 5.5 ms at 720 lines, 4.0 at 540). Memory: 42-87 MiB counted by the device.
+
 ## Settings
 
 | Variable | Use |
