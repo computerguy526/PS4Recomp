@@ -1201,6 +1201,51 @@ static bool present_dump_due(char *dir, size_t dir_sz, long *n) {
     return true;
 }
 
+// PS4_PRESENT_TRACE=<file> (test word): one line per present: "<seq> <kind> <submit ms> <min ms> <gpu end ms>
+// <presented ms> <dump n>" (kind R real, G generated; presented 0 = the display gave no time, e.g. headless;
+// dump n = its PS4_PRESENT_DUMP index or -1). Pacing of the presented stream incl. generated frames.
+static int g_present_kind = 'R'; // set by the frame generation path around its generated present
+static void present_trace(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, double min_duration, long dump_n) {
+    static FILE *fp;
+    static int init;
+    static uint64_t seq;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("PS4_PRESENT_TRACE");
+        if (e && *e) fp = fopen(e, "w");
+    }
+    if (!fp) return;
+    const uint64_t n = seq++;
+    const int kind = g_present_kind;
+    const double submit = CACurrentMediaTime();
+    __block double gpu_end = 0;
+    __block int parts = 0;
+    void (^emit)(double) = ^(double shown) {
+        pthread_mutex_lock(&mu);
+        fprintf(fp, "%llu %c %.3f %.3f %.3f %.3f %ld\n", (unsigned long long)n, kind, submit * 1000.0, min_duration * 1000.0,
+                gpu_end * 1000.0, shown * 1000.0, dump_n);
+        fflush(fp);
+        pthread_mutex_unlock(&mu);
+    };
+    __block double shown_t = -1;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        pthread_mutex_lock(&mu);
+        gpu_end = done.GPUEndTime;
+        const bool last = ++parts == 2;
+        const double st = shown_t;
+        pthread_mutex_unlock(&mu);
+        if (last) emit(st);
+    }];
+    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+        pthread_mutex_lock(&mu);
+        shown_t = d.presentedTime;
+        const bool last = ++parts == 2;
+        pthread_mutex_unlock(&mu);
+        if (last) emit(d.presentedTime);
+    }];
+}
+
 // Presenter thread: encodes the presentation of `src` into `cb`: the frame (MetalFX-upscaled if
 // enabled) is copied into the window's drawable, which is presented when `cb` has executed, at
 // least `min_duration` seconds after the previous frame appeared (0 = next refresh). shot_idx
@@ -1263,12 +1308,14 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
         id<MTLRenderPipelineState> present_pso = drawable ? (gamma_pso ? gamma_pso : gamma_pipeline(true)) : nil;
         if (drawable && !present_pso) drawable = nil;
         NSUInteger ox = 0, oy = 0;
+        long trace_dn = -1;
         if (drawable && ds) {
             const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
             char ddir[512];
             long dn = 0;
             id<MTLTexture> dd = nil;
             if (present_dump_due(ddir, sizeof ddir, &dn)) {
+                trace_dn = dn;
                 MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                               width:tw
                                                                                              height:th
@@ -1349,6 +1396,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
             char ddir[512];
             long dn = 0;
             if (present_dump_due(ddir, sizeof ddir, &dn) && img.pixelFormat == MTLPixelFormatBGRA8Unorm) {
+                trace_dn = dn;
                 MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                               width:iw
                                                                                              height:ih
@@ -1405,6 +1453,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
             }
         }
         if (drawable) {
+            present_trace(cb, drawable, min_duration, trace_dn);
             if (min_duration > 0)
                 [cb presentDrawable:drawable afterMinimumDuration:min_duration];
             else
@@ -1725,6 +1774,7 @@ static struct {
     PS4FrameGen *gen;
     ps4_fg_history hist;
     ps4_fg_mode mode;
+    ps4_fg_clock clock; // ps4_fg_plan_target: when the last picture is shown (estimate)
     uint64_t last_render_ns;
     pthread_mutex_t mu; // iv: GPU samples arrive on Metal's completion threads
     ps4_fg_interval iv;
@@ -1740,6 +1790,7 @@ static bool fg_active(void) {
     dispatch_once(&g_fg.once, ^{
         g_fg.w = ps4_fg_parse(getenv("PS4_FRAMEGEN"), getenv("PS4_FRAMEGEN_LINES"), getenv("PS4_FRAMEGEN_MIN_MS"),
                               getenv("PS4_FRAMEGEN_LOG"));
+        ps4_fg_parse_target(&g_fg.w, getenv("PS4_FRAMEGEN_TARGET"), getenv("PS4_FRAMEGEN_MIN_MS"));
         if (!g_fg.w.on) return;
         if (g_pr.mode != PS4_PRESENT_VSYNC) {
             fprintf(stderr, "[framegen] PS4_FRAMEGEN=1 needs PS4_PRESENT_MODE=vsync; off\n");
@@ -1753,10 +1804,17 @@ static bool fg_active(void) {
         }
         g_fg.dump_on = ps4_fg_dump_parse(getenv("PS4_FRAMEGEN_DUMP"), g_fg.dump_dir, sizeof g_fg.dump_dir,
                                          &g_fg.dump_skip, &g_fg.dump_left);
-        fprintf(stderr,
-                "[framegen] on: %d lines; from the first real frame of %.0f ms (until 2 s of faster ones) every frame "
-                "gets one generated frame before it (MetalFX frame interpolation, estimated motion, flat depth)%s\n",
-                g_fg.w.lines, g_fg.w.min_ms, g_fg.dump_on ? "; dumps on" : "");
+        if (g_fg.w.target)
+            fprintf(stderr,
+                    "[framegen] on: %d lines, locked at %d shown/s; from the first real frame of %.0f ms (until 2 s of "
+                    "faster ones) a generated frame fills only a period no real frame reached (MetalFX frame "
+                    "interpolation, estimated motion, flat depth)%s\n",
+                    g_fg.w.lines, g_fg.w.target, g_fg.w.min_ms, g_fg.dump_on ? "; dumps on" : "");
+        else
+            fprintf(stderr,
+                    "[framegen] on: %d lines; from the first real frame of %.0f ms (until 2 s of faster ones) every frame "
+                    "gets one generated frame before it (MetalFX frame interpolation, estimated motion, flat depth)%s\n",
+                    g_fg.w.lines, g_fg.w.min_ms, g_fg.dump_on ? "; dumps on" : "");
     });
     return g_fg.gen != nil;
 }
@@ -1820,7 +1878,11 @@ static void present_slot_fg(int s, id<CAMetalDrawable> drawable, id<MTLCommandBu
     g_fg.last_render_ns = rn;
     const uint64_t hz = atomic_load(&g_pr.display_hz);
     const int active = ps4_fg_mode_frame(&g_fg.mode, &g_fg.w, interval);
-    const ps4_fg_plan plan = ps4_fg_plan_frame(active, interval, hz ? 1.0 / (double)hz : 0, min_duration);
+    const double refresh = hz ? 1.0 / (double)hz : 0;
+    const ps4_fg_plan plan = g_fg.w.target
+                                 ? ps4_fg_plan_target(active, interval, CACurrentMediaTime(), refresh, g_fg.w.target,
+                                                      min_duration, &g_fg.clock)
+                                 : ps4_fg_plan_frame(active, interval, refresh, min_duration);
     int reset = 0;
     const int eval = ps4_fg_history_frame(&g_fg.hist, plan.cut, plan.evaluate, &reset);
     id<MTLTexture> gen = [g_fg.gen encode:cb
@@ -1851,7 +1913,9 @@ static void present_slot_fg(int s, id<CAMetalDrawable> drawable, id<MTLCommandBu
                 pthread_mutex_unlock(&g_fg.mu);
             }];
         }
+        g_present_kind = 'G';
         present_encode(cb, gen, -1, plan.gen_min_s, drawable);
+        g_present_kind = 'R';
         [cb commit];
         presented_one();
         // the real frame on the next drawable, after the generated one

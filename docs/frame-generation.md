@@ -49,7 +49,9 @@ idle-GPU cost (M2: 5.5 ms at 720 lines, 4.0 at 540). Memory: 42-87 MiB counted b
 |---|---|
 | `PS4_FRAMEGEN=1` | Turns it on (default off). Needs macOS 26 and `PS4_PRESENT_MODE=vsync` (the default). |
 | `PS4_FRAMEGEN_LINES=n` | Working height, 360..1080 (default 720). The generated picture has this height. |
-| `PS4_FRAMEGEN_MIN_MS=ms` | A real frame this long or longer turns generation on (default 45). 30 also turns it on at 30 fps. |
+| `PS4_FRAMEGEN_TARGET=fps` | Locked shown rate (default 30; 0 = the free mode: a generated frame in every slow frame's refreshes). With a target the display gets one picture per target period (33.3 ms at 30): the real frame whenever it can make its period, a generated frame only for a period the next real frame would miss (estimated from the expected frame interval). Never more pictures than the target, no two pictures closer than a period; real frames at the target rate get nothing added. Pictures are up to one period later than without generation. |
+| `PS4_FRAMEGEN_MIN_MS=ms` | A real frame this long or longer turns generation on (default 45; with a target 1.05 periods = 35 ms at 30). |
+| `PS4_PRESENT_TRACE=file` | Test word: one line per present (real/generated, submit, minimum duration, GPU end, presented time, `PS4_PRESENT_DUMP` index), for the pacing of the shown stream. |
 | `PS4_FRAMEGEN_LOG=0` | No `[framegen]` line every 10 s. |
 | `PS4_FRAMEGEN_DUMP=dir:skip:count` | Test word: previous, generated and current picture of `count` generations after `skip` s (raw BGRA). |
 

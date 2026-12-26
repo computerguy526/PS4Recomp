@@ -16,7 +16,13 @@
 // Words (read once):
 //   PS4_FRAMEGEN=0|1               off (default) | on
 //   PS4_FRAMEGEN_LINES=<n>         working height (default 720; 360..1080); the generated frame has it
-//   PS4_FRAMEGEN_MIN_MS=<ms>       shortest real frame interval that gets a generated frame (default 45)
+//   PS4_FRAMEGEN_MIN_MS=<ms>       shortest real frame interval that starts generation (default 45; with a
+//                                  target 1.05 target periods = 35 ms at 30)
+//   PS4_FRAMEGEN_TARGET=<fps>      locked presented rate (default 30; 0 = every refresh a slow frame spans,
+//                                  the 12-26 mode). With a target the display gets one picture per target
+//                                  period (33.3 ms at 30): the real frame when it is due, a generated frame
+//                                  only in a period no real frame would reach (ps4_fg_plan_target); real frames
+//                                  at the target rate get nothing added
 //   PS4_FRAMEGEN_DUMP=<dir>:<skip s>:<count>  test word: the previous, generated and current frame of
 //                                  `count` generations after `skip` s as raw BGRA (fg_<n>_{a,g,b}_WxH.raw)
 //   PS4_FRAMEGEN_LOG=0             no 10 s line
@@ -35,6 +41,7 @@ typedef struct ps4_fg_words {
     int lines;     // working height
     double min_ms; // shortest real interval that gets a generated frame
     bool log;      // the 10 s line
+    int target;    // locked presented fps (0 = free: every refresh a slow frame spans)
 } ps4_fg_words;
 
 #define PS4_FG_LINES_DEFAULT 720
@@ -43,10 +50,13 @@ typedef struct ps4_fg_words {
 #define PS4_FG_HOLD_S 2.0    // generation stays on until the frames have been fast this long
 #define PS4_FG_CUT_MS 250.0  // a longer gap (load, pause, menu stall) starts a new history
 #define PS4_FG_MAX_K 8       // above 8 refreshes per frame nothing is generated (loading screens)
+#define PS4_FG_TARGET_DEFAULT 30
+#define PS4_FG_SLOT_SNAP 0.05 // a period counts as empty when the next real frame is due > 0.05 P after it
+#define PS4_FG_EMA 0.25       // weight of the newest interval in the expected one (flip jitter averages out)
 
 // Parses the words; unknown values fall back to the default (off for PS4_FRAMEGEN).
 static inline ps4_fg_words ps4_fg_parse(const char *on, const char *lines, const char *min_ms, const char *log) {
-    ps4_fg_words w = {0, PS4_FG_LINES_DEFAULT, PS4_FG_MIN_MS_DEFAULT, true};
+    ps4_fg_words w = {0, PS4_FG_LINES_DEFAULT, PS4_FG_MIN_MS_DEFAULT, true, 0};
     w.on = (on && !strcmp(on, "1")) ? 1 : 0;
     if (lines && *lines) {
         char *end = NULL;
@@ -60,6 +70,25 @@ static inline ps4_fg_words ps4_fg_parse(const char *on, const char *lines, const
     }
     if (log && !strcmp(log, "0")) w.log = false;
     return w;
+}
+
+// PS4_FRAMEGEN_TARGET (default 30, 0 = free, 10..120) on top of ps4_fg_parse; with a target and no valid
+// PS4_FRAMEGEN_MIN_MS of its own, generation starts at 1.05 target periods (35 ms at 30).
+static inline void ps4_fg_parse_target(ps4_fg_words *w, const char *target, const char *min_ms) {
+    w->target = PS4_FG_TARGET_DEFAULT;
+    if (target && *target) {
+        char *end = NULL;
+        const long v = strtol(target, &end, 10);
+        if (end && !*end && (v == 0 || (v >= 10 && v <= 120))) w->target = (int)v;
+    }
+    if (!w->target) return;
+    int own = 0;
+    if (min_ms && *min_ms) {
+        char *end = NULL;
+        const double v = strtod(min_ms, &end);
+        own = end && !*end && v >= 0 && v <= 1000;
+    }
+    if (!own) w->min_ms = 1.05 * 1000.0 / w->target;
 }
 
 // The working size for a picture of sw x sh: its aspect at `lines` lines (never larger than the
@@ -162,6 +191,66 @@ static inline ps4_fg_plan ps4_fg_plan_frame(int active, double interval_s, doubl
     p.real_min_s = second * refresh_s;
     // the frame as a whole is never shown sooner than the pacing allows (a flip-rate cap)
     if (paced_min_s > p.gen_min_s + p.real_min_s) p.real_min_s = paced_min_s - p.gen_min_s;
+    return p;
+}
+
+// Locked presented rate (ps4_fg_words.target): the display gets at most one picture per target period
+// P (the period rounded to whole refreshes: 2 at 60 Hz, 4 at 120), each real frame at least P after the
+// previous picture (never above the target, no 2-picture bursts). The presenter's own estimate of when
+// its last picture is shown (`clock`) says whether the display would go without a picture: if the real
+// frame alone (at max(last + P, now)) would leave a period empty before the next real frame is due
+// (now + the expected interval, a running average so a capped title's flip jitter does not count),
+// a generated frame takes the earlier period and the real frame the next, P later. Real frames at the
+// target rate never leave a period empty and get nothing added; at 20 fps every second real frame
+// gets one (R G R R G R ...: 33.3 ms throughout), at 25 fps every fifth.
+typedef struct ps4_fg_clock {
+    double last; // estimated display time of the last picture (s, presenter clock), 0 = unknown
+    double ema;  // expected real frame interval (s), 0 = none yet
+} ps4_fg_clock;
+
+static inline double ps4_fg_target_period(double refresh_s, int target) {
+    if (refresh_s <= 0) refresh_s = 1.0 / 60.0;
+    if (target <= 0) target = PS4_FG_TARGET_DEFAULT;
+    int pr = (int)llround(1.0 / (target * refresh_s));
+    if (pr < 1) pr = 1;
+    return pr * refresh_s;
+}
+
+// now_s: when the real frame reached the presenter (same clock as clock->last).
+static inline ps4_fg_plan ps4_fg_plan_target(int active, double interval_s, double now_s, double refresh_s, int target,
+                                             double paced_min_s, ps4_fg_clock *clock) {
+    ps4_fg_plan p = {0, 0, 0, 0.0, paced_min_s, 0};
+    if (refresh_s <= 0) refresh_s = 1.0 / 60.0;
+    const double P = ps4_fg_target_period(refresh_s, target);
+    const double L = clock->last;
+    if (interval_s <= 0 || interval_s * 1000.0 > PS4_FG_CUT_MS) {
+        p.cut = 1;
+        clock->last = now_s;
+        clock->ema = 0;
+        return p;
+    }
+    clock->ema = clock->ema > 0 ? clock->ema + PS4_FG_EMA * (interval_s - clock->ema) : interval_s;
+    int k = (int)llround(interval_s / refresh_s);
+    if (k < 1) k = 1;
+    p.k = k;
+    if (!active) {
+        clock->last = (L > 0 && L + paced_min_s > now_s) ? L + paced_min_s : now_s;
+        return p;
+    }
+    p.evaluate = k <= PS4_FG_MAX_K; // every frame while on: MetalFX's history stays whole
+    // the earliest period this frame can take; the next real frame is due at now + the expected interval
+    // and reaches the screen up to a refresh later (the presenter does not know the refresh phase)
+    const double first = (L > 0 && L + P > now_s) ? L + P : now_s;
+    const double next_shown = now_s + clock->ema + refresh_s;
+    if (p.evaluate && next_shown > first + P + PS4_FG_SLOT_SNAP * P) {
+        p.generate = 1;
+        p.gen_min_s = P;
+        p.real_min_s = P;
+        clock->last = first + P;
+        return p;
+    }
+    if (p.real_min_s < P) p.real_min_s = P;
+    clock->last = (L > 0 && L + p.real_min_s > now_s) ? L + p.real_min_s : now_s;
     return p;
 }
 

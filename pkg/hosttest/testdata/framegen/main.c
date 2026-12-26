@@ -115,6 +115,153 @@ static void mode(void) {
     CHECK(ps4_fg_mode_frame(&m3, &w30, 0.0333)); // MIN_MS=30: 30 fps frames start it
 }
 
+// Locked presented rate: simulates the presenter's chain of afterMinimumDuration presents on a display of
+// refresh v (each picture shown at the first refresh >= max(arrival, previous + its minimum)) for a stream of
+// real frame intervals, and returns the shown intervals (ms) and the generated count.
+typedef struct sim {
+    double iv_ms[4096];
+    int n, gen, real;
+} sim;
+
+static void simulate_at(const double *frame_ms, int frames, double v, int target, double start, sim *out) {
+    ps4_fg_words w = ps4_fg_parse("1", NULL, NULL, NULL);
+    char t[8];
+    snprintf(t, sizeof t, "%d", target);
+    ps4_fg_parse_target(&w, t, NULL);
+    ps4_fg_mode m = {0, 0};
+    ps4_fg_history h = {0, 0, 0};
+    ps4_fg_clock ck = {0, 0};
+    double arrive = start, last_shown = -1;
+    memset(out, 0, sizeof *out);
+    for (int i = 0; i < frames; i++) {
+        const double iv = i ? frame_ms[i] / 1000.0 : 0;
+        arrive += iv;
+        const int active = ps4_fg_mode_frame(&m, &w, iv);
+        const ps4_fg_plan p = ps4_fg_plan_target(active, iv, arrive, v, w.target, 2 * V60, &ck);
+        int reset;
+        const int eval = ps4_fg_history_frame(&h, p.cut, p.evaluate, &reset);
+        const int show_gen = eval && p.generate && ps4_fg_history_showable(&h);
+        double mins[2];
+        int pics = 0;
+        if (show_gen) mins[pics++] = p.gen_min_s;
+        mins[pics++] = show_gen ? p.real_min_s : (p.cut ? 2 * V60 : p.real_min_s);
+        for (int j = 0; j < pics; j++) {
+            double at = arrive;
+            if (last_shown >= 0 && last_shown + mins[j] > at) at = last_shown + mins[j];
+            at = ceil(at / v - 1e-6) * v; // next refresh
+            if (last_shown >= 0 && out->n < 4096) out->iv_ms[out->n++] = (at - last_shown) * 1000.0;
+            last_shown = at;
+        }
+        out->gen += show_gen;
+        out->real++;
+    }
+}
+
+static void simulate(const double *frame_ms, int frames, double v, int target, sim *out) {
+    simulate_at(frame_ms, frames, v, target, 1.0, out);
+}
+
+static int count_under(const sim *s, int from, double ms) {
+    int c = 0;
+    for (int i = from; i < s->n; i++) c += s->iv_ms[i] < ms;
+    return c;
+}
+
+static void target(void) {
+    ps4_fg_words w = ps4_fg_parse("1", NULL, NULL, NULL);
+    ps4_fg_parse_target(&w, NULL, NULL);
+    CHECK(w.target == 30 && fabs(w.min_ms - 35.0) < 0.01); // default: locked at 30, starts at 1.05 periods
+    w = ps4_fg_parse("1", NULL, "45", NULL);
+    ps4_fg_parse_target(&w, "30", "45");
+    CHECK(w.target == 30 && NEAR(w.min_ms, 45.0)); // its own MIN_MS is kept
+    w = ps4_fg_parse("1", NULL, NULL, NULL);
+    ps4_fg_parse_target(&w, "0", NULL);
+    CHECK(w.target == 0 && NEAR(w.min_ms, 45.0)); // free mode: the 12-26 behaviour
+    ps4_fg_parse_target(&w, "5", NULL);
+    CHECK(w.target == 30); // out of range -> default
+    ps4_fg_parse_target(&w, "60", NULL);
+    CHECK(w.target == 60 && fabs(w.min_ms - 17.5) < 0.01);
+
+    // single frames, 60 Hz, P = 2 refreshes
+    ps4_fg_clock ck = {1.0333, 0}; // a picture already queued for now: the real frame takes the next period
+    ps4_fg_plan p = ps4_fg_plan_target(1, 0.0333, 1.0333, V60, 30, 2 * V60, &ck);
+    CHECK(!p.generate && p.evaluate && NEAR(p.real_min_s, 2 * V60) && fabs(ck.last - 1.0667) < 1e-3);
+    ck.last = 1.0, ck.ema = 0;
+    p = ps4_fg_plan_target(1, 0.0667, 1.0667, V60, 30, 2 * V60, &ck); // 15 fps: one generated, 2 + 2 refreshes
+    CHECK(p.generate && NEAR(p.gen_min_s, 2 * V60) && NEAR(p.real_min_s, 2 * V60) && fabs(ck.last - 1.1) < 1e-3);
+    ck.last = 1.0, ck.ema = 0;
+    p = ps4_fg_plan_target(1, 0.050, 1.050, V60, 30, 2 * V60, &ck); // 20 fps, display idle: generated now, real next
+    CHECK(p.generate && fabs(ck.last - 1.0833) < 1e-3);
+    ck.last = 1.0, ck.ema = 0;
+    p = ps4_fg_plan_target(1, 0.0167, 1.0167, V60, 30, 0, &ck); // an early real frame: shown, a period after the last
+    CHECK(!p.generate && NEAR(p.real_min_s, 2 * V60) && fabs(ck.last - 1.0333) < 1e-3);
+    ck.last = 1.0, ck.ema = 0;
+    p = ps4_fg_plan_target(0, 0.050, 1.05, V60, 30, 2 * V60, &ck); // inactive: nothing, clock still kept
+    CHECK(!p.generate && !p.evaluate && NEAR(p.real_min_s, 2 * V60) && fabs(ck.last - 1.05) < 1e-3);
+    p = ps4_fg_plan_target(1, 0.300, 1.35, V60, 30, 2 * V60, &ck); // stall: cut, clock restarts at now
+    CHECK(p.cut && !p.generate && NEAR(ck.last, 1.35));
+    ck.last = 1.0333, ck.ema = 0;
+    p = ps4_fg_plan_target(1, 0.0333, 1.0333, V120, 30, 0, &ck); // ProMotion: P = 4 refreshes
+    CHECK(!p.generate && NEAR(p.real_min_s, 4 * V120));
+    CHECK(NEAR(ps4_fg_target_period(V120, 30), 4 * V120) && NEAR(ps4_fg_target_period(0, 30), 2 * V60));
+    ck.last = 1.0, ck.ema = 0;
+    p = ps4_fg_plan_target(1, 0.100, 1.1, V60, 30, 2 * V60, &ck); // 10 fps: one generated (one per real at most)
+    CHECK(p.generate && NEAR(p.gen_min_s, 2 * V60) && NEAR(p.real_min_s, 2 * V60));
+
+    // streams through the simulated display: shown intervals never under 33.3 ms (no bursts, never > 30),
+    // the steady state exactly 33.3 for real rates 15-30, nothing added at >= 30 real
+    static double fr[600];
+    sim s;
+    const double rates[] = {15.0, 17.0, 20.0, 22.0, 25.0, 28.0};
+    for (int r = 0; r < 6; r++) {
+        for (int i = 0; i < 600; i++) fr[i] = 1000.0 / rates[r];
+        simulate(fr, 600, V60, 30, &s);
+        CHECK(count_under(&s, 0, 33.0) == 0);
+        int off = 0;
+        for (int i = 40; i < s.n; i++) off += fabs(s.iv_ms[i] - 33.333) > 0.5;
+        CHECK(off == 0); // locked, even
+        const double shown_s = 600 / rates[r];
+        const double gen_rate = s.gen / shown_s;
+        CHECK(fabs(gen_rate - (30.0 - rates[r])) < 1.0); // generated = only what the real rate misses
+        simulate(fr, 600, V120, 30, &s);
+        CHECK(count_under(&s, 0, 33.0) == 0);
+        simulate_at(fr, 600, V60, 30, 1.0071, &s); // frames off the refresh phase
+        off = 0;
+        for (int i = 40; i < s.n; i++) off += fabs(s.iv_ms[i] - 33.333) > 0.5;
+        CHECK(off == 0 && count_under(&s, 0, 33.0) == 0);
+    }
+    // 22 fps with +-4 ms of noise: still never under a period, and at most a few 50 ms intervals
+    unsigned seed = 12345;
+    for (int i = 0; i < 600; i++) {
+        seed = seed * 1103515245u + 12345u;
+        fr[i] = 45.45 + ((double)((seed >> 16) % 801) / 100.0 - 4.0);
+    }
+    simulate(fr, 600, V60, 30, &s);
+    {
+        int off = 0;
+        for (int i = 40; i < s.n; i++) off += fabs(s.iv_ms[i] - 33.333) > 0.5;
+        CHECK(count_under(&s, 0, 33.0) == 0 && off <= 10);
+    }
+    // real at 30 with flip jitter (alternating 40 / 26.7 ms, a few long frames): nothing generated
+    for (int i = 0; i < 600; i++) fr[i] = (i % 2) ? 26.67 : 40.0;
+    fr[100] = 45.0, fr[101] = 21.67;
+    simulate(fr, 600, V60, 30, &s);
+    CHECK(s.gen == 0);
+    CHECK(count_under(&s, 0, 33.0) == 0);
+    for (int i = 0; i < 600; i++) fr[i] = 33.333;
+    simulate(fr, 600, V60, 30, &s);
+    CHECK(s.gen == 0);
+    // a real 30 -> 20 -> 30 sequence: generated frames only in the slow part, none once it is back at 30
+    for (int i = 0; i < 600; i++) fr[i] = (i >= 100 && i < 300) ? 50.0 : 33.333;
+    simulate(fr, 600, V60, 30, &s);
+    CHECK(s.gen > 90 && s.gen <= 100);
+    CHECK(count_under(&s, 0, 33.0) == 0);
+    // 28.6 fps real (35 ms): about 1.4 generated per second, never two pictures closer than a period
+    for (int i = 0; i < 600; i++) fr[i] = 35.0;
+    simulate(fr, 600, V60, 30, &s);
+    CHECK(s.gen >= 18 && s.gen <= 34 && count_under(&s, 0, 33.0) == 0);
+}
+
 static void history(void) {
     ps4_fg_history h = {0, 0, 0};
     int reset;
@@ -186,6 +333,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "history")) history();
     else if (!strcmp(c, "line")) line();
     else if (!strcmp(c, "dump")) dump();
+    else if (!strcmp(c, "target")) target();
     else {
         fprintf(stderr, "unknown case %s\n", c);
         return 2;
