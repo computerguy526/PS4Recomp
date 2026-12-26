@@ -141,6 +141,12 @@ clear of the pattern that triggered it. In low-memory mode (`PS4_LOW_MEMORY`, on
 - `PS4_GNM_WINDOW_REUSE` (10 s): a guest memory window made again soon after its release is kept while in use instead of
   being released and re-made every second. `0` turns it off.
 
+Per title, Spider-Man's 8 GB profile also sets `PS4_GNM_RES_TRIM=60`: guest windows and textures unused for 60 frames
+leave the GPU residency sets (still allocated), so the driver can unwire them instead of failing to free memory before
+every command buffer, which otherwise drops it to 12-18 fps in some runs. A related word for tests, off by
+default: `PS4_GNM_WINDOW_CALM=<s>` (keep guest windows over the memory budget until idle that long or over the hard cap)
+did not hold the fast state on its own.
+
 Always, on every Mac:
 
 - Residency sets are changed in the order the driver expects (`PS4_GNM_RES_SAFE`): an allocation leaves its set in the
