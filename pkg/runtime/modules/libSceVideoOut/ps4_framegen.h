@@ -132,7 +132,8 @@ static inline int ps4_fg_mode_frame(ps4_fg_mode *m, const ps4_fg_words *w, doubl
 
 // The presentation plan of one real frame.
 typedef struct ps4_fg_plan {
-    int generate;       // 1: show a generated frame before this one
+    int evaluate;       // 1: interpolate (keeps MetalFX's history: also 1-refresh frames while on)
+    int generate;       // 1: show a generated frame before this one (evaluate and k >= 2)
     int k;              // refreshes this frame took (its flip interval rounded), 0 = unknown
     double gen_min_s;   // the generated frame's afterMinimumDuration (after the previous picture)
     double real_min_s;  // the real frame's afterMinimumDuration (after the generated one, else as paced)
@@ -143,7 +144,7 @@ typedef struct ps4_fg_plan {
 // refresh_s: the display's refresh interval (0 = 1/60); active: ps4_fg_mode_frame; paced_min_s: what
 // the presenter's pacing would give the frame without frame generation.
 static inline ps4_fg_plan ps4_fg_plan_frame(int active, double interval_s, double refresh_s, double paced_min_s) {
-    ps4_fg_plan p = {0, 0, 0.0, paced_min_s, 0};
+    ps4_fg_plan p = {0, 0, 0, 0.0, paced_min_s, 0};
     if (refresh_s <= 0) refresh_s = 1.0 / 60.0;
     if (interval_s <= 0 || interval_s * 1000.0 > PS4_FG_CUT_MS) {
         p.cut = 1;
@@ -152,7 +153,9 @@ static inline ps4_fg_plan ps4_fg_plan_frame(int active, double interval_s, doubl
     int k = (int)llround(interval_s / refresh_s);
     if (k < 1) k = 1;
     p.k = k;
-    if (!active || k < 2 || k > PS4_FG_MAX_K) return p;
+    if (!active || k > PS4_FG_MAX_K) return p;
+    p.evaluate = 1;
+    if (k < 2) return p; // nothing fits between two refreshes; interpolated all the same (history)
     p.generate = 1;
     const int first = k / 2, second = k - first;
     p.gen_min_s = first * refresh_s;

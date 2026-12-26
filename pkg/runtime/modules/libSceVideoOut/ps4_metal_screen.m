@@ -1822,21 +1822,21 @@ static void present_slot_fg(int s, id<CAMetalDrawable> drawable, id<MTLCommandBu
     const int active = ps4_fg_mode_frame(&g_fg.mode, &g_fg.w, interval);
     const ps4_fg_plan plan = ps4_fg_plan_frame(active, interval, hz ? 1.0 / (double)hz : 0, min_duration);
     int reset = 0;
-    const int eval = ps4_fg_history_frame(&g_fg.hist, plan.cut, plan.generate, &reset);
+    const int eval = ps4_fg_history_frame(&g_fg.hist, plan.cut, plan.evaluate, &reset);
     id<MTLTexture> gen = [g_fg.gen encode:cb
                                    source:ps->tex
                                       cut:plan.cut
                               interpolate:eval
                              resetHistory:reset
                                 deltaTime:(float)(interval > 0 ? interval : 0.05)];
-    const bool show = gen && eval && ps4_fg_history_showable(&g_fg.hist);
+    const bool show = gen && eval && plan.generate && ps4_fg_history_showable(&g_fg.hist);
     const double now = CACurrentMediaTime();
     pthread_mutex_lock(&g_fg.mu);
     g_fg.iv.real++;
     if (plan.cut) g_fg.iv.cut++;
     if (!plan.generate && !plan.cut) g_fg.iv.fast++;
     if (eval && !gen) g_fg.iv.refused++;
-    if (gen && eval && !show) g_fg.iv.warmup++;
+    if (gen && eval && plan.generate && !show) g_fg.iv.warmup++;
     if (show) g_fg.iv.generated++;
     pthread_mutex_unlock(&g_fg.mu);
     g_up_ab_off = ab_is_upscale() && ps4_ab_arm_of(ps->stamp.seq) == 0;

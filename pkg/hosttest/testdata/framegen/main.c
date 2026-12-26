@@ -63,10 +63,12 @@ static void plan60(void) {
     CHECK(p.generate && p.k == 2 && NEAR(p.gen_min_s, V60) && NEAR(p.real_min_s, V60));
     // a 60 fps frame: nothing between two refreshes
     p = ps4_fg_plan_frame(1, 0.0167, V60, 0);
-    CHECK(!p.generate && p.k == 1);
+    CHECK(!p.generate && p.evaluate && p.k == 1); // still interpolated: MetalFX's history stays whole
+    p = ps4_fg_plan_frame(1, 0.050, V60, 0);
+    CHECK(p.evaluate && p.generate);
     // inactive: never, the pacing's duration kept
     p = ps4_fg_plan_frame(0, 0.050, V60, 2 * V60);
-    CHECK(!p.generate && NEAR(p.real_min_s, 2 * V60));
+    CHECK(!p.generate && !p.evaluate && NEAR(p.real_min_s, 2 * V60));
     // unknown refresh = 60 Hz
     p = ps4_fg_plan_frame(1, 0.050, 0, 0);
     CHECK(p.generate && p.k == 3 && NEAR(p.gen_min_s, V60));
@@ -90,7 +92,7 @@ static void cuts(void) {
     p = ps4_fg_plan_frame(1, 0.300, V60, 0); // a load stall
     CHECK(p.cut && !p.generate);
     p = ps4_fg_plan_frame(1, 0.200, V60, 0); // 12 refreshes: no cut, but nothing generated
-    CHECK(!p.cut && !p.generate && p.k == 12);
+    CHECK(!p.cut && !p.generate && !p.evaluate && p.k == 12);
 }
 
 static void mode(void) {
