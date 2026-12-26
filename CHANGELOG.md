@@ -2,6 +2,19 @@
 
 Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nightly-*`) are unchanged.
 
+## mac-1.1.6 (proposed, not released)
+
+- **8 GB Macs: no more running into the GPU driver's wired limit.** On an 8 GB M2, 3 of 59 runs that reached the macOS GPU
+  driver's wired limit with out-of-memory command buffers ended in a kernel panic of the driver. The renderer now stays
+  clear of what triggered it (details: docs/running-on-apple-silicon.md, "8 GB Macs and the GPU driver's wired limit"):
+  - residency sets changed in the order the driver expects, on every Mac (`PS4_GNM_RES_SAFE`, `PS4_GNM_RES_FRAME_COMMIT`);
+  - on quit and after a crash no more GPU work is committed and the work in flight is waited for (`PS4_GNM_EXIT_QUIESCE`);
+  - in low-memory mode: a hard cap under the driver's limit (`PS4_GNM_HARD_CAP_MB`), the out-of-memory guard on with a
+    back-off (`PS4_GNM_OOM_GUARD`, `PS4_GNM_OOM_BACKOFF_MS`), guest windows kept instead of re-made every second
+    (`PS4_GNM_WINDOW_REUSE`), and 512 KiB windows for small ranges in both 8 GB profiles (`PS4_GNM_WINDOW_KB=512`).
+  8 GB M2, 8 GB mode, 15 runs: 0 out-of-memory command buffers, 0 panics; CUSA08034 21.9-24.3 play fps (1.1.5: 23.5-23.7),
+  CUSA02299 15.7-22.0 (1.1.5: 19.8-20.7). The driver's own slow state still shows in 4 of 6 CUSA02299 runs.
+
 ## mac-1.1.5 (2026-12-25)
 
 - **8 GB mode (`PS4_8GB=1`, still off by default), `CUSA02299`:**
