@@ -4,16 +4,21 @@ Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nig
 
 ## mac-1.1.6 (proposed, not released)
 
-- **8 GB Macs: no more running into the GPU driver's wired limit.** On an 8 GB M2, 3 of 59 runs that reached the macOS GPU
-  driver's wired limit with out-of-memory command buffers ended in a kernel panic of the driver. The renderer now stays
-  clear of what triggered it (details: docs/running-on-apple-silicon.md, "8 GB Macs and the GPU driver's wired limit"):
+- **8 GB Macs: no more kernel panics from the GPU driver's wired limit.** On an 8 GB M2, 3 of 230 test runs ended in a kernel
+  panic; all 3 were among the 59 runs that reached the macOS GPU driver's wired limit with out-of-memory command buffers. The
+  renderer now stays clear of what triggered it (details: docs/running-on-apple-silicon.md, "8 GB Macs and the GPU driver's wired
+  limit"):
   - residency sets changed in the order the driver expects, on every Mac (`PS4_GNM_RES_SAFE`, `PS4_GNM_RES_FRAME_COMMIT`);
   - on quit and after a crash no more GPU work is committed and the work in flight is waited for (`PS4_GNM_EXIT_QUIESCE`);
   - in low-memory mode: a hard cap under the driver's limit (`PS4_GNM_HARD_CAP_MB`), the out-of-memory guard on with a
     back-off (`PS4_GNM_OOM_GUARD`, `PS4_GNM_OOM_BACKOFF_MS`), guest windows kept instead of re-made every second
     (`PS4_GNM_WINDOW_REUSE`), and 512 KiB windows for small ranges in both 8 GB profiles (`PS4_GNM_WINDOW_KB=512`).
-  8 GB M2, 8 GB mode, 15 runs: 0 out-of-memory command buffers, 0 panics; CUSA08034 21.9-24.3 play fps (1.1.5: 23.5-23.7),
-  CUSA02299 15.7-22.0 (1.1.5: 19.8-20.7). The driver's own slow state still shows in 4 of 6 CUSA02299 runs.
+  8 GB M2, 8 GB mode, 24 runs on this line: 0 out-of-memory command buffers, 0 panics.
+- **8 GB mode, `CUSA02299`: the driver's slow state is gone.** On the 8 GB M2 the driver's reclaim loop started below the cap in
+  4 of 6 runs of the first 1.1.6 build (3 of 3 on the stock settings of the follow-up test). The 8 GB profile now sets
+  `PS4_GNM_RES_TRIM=60` (textures idle for 60 frames leave the residency sets, put back when used again; the removal follows
+  the same safe commit order). Same build, same machine: 6 of 6 runs in the fast state (21.3-22.3 play fps), final build
+  4 of 4 (21.1-24.1). `CUSA08034` is unchanged by it (no trim in its profile): 3 of 3 fast, 23.6-24.1 play fps (1.1.5: 23.5-23.7).
 
 ## mac-1.1.5 (2026-12-25)
 
