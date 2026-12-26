@@ -46,7 +46,7 @@ static void size(void) {
     CHECK(lw == 80 && lh == 45);
     int r, win;
     ps4_fg_level_search(4, &r, &win);
-    CHECK(r == 4 && win == 2);
+    CHECK(r == 3 && win == 2);
     ps4_fg_level_search(1, &r, &win);
     CHECK(r == 1 && win == 1);
 }

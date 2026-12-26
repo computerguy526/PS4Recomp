@@ -218,12 +218,15 @@ static void fg_dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineSta
             [e setTexture:_lum[c][l] atIndex:0];
             [e setTexture:_lum[p][l] atIndex:1];
             [e setTexture:(l < PS4_FG_LEVELS ? _flow[l + 1] : _flow[l]) atIndex:2];
-            [e setTexture:_tmp[l] atIndex:3];
+            const bool med = l != fl || PS4_FG_MEDIAN_FINEST; // the finest level's median: optional (cost)
+            [e setTexture:(med ? _tmp[l] : _flow[l]) atIndex:3];
             [e setBytes:&prm length:sizeof(prm) atIndex:0];
             fg_dispatch(e, _search, _lum[c][l].width, _lum[c][l].height);
-            [e setTexture:_tmp[l] atIndex:0];
-            [e setTexture:_flow[l] atIndex:1];
-            fg_dispatch(e, _median, _lum[c][l].width, _lum[c][l].height);
+            if (med) {
+                [e setTexture:_tmp[l] atIndex:0];
+                [e setTexture:_flow[l] atIndex:1];
+                fg_dispatch(e, _median, _lum[c][l].width, _lum[c][l].height);
+            }
         }
         const float scale[2] = {(float)w / (float)_flow[fl].width, (float)h / (float)_flow[fl].height};
         [e setTexture:_flow[fl] atIndex:0];

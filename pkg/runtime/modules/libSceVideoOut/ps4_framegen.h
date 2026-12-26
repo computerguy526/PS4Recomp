@@ -75,6 +75,9 @@ static inline int ps4_fg_size(unsigned sw, unsigned sh, int lines, unsigned *w, 
 // The pyramid of the motion search: level 1 is half the working size, each next level half again
 // (rounded up), 4 levels.
 #define PS4_FG_LEVELS 4
+#ifndef PS4_FG_MEDIAN_FINEST
+#define PS4_FG_MEDIAN_FINEST 1 // 3 x 3 median of the finest level's vectors too
+#endif
 #define PS4_FG_FINEST_DEFAULT 1 // PS4_FRAMEGEN_FINEST=1|2 (test word): the finest level searched
 static inline void ps4_fg_level_size(unsigned w, unsigned h, int level, unsigned *lw, unsigned *lh) {
     unsigned x = w, y = h;
@@ -86,11 +89,12 @@ static inline void ps4_fg_level_size(unsigned w, unsigned h, int level, unsigned
     *lh = y ? y : 1;
 }
 
-// Search radius / window radius per level (1 = finest). Coarsest: +-4 px at 1/16 size (+-64 px of
-// the working size) without a prior; finer levels refine around 2x the coarser vector.
+// Search radius / window radius per level (1 = finest). Coarsest: +-3 px at 1/16 size (+-48 px of
+// the working size, +-70 with the finer levels) without a prior; finer levels refine around 2x the
+// coarser vector.
 static inline void ps4_fg_level_search(int level, int *radius, int *window) {
     switch (level) {
-    case 4: *radius = 4; *window = 2; break;
+    case 4: *radius = 3; *window = 2; break;
     case 3: *radius = 2; *window = 2; break;
     case 2: *radius = 1; *window = 2; break;
     default: *radius = 1; *window = 1; break;
