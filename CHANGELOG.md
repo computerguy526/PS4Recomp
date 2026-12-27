@@ -2,7 +2,21 @@
 
 Releases of this fork are tagged `mac-X.Y.Z`. Upstream's own tags (`0.2.x`, `nightly-*`) are unchanged.
 
-## mac-1.1.6 (proposed, not released)
+## mac-1.1.7 (2026-12-27)
+
+- **Frame generation (experimental, off by default): `PS4_FRAMEGEN=1`.** For Macs that cannot hold a title's 30 fps cap (an
+  8 GB M1/M2 in 8 GB mode), the presenter shows a generated picture for a display period the next real frame would miss, so
+  the screen gets a steady 30 pictures a second (`PS4_FRAMEGEN_TARGET`, default 30; 0 = a generated picture in every slow
+  frame). The motion is estimated from the shown pictures (a PS4 title gives the presenter no motion vectors or depth) and
+  MetalFX frame interpolation makes the picture halfway between two real frames. The game itself is unchanged: it renders,
+  flips and keeps its game time exactly as before. Needs macOS 26 or later; `PS4_FRAMEGEN_LINES=540` is the cheaper setting
+  for M1/M2 (about 4 ms of GPU time per real frame on an M2, 33 MiB). Costs up to one display period of latency while
+  generation is on; moving HUD parts can smear. 8 GB M2, 8 GB mode, `CUSA02299`: 22.2 real/s shown as 29.9/s, present
+  interval p50 and p95 33.3 ms (off: p50 50 ms, p95 66.7 ms), real play fps 20.9 vs 22.2 off (one run each: it smooths
+  what is shown, the game itself runs slightly slower; off by default for that reason); `CUSA08034` (free mode): 34-35 shown/s
+  from 17-17.4 real (off 18.2). Details, settings and tests: docs/frame-generation.md.
+
+## mac-1.1.6 (2026-12-26)
 
 - **8 GB Macs: no more kernel panics from the GPU driver's wired limit.** On an 8 GB M2, 3 of 230 test runs ended in a kernel
   panic; all 3 were among the 59 runs that reached the macOS GPU driver's wired limit with out-of-memory command buffers. The

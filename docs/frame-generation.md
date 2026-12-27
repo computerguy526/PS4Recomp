@@ -29,6 +29,10 @@ The generated picture includes the HUD (the title draws it into the same picture
 keeps still HUD parts still, moving HUD parts can smear. A camera cut or a pause of 250 ms or more
 starts a new history; the interpolator's first three pictures after that are not shown (measured: 2-3 are wrong).
 
+A frame the presenter shows from its held queue (the renderer ran ahead of the display) is not seen by
+the interpolator, so the next frame starts a new history (3 hidden warm-up pictures): a title that often
+has held frames gets few generated pictures.
+
 What it costs: one extra picture's latency for a slow frame (the real frame waits `ceil(k/2)`
 refreshes behind the generated one), the GPU time of the motion search and the interpolation per real
 frame while on, and about 55 MiB of GPU memory at 720 lines (33 MiB at 540).
@@ -37,8 +41,13 @@ frame while on, and about 55 MiB of GPU memory at 720 lines (33 MiB at 540).
 
 | title | real fps in play, off -> on | shown/s on | GPU ms per generated frame (720 / 540 lines) |
 |---|---|---|---|
-| Spider-Man | 18-27 -> 17-28 (no loss) | 42-54 | 8.5-8.9 / 5.1-5.8 |
-| Shadow of the Colossus | 18.2 -> 17.0 (720) / 17.4 (540) | 34-35 | 6.4-6.6 / 4.1 |
+| a CPU-bound open-world title | 18-27 -> 17-28 (free mode, route noise) | 42-54 | 8.5-8.9 / 5.1-5.8 |
+| a GPU-bound title | 18.2 -> 17.0 (720) / 17.4 (540) | 34-35 | 6.4-6.6 / 4.1 |
+
+These rows are the free mode (`PS4_FRAMEGEN_TARGET=0`). With the default 30 target, the CPU-bound title on the
+same Mac (540 lines, gameplay part of a 172 s route): 22.2 real/s, 29.9 shown/s, 26 % of the pictures generated,
+present interval p50 and p95 33.3 ms (off: 22.9 shown/s, p50 50 ms, p95 66.7 ms). Real play fps 20.9 on vs 22.2 off
+(one run each): the shown stream is smoother, the game itself slightly slower.
 
 The GPU time is measured on the presenter's queue next to the game's work, so it is longer than the
 idle-GPU cost (M2: 5.5 ms at 720 lines, 4.0 at 540). Memory: 42-87 MiB counted by the device.
