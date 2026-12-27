@@ -29,9 +29,9 @@ The generated picture includes the HUD (the title draws it into the same picture
 keeps still HUD parts still, moving HUD parts can smear. A camera cut or a pause of 250 ms or more
 starts a new history; the interpolator's first three pictures after that are not shown (measured: 2-3 are wrong).
 
-A frame the presenter shows from its held queue (the renderer ran ahead of the display) is not seen by
-the interpolator, so the next frame starts a new history (3 hidden warm-up pictures): a title that often
-has held frames gets few generated pictures.
+A frame the presenter shows from its held queue (the renderer ran ahead of the display) is shown as a
+real frame with no generated picture before it, but it still goes through the interpolator, so the next
+frame is interpolated against it (`held` in the 10 s line counts them; they are part of `real`).
 
 What it costs: one extra picture's latency for a slow frame (the real frame waits `ceil(k/2)`
 refreshes behind the generated one), the GPU time of the motion search and the interpolation per real
@@ -65,7 +65,7 @@ idle-GPU cost (M2: 5.5 ms at 720 lines, 4.0 at 540). Memory: 42-87 MiB counted b
 | `PS4_FRAMEGEN_DUMP=dir:skip:count` | Test word: previous, generated and current picture of `count` generations after `skip` s (raw BGRA). |
 
 The 10 s line: `[framegen] 10.0 s: 200 real, 190 generated (39.0 shown/s), warm-up 3, fast 7, cuts 1,
-refused 0; GPU 3.10 ms median, ... ; 55.2 MiB` (GPU = motion search + interpolation + the generated
+refused 0, held 0; GPU 3.10 ms median, ... ; 55.2 MiB` (GPU = motion search + interpolation + the generated
 picture's present, sampled every 8th).
 
 ## Tests
